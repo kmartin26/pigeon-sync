@@ -16,6 +16,18 @@ Upload the current file.
 Upload all files changed or created since the last commit to your Git.
 Can be called by default keyboard shortcut `Ctrl+Alt+U`.
 
+### SFTP: Upload Commit Files
+Pick a branch (the current one is listed first), then one of its last 50 commits, and upload the files added or modified in that commit, with their content as of that commit. The branch only needs to exist in the local repository; it does not need to be checked out.
+
+Uncommitted changes in your working tree are never uploaded by this command. If a file of the commit also has local changes, the remote receives the committed version. Use `Upload Changed Files` for uncommitted changes.
+
+This command can delete remote files. When the commit deletes files, a dialog lists them and asks whether to delete them on the remote (`Delete on remote`), to upload without deleting (`Skip deletions`), or to cancel the command. A renamed file is a deletion of the old path and an upload of the new path.
+
+The active profile and the `ignore` rules apply. A merge commit is compared with its first parent. Symbolic links and submodules are skipped. The result is written to the SFTP output.
+
+#### KeyBindings Args
+func(commitHash: string)
+
 ### SFTP: Upload Active Folder
 Upload the entire folder the current file is located in.
 

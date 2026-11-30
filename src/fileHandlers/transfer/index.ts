@@ -20,12 +20,17 @@ function createTransferHandle(direction: TransferDirection) {
         transferDirection: TransferDirection.REMOTE_TO_LOCAL,
       };
     } else {
+      // `srcFsPath` uploads another local file, for example a file extracted from a
+      // git commit, to the remote path of the target. The file handler has already
+      // applied the ignore rules to the target path; they have no meaning for the
+      // source path.
+      const { srcFsPath, ...transferOption } = option;
       transferConfig = {
-        srcFsPath: localFsPath,
+        srcFsPath: srcFsPath || localFsPath,
         srcFs: localFs,
         targetFsPath: remoteFsPath,
         targetFs: remoteFs,
-        transferOption: option,
+        transferOption: srcFsPath ? { ...transferOption, ignore: undefined } : option,
         filePerm: this.config.filePerm,
         dirPerm: this.config.dirPerm,
         transferDirection: TransferDirection.LOCAL_TO_REMOTE,
@@ -136,7 +141,7 @@ export const upload = createFileHandler<TransferOption>({
   },
 });
 
-export const uploadFile = createFileHandler<TransferOption>({
+export const uploadFile = createFileHandler<TransferOption & { srcFsPath?: string }>({
   name: 'upload file',
   handle: uploadHandle,
   transformOption() {

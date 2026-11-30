@@ -1,3 +1,6 @@
+## Unreleased
+* Add the `Upload Commit Files` command: pick a branch and a commit, then upload the files changed in that commit with their committed content. Files deleted by the commit are deleted on the remote only after a confirmation ([#54](https://github.com/kmartin26/pigeon-sync/issues/54)).
+
 ## 2.1.0 - 2026-11-30
 * Reconnect when the server closes the SFTP channel and keeps the SSH connection open, instead of hanging ([#52](https://github.com/kmartin26/pigeon-sync/issues/52)).
 * Download to a local folder or file that does not exist yet on macOS and Windows, instead of failing with `ENOENT: no such file or directory, realpath` ([#57](https://github.com/kmartin26/pigeon-sync/issues/57)).
