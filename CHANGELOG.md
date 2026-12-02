@@ -1,5 +1,7 @@
 ## Unreleased
 * Add the `Upload Commit Files` command: pick a branch and a commit, then upload the files changed in that commit with their committed content. Files deleted by the commit are deleted on the remote only after a confirmation ([#54](https://github.com/kmartin26/pigeon-sync/issues/54)).
+* `downloadOnOpen` compares the local file with its remote copy and downloads only a newer remote copy. A newer local file is overwritten only after a confirmation, and a file that has unsaved changes, is being uploaded or was modified in the last 10 seconds is always kept. Files written by a tool outside the editor are no longer replaced by their older remote copy ([#72](https://github.com/kmartin26/pigeon-sync/issues/72)).
+* Upload a file once when `uploadOnSave` and a `watcher` with `autoUpload` both report it, never run two uploads of the same file at the same time, and do not upload back a file that was just downloaded ([#72](https://github.com/kmartin26/pigeon-sync/issues/72)).
 
 ## 2.1.0 - 2026-11-30
 * Reconnect when the server closes the SFTP channel and keeps the SSH connection open, instead of hanging ([#52](https://github.com/kmartin26/pigeon-sync/issues/52)).

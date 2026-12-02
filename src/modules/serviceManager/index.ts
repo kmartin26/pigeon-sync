@@ -3,9 +3,10 @@ import * as path from 'path';
 import app from '../../app';
 import logger from '../../logger';
 import { simplifyPath, reportError } from '../../helper';
-import { UResource, FileService, TransferTask } from '../../core';
+import { UResource, FileService, TransferTask, TransferDirection } from '../../core';
 import { validateConfig } from '../config';
 import watcherService from '../fileWatcher';
+import { noteDownloaded } from '../autoUpload';
 import Trie from './trie';
 
 const WIN_DRIVE_REGEX = /^([a-zA-Z]):/;
@@ -110,6 +111,15 @@ export function createFileService(config: any, workspace: string) {
     const { localFsPath, transferType } = task;
     const filename = path.basename(localFsPath);
     const filepath = simplifyPath(localFsPath);
+    // The watcher reports the local write of this download. Record the file
+    // now, even after a failure, so that it is not uploaded back.
+    if (
+      transferType === TransferDirection.REMOTE_TO_LOCAL &&
+      config.watcher &&
+      config.watcher.autoUpload
+    ) {
+      noteDownloaded(localFsPath);
+    }
     if (task.isCancelled()) {
       logger.info(`cancel transfer ${localFsPath}`);
       app.sftpBarItem.showMsg(`cancelled ${filename}`, filepath, 2000 * 2);
