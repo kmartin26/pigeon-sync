@@ -179,17 +179,33 @@ Enable atomic file uploads (*only supported by openSSH servers*).
 ```
 
 ### downloadOnOpen
-Download the file from the remote server whenever it is opened.
+Download the file from the remote server when it is opened and the remote copy is newer than the local file.
 
 | Key | Value | Default |
 | --- | --- | --- |
-| *downloadOnOpen* | *boolean* | `false` |
+| *downloadOnOpen* | *boolean* or `"confirm"` | `false` |
 
 ```json
 {
   "downloadOnOpen": true
 }
 ```
+
+The modification time (in seconds) and the size of the local file are compared with those of the remote copy.
+
+| Situation | `true` | `"confirm"` |
+| --- | --- | --- |
+| The local file does not exist, or the remote copy is newer | Download | Ask, then download |
+| Both files are the same | Nothing | Nothing |
+| The local file is newer | Ask before overwriting it | Ask before overwriting it |
+
+The local file is kept, without a question, when the document has unsaved changes, when its upload is running, or when it was modified in the last 10 seconds. A tool that has just written a file therefore never loses its change to a download. Nothing is downloaded when the remote file can't be inspected.
+
+| 💡 Important |
+| :--- |
+| *The comparison depends on the clocks of both machines. Set* `remoteTimeOffsetInHours` *for a server that reports times of another time zone. A tool that rewrites local files, such as* `git checkout`*, makes them newer than the remote copy.* |
+
+The download commands, such as **SFTP: Download Active File**, always overwrite the local copy.
 
 ### syncOption
 Configure the behavior of the `Sync` command.
@@ -286,7 +302,7 @@ Glob patterns that are watched and when edited outside of the VSCode editor are 
 
 | 💡 Important |
 | :--- |
-| *Set* `uploadOnSave` *to* `false` *when you watch everything.*| 
+| `uploadOnSave` *can stay enabled when you watch everything: a file saved in the editor is uploaded once.* |
 
 | Key | Value |
 | --- | --- |

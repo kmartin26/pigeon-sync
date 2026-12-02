@@ -67,8 +67,8 @@
       },
       "downloadOnOpen": {
         "enum": ["confirm", true, false],
-        "description": "True to download when a file opens.",
-        "default": "confirm"
+        "description": "True to download a file when it opens and its remote copy is newer. \"confirm\" asks before each download. A newer local file is never overwritten without a question.",
+        "default": false
       },
       "syncOption": {
         "type": "object",

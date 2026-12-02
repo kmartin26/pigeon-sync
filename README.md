@@ -37,7 +37,7 @@ Pigeon is the actively maintained successor of [Natizyskunk's SFTP extension](ht
 - **Sync both ways**: local to remote, remote to local, or both directions.
 - **Diff local and remote**: compare a file with its remote copy before you overwrite anything.
 - **Remote Explorer**: browse, open and download remote files from the Activity Bar.
-- **File watcher**: upload or delete files changed by external tools (build output, generators).
+- **File watcher**: upload or delete files changed by external tools (coding agents, build output, generators).
 - **Profiles and multiple contexts**: switch between dev and prod, or map several folders to several servers.
 - **Connection hopping**: reach a target server through one or more SSH hops, with keys read locally or on the hop.
 - **Temp files**: view remote content without touching your workspace.

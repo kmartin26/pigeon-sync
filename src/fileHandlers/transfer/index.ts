@@ -1,6 +1,15 @@
+import { Uri } from 'vscode';
+import { FileStats } from '../../core';
 import { refreshRemoteExplorer } from '../shared';
-import createFileHandler, { FileHandlerContext } from '../createFileHandler';
-import { transfer, sync, TransferOption, SyncOption, TransferDirection } from './transfer';
+import createFileHandler, { FileHandlerContext, handleCtxFromUri } from '../createFileHandler';
+import {
+  transfer,
+  sync,
+  isFileModified,
+  TransferOption,
+  SyncOption,
+  TransferDirection,
+} from './transfer';
 
 function createTransferHandle(direction: TransferDirection) {
   return async function handle(this: FileHandlerContext, option) {
@@ -215,3 +224,60 @@ export const downloadFolder = createFileHandler<TransferOption>({
     };
   },
 });
+
+export type RemoteComparison =
+  | 'ignored'
+  | 'same'
+  | 'remote-newer'
+  | 'local-newer'
+  | 'local-missing'
+  | 'unknown';
+
+export interface RemoteComparisonResult {
+  state: RemoteComparison;
+  // Stats of the local file at the time of the comparison.
+  local?: FileStats;
+  // Why the remote file could not be inspected, for the `unknown` state.
+  error?: Error;
+}
+
+/**
+ * Compare a local file with its remote copy, on modification time (in seconds)
+ * and size. The remote copy is newer only when its modification time is later.
+ */
+export async function compareWithRemote(
+  ctx: FileHandlerContext | Uri
+): Promise<RemoteComparisonResult> {
+  const { target, fileService, config } = ctx instanceof Uri ? handleCtxFromUri(ctx) : ctx;
+  const { localFsPath, remoteFsPath } = target;
+
+  if (config.ignore && config.ignore(localFsPath)) {
+    return { state: 'ignored' };
+  }
+
+  let local: FileStats | undefined;
+  try {
+    local = await fileService.getLocalFileSystem().lstat(localFsPath);
+  } catch (error) {
+    local = undefined;
+  }
+
+  let remote: FileStats;
+  try {
+    const remoteFs = await fileService.getRemoteFileSystem(config);
+    remote = await remoteFs.lstat(remoteFsPath);
+  } catch (error) {
+    return { state: 'unknown', local, error };
+  }
+
+  if (!local) {
+    return { state: 'local-missing' };
+  }
+
+  if (!isFileModified(local, remote)) {
+    return { state: 'same', local };
+  }
+
+  const isRemoteNewer = Math.floor(remote.mtime / 1000) > Math.floor(local.mtime / 1000);
+  return { state: isRemoteNewer ? 'remote-newer' : 'local-newer', local };
+}

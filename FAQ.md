@@ -8,6 +8,7 @@
 - [How do I upload content inside a folder, but not the folder itself?](#how-do-i-upload-content-inside-a-folder-but-not-the-folder-itself)
 - [How can I upload files as root?](#how-can-i-upload-files-as-root)
 - [Automatically sync both ways without user interaction](#automatically-sync-both-ways-without-user-interaction)
+- [Upload files changed by a tool outside the editor](#upload-files-changed-by-a-tool-outside-the-editor)
 - [Show dotfiles/hidden files in remote explorer](#show-dotfileshidden-files-in-remote-explorer)
 
 ## Error: Failure
@@ -143,7 +144,7 @@ See [vscode-sftp issue #136](https://github.com/Natizyskunk/vscode-sftp/issues/1
   "port": 22,
   "username": "user1",
   "remotePath": "/folder1/folder2/folder3",
-  "uploadOnSave": false, // Set to false if watcher `autoUpload` is set to true & `files` is set to "**/*".
+  "uploadOnSave": false, // Can also be true: a file saved in the editor is uploaded once.
   "watcher": {
     "files": "**/*",
     "autoUpload": true,
@@ -154,6 +155,33 @@ See [vscode-sftp issue #136](https://github.com/Natizyskunk/vscode-sftp/issues/1
   },
 }
 ```
+
+## Upload files changed by a tool outside the editor
+
+`uploadOnSave` reacts to a save in the editor. A tool that writes files straight to disk, such as a command-line coding agent, a code generator or a build script, does not trigger it. Add a `watcher` to upload those changes too:
+
+```json
+{
+  "name": "My Server",
+  "host": "<host_ip_address>",
+  "protocol": "sftp",
+  "port": 22,
+  "username": "user1",
+  "remotePath": "/folder1/folder2/folder3",
+  "uploadOnSave": true,
+  "ignore": [".vscode", ".git", ".DS_Store", "node_modules"],
+  "watcher": {
+    "files": "**/*",
+    "autoUpload": true,
+    "autoDelete": false
+  }
+}
+```
+
+- A file saved in the editor is uploaded once, even though the save and the watcher both report it.
+- The watcher uploads every change in the watched files that the `ignore` patterns do not exclude, including the files rewritten by `git checkout` or by a build. Narrow `watcher.files` or extend `ignore` when that is too much.
+- `"autoDelete": true` deletes the remote file when the local file is deleted. Keep it `false` unless the remote must mirror local deletions.
+- [`downloadOnOpen`](docs/common_configuration.md#downloadonopen) can stay enabled: a file that the tool has just written is not replaced by its older remote copy.
 
 ## Show dotfiles/hidden files in remote explorer
 

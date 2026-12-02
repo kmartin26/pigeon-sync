@@ -6,20 +6,25 @@ import { upload, removeRemote } from '../fileHandlers';
 import { WatcherService, TransferDirection } from '../core';
 import app from '../app';
 import StatusBarItem from '../ui/statusBarItem';
-import { getRunningTransformTasks } from './serviceManager';
+import { getFileService, getRunningTransformTasks } from './serviceManager';
+import { requestUpload, toKey } from './autoUpload';
 
 const watchers: {
   [x: string]: vscode.FileSystemWatcher;
 } = {};
 
-const uploadQueue = new Set<vscode.Uri>();
+// Keyed by path: the watchers of nested contexts report the same file with
+// distinct URI objects.
+const uploadQueue = new Map<string, vscode.Uri>();
 const deleteQueue = new Set<vscode.Uri>();
 
 // less than 550 will not work
 const ACTION_INTEVAL = 550;
 
 function doUpload() {
-  const files = Array.from(uploadQueue).sort((a, b) => fileDepth(b.fsPath) - fileDepth(a.fsPath));
+  const files = Array.from(uploadQueue.values()).sort(
+    (a, b) => fileDepth(b.fsPath) - fileDepth(a.fsPath)
+  );
   uploadQueue.clear();
 
   const currentDownloadTasks = getRunningTransformTasks().filter(
@@ -32,10 +37,15 @@ function doUpload() {
       return;
     }
 
+    // The service can be gone when a delayed batch runs after its disposal.
+    if (!getFileService(uri)) {
+      return;
+    }
+
     const fspath = uri.fsPath;
     logger.info(`[watcher/updated] ${fspath}`);
     try {
-      await upload(uri);
+      await requestUpload(fspath, () => upload(uri));
     } catch (error) {
       logger.error(error, `upload ${fspath}`);
       app.sftpBarItem.updateStatus(StatusBarItem.Status.error);
@@ -66,7 +76,7 @@ function uploadHandler(uri: vscode.Uri) {
     return;
   }
 
-  uploadQueue.add(uri);
+  uploadQueue.set(toKey(uri.fsPath), uri);
   debouncedUpload();
 }
 
