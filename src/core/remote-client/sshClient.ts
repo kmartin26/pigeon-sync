@@ -77,13 +77,15 @@ export default class SSHClient extends RemoteClient {
         ? [option].concat(hop)
         : [option, hop]
       ).map(entry => ({ ...entry }));
+      connectOptions.forEach(entry => {
+        if (entry.port === undefined) {
+          entry.port = 22;
+        }
+      });
       lastOption = connectOptions.pop()!;
 
       for (let index = 0; index < connectOptions.length; index++) {
         const curOpt = connectOptions[index];
-        if (curOpt.port === undefined) {
-          curOpt.port = 22;
-        }
         const preClient = this.hoppingClients[index - 1];
         if (preClient) {
           sock = await this._makeHopping(preClient, curOpt.host, curOpt.port);
@@ -93,10 +95,16 @@ export default class SSHClient extends RemoteClient {
         }
 
         await this._loadPrivateKey(curOpt, fs);
+        this._throwIfEnded();
 
         const client = new SSHClient(curOpt);
         this.hoppingClients.push(client);
         await client.connect({ ...curOpt, sock }, config);
+        // Without this hop, the next ones cannot be reached.
+        client.onDisconnected(() => this.end());
+        if (client._isEnded) {
+          this.end();
+        }
       }
 
       const lastClient = this.hoppingClients[this.hoppingClients.length - 1];
@@ -113,6 +121,7 @@ export default class SSHClient extends RemoteClient {
     await this._loadPrivateKey(lastOption, fs);
 
     await this._connectSSHClient(this._client, { ...lastOption, sock }, config);
+    this._throwIfEnded();
     this.sftp = await this._getSftp(this._client);
     // The server can close the SFTP channel and keep the SSH connection open.
     // ssh2 then emits `close` on the channel only. End the connection, so that
@@ -270,6 +279,7 @@ export default class SSHClient extends RemoteClient {
       ...option
     } = remoteOption;
 
+    this._throwIfEnded();
     // explict compare to true, cause we want to distinct between string and true
     if (option.passphrase === true) {
       option.passphrase = await config.askForPasswd(
@@ -295,8 +305,14 @@ export default class SSHClient extends RemoteClient {
       }
     }
 
+    this._throwIfEnded();
     return new Promise<void>((resolve, reject) => {
       if (interactiveAuth) {
+        // Predefined answers, if any. Each one is sent once, in the order of the
+        // questions of all the rounds. Copy them: the config is used again by
+        // the next connection.
+        const predefinedAnswers = Array.isArray(interactiveAuth) ? interactiveAuth.slice() : [];
+        const isEnded = () => this._isEnded;
         client.on('keyboard-interactive', function redo(
           name,
           instructions,
@@ -305,10 +321,11 @@ export default class SSHClient extends RemoteClient {
           finish,
           stackedAnswers
         ) {
-          const answers = stackedAnswers ||
-            // load predefined answeres if any
-            (Array.isArray(interactiveAuth) ? interactiveAuth : undefined) ||
-            [];
+          if (isEnded()) {
+            return;
+          }
+
+          const answers = stackedAnswers || predefinedAnswers.splice(0, prompts.length);
           if (answers.length < prompts.length) {
             config
               .askForPasswd(
@@ -330,7 +347,8 @@ export default class SSHClient extends RemoteClient {
                   finish,
                   answers
                 );
-              });
+              })
+              .catch(reject);
           } else {
             finish(answers);
           }
@@ -340,7 +358,9 @@ export default class SSHClient extends RemoteClient {
       client
         .on('ready', resolve)
         .on('error', err => {
-          reject(new Error(`[${option.host}]: ${err.message}`));
+          const error = new Error(`[${option.host}]: ${err.message}`);
+          this.end(error);
+          reject(error);
         })
         .on('close', () => this.end())
         .on('end', () => this.end())
@@ -394,7 +414,7 @@ export default class SSHClient extends RemoteClient {
     });
   }
 
-  end() {
+  _endClient() {
     this._client.end();
 
     if (this.hoppingClients) {
@@ -405,5 +425,10 @@ export default class SSHClient extends RemoteClient {
 
   getFsClient() {
     return this.sftp;
+  }
+
+  // The server can also close the SFTP channel alone.
+  get isClosed(): boolean {
+    return this._isEnded || (!!this.sftp && this.sftp.readable === false);
   }
 }

@@ -7,6 +7,7 @@ import {
   TransferDirection,
   fileOperations,
 } from '../../core';
+import { OnEnd } from '../../core/endEvent';
 import { FileHandleOption } from '../option';
 import { flatten } from '../../utils';
 import logger from '../../logger';
@@ -45,6 +46,12 @@ interface BaseTransferHandleConfig {
   srcFs: FileSystem;
   targetFs: FileSystem;
   transferDirection: TransferDirection;
+  // Throws when no change may start any more.
+  assertActive?: () => void;
+  // Tells when it begins to throw.
+  onInactive?: OnEnd;
+  // Gets the changes that the transfer does not wait for.
+  trackChange?: (change: Promise<void>) => void;
 }
 
 interface TransferHandleConfig<T> extends BaseTransferHandleConfig {
@@ -55,6 +62,24 @@ function getAltDirection(direction: TransferDirection) {
   return direction === TransferDirection.LOCAL_TO_REMOTE
     ? TransferDirection.REMOTE_TO_LOCAL
     : TransferDirection.LOCAL_TO_REMOTE;
+}
+
+function assertActive({ assertActive: check }: BaseTransferHandleConfig) {
+  if (check) {
+    check();
+  }
+}
+
+// For the changes other than the transfer of a file, which has its own check.
+function getGuardedTargetFs(config: BaseTransferHandleConfig) {
+  const { targetFs, assertActive: check, onInactive } = config;
+  return check ? targetFs.guardedBy(check, onInactive) : targetFs;
+}
+
+function trackChange({ trackChange: track }: BaseTransferHandleConfig, change: Promise<void>) {
+  if (track) {
+    track(change);
+  }
 }
 
 export function isFileModified(
@@ -77,7 +102,8 @@ async function transferFolder(
   config: TransferHandleConfig<TransferOption>,
   collect: (t: TransferTask) => void
 ) {
-  const { srcFsPath, targetFsPath, srcFs, targetFs, transferOption } = config;
+  const { srcFsPath, targetFsPath, srcFs, transferOption } = config;
+  const targetFs = getGuardedTargetFs(config);
 
   if (transferOption.ignore && transferOption.ignore(srcFsPath)) {
     return;
@@ -88,8 +114,12 @@ async function transferFolder(
 
   // If dirPerm is configured, we chmod the remote directory after creation.
   if(config.transferOption.dirPerm) {
+    assertActive(config);
     logger.info("chmod remote directory as configured by dirPerm, dirPerm is: ", config.transferOption.dirPerm)
-    targetFs.chmod(targetFsPath, parseInt(String(config.transferOption.dirPerm), 8))
+    trackChange(
+      config,
+      targetFs.chmod(targetFsPath, parseInt(String(config.transferOption.dirPerm), 8))
+    );
   }
 
   const fileEntries = await srcFs.list(srcFsPath);
@@ -139,6 +169,7 @@ async function transferFile(
         fileType,
         transferDirection: config.transferDirection,
         transferOption: config.transferOption,
+        assertActive: config.assertActive,
       }
     )
   );
@@ -158,12 +189,20 @@ async function transferWithType(
     case FileType.File:
     case FileType.SymbolicLink:
       if (config.ensureDirExist) {
-        const { targetFs, targetFsPath } = config;
+        const { targetFsPath } = config;
+        const targetFs = getGuardedTargetFs(config);
         await targetFs.ensureDir(targetFs.pathResolver.dirname(targetFsPath));
         // If dirPerm is configured, we chmod the remote directory after creation.
         if(config.transferOption.dirPerm) {
+          assertActive(config);
           logger.info("Running chmod on remote directory with perm: ", config.transferOption.dirPerm)
-          targetFs.chmod(targetFs.pathResolver.dirname(targetFsPath), parseInt(String(config.transferOption.dirPerm), 8));
+          trackChange(
+            config,
+            targetFs.chmod(
+              targetFs.pathResolver.dirname(targetFsPath),
+              parseInt(String(config.transferOption.dirPerm), 8)
+            )
+          );
         }
       }
       // <<< save before upload: start
@@ -171,6 +210,7 @@ async function transferWithType(
         const textDocuments = getOpenTextDocuments();
         const document = textDocuments.find(doc => doc.fileName === config.srcFsPath);
         if (document && !document.isClosed && document.isDirty) {
+          assertActive(config);
           await document.save();
           // Update mtime after file was saved
           const stat = await config.srcFs.lstat(config.srcFsPath);
@@ -212,7 +252,8 @@ async function _sync(
   deleted: FileEntry[]
 ) {
 
-  const { srcFsPath, targetFsPath, srcFs, targetFs, transferOption, transferDirection } = config;
+  const { srcFsPath, targetFsPath, srcFs, transferOption, transferDirection } = config;
+  const targetFs = getGuardedTargetFs(config);
   if (transferOption.ignore && transferOption.ignore(srcFsPath)) {
     return;
   }
@@ -369,8 +410,13 @@ async function _sync(
     }
 
     // side-effect
-    fileMissed.forEach(file => removeFile(file, targetFs, FileType.File, transferOption));
-    dirMissed.forEach(file => removeFile(file, targetFs, FileType.Directory, transferOption));
+    assertActive(config);
+    fileMissed.forEach(file =>
+      trackChange(config, removeFile(file, targetFs, FileType.File, transferOption))
+    );
+    dirMissed.forEach(file =>
+      trackChange(config, removeFile(file, targetFs, FileType.Directory, transferOption))
+    );
 
     const transFilePromise = file2trans.map(([src, target, direction, option]) =>
       transferFile(
