@@ -33,6 +33,8 @@ export interface FileStats {
   atime: number;
   // symbol link target
   target?: string;
+  // The identity of the entry (device and inode), when the file system tells it.
+  id?: string;
 }
 
 export type FileEntry = FileStats & {

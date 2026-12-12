@@ -40,3 +40,38 @@ describe('FileService ignore and the config file', () => {
     expect(ignoreFn('/workspace/public', ['*.log']).ignore('/workspace/public/a.log')).toBe(true);
   });
 });
+
+describe('FileService ignore with the side of the path', () => {
+  test('uses the folder of the given side', () => {
+    const { ignore } = ignoreFn('/workspace', ['/dist']);
+
+    expect(ignore('/workspace/dist', 'local')).toBe(true);
+    expect(ignore('/remote/dist', 'remote')).toBe(true);
+    // A remote path is not relative to the local folder.
+    expect(ignore('/workspace/dist', 'remote')).toBe(false);
+  });
+
+  test('does not take a folder that only starts like the local one for it', () => {
+    const { ignore } = ignoreFn('/workspace', ['/dist']);
+
+    // Without a side, the path is guessed from the local folder.
+    expect(ignore('/workspace/dist')).toBe(true);
+    expect(ignore('/workspace-old/dist')).toBe(false);
+  });
+
+  test('matches a folder rule only with a folder', () => {
+    const { ignore } = ignoreFn('/workspace', ['uploads/']);
+
+    expect(ignore('/remote/uploads', 'remote', true)).toBe(true);
+    expect(ignore('/remote/uploads', 'remote', false)).toBe(false);
+    expect(ignore('/workspace/uploads', 'local', true)).toBe(true);
+    expect(ignore('/remote/uploads/photo.jpg', 'remote', false)).toBe(true);
+  });
+
+  test('keeps the root of each side', () => {
+    const { ignore } = ignoreFn('/workspace', ['*']);
+
+    expect(ignore('/workspace', 'local', true)).toBe(false);
+    expect(ignore('/remote', 'remote', true)).toBe(false);
+  });
+});

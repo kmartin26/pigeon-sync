@@ -38,4 +38,10 @@ describe('FileService ignore on Windows', () => {
     expect(ignore('/remote/package.json')).toBe(true);
     expect(ignore('/remote/index.js')).toBe(false);
   });
+
+  test('uses the side that the caller gives', () => {
+    expect(ignore('C:\\proj\\node_modules\\a', 'local', true)).toBe(true);
+    expect(ignore('/remote/node_modules/a', 'remote', false)).toBe(true);
+    expect(ignore('/remote/index.js', 'remote', false)).toBe(false);
+  });
 });

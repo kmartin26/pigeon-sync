@@ -1,6 +1,7 @@
 import { Readable } from 'stream';
 import * as fileOperations from './fileBaseOperations';
 import { FileSystem, FileType } from './fs';
+import { ERROR_MSG_STREAM_INTERRUPT } from './fs/fileSystem';
 import { Task } from './scheduler';
 import logger from '../logger';
 
@@ -16,6 +17,22 @@ interface FileHandle {
   fileSystem: FileSystem;
 }
 
+// Write to a new temporary file, and replace the target only once the whole
+// file is written and `verify` accepts it. The target keeps its content when
+// the source fails to be read.
+export interface SafeReplaceOption {
+  tempFsPath: string;
+  // The mode of the file that is replaced. A new file gets the default mode of
+  // the target file system.
+  mode?: number;
+  // Throws when nothing must be written any more, before the temporary file.
+  beforeWrite?: () => Promise<void>;
+  // Throws when the target must not be replaced any more.
+  verify: () => Promise<void>;
+  // Moves the temporary file to the target. A rename by default.
+  publish?: () => Promise<void>;
+}
+
 export interface TransferOption {
   atime: number;
   mtime: number;
@@ -26,6 +43,19 @@ export interface TransferOption {
   perserveTargetMode: boolean;
   useTempFile?: boolean;
   openSsh?: boolean;
+  safeReplace?: SafeReplaceOption;
+  // Throws when the target must not be written, just before it is created or
+  // opened. Not used with `safeReplace`, which has its own checks.
+  beforeWrite?: () => Promise<void>;
+  // The file is written only if it does not exist yet. A file that is left
+  // after a failure is not removed: it may not be the one of this transfer.
+  exclusive?: boolean;
+}
+
+function cancelledError(): Error {
+  const err = new Error('Transfer Aborted') as Error & { code: string };
+  err.code = ERROR_MSG_STREAM_INTERRUPT;
+  return err;
 }
 
 export default class TransferTask implements Task {
@@ -86,12 +116,19 @@ export default class TransferTask implements Task {
     const src = this._srcFsPath;
     const target = this._targetFsPath;
     const srcFs = this._srcFs;
+    if (this._cancelled) {
+      throw cancelledError();
+    }
     if (this._assertActive) {
       this._assertActive();
     }
     switch (this.fileType) {
       case FileType.File:
-        await this._transferFile();
+        if (this._TransferOption.safeReplace) {
+          await this._replaceFile(this._TransferOption.safeReplace);
+        } else {
+          await this._transferFile();
+        }
         break;
       case FileType.SymbolicLink:
         await fileOperations.transferSymlink(
@@ -99,7 +136,8 @@ export default class TransferTask implements Task {
           target,
           srcFs,
           this._getGuardedTargetFs(),
-          this._TransferOption
+          this._TransferOption,
+          this._TransferOption.beforeWrite
         );
         break;
       default:
@@ -107,15 +145,100 @@ export default class TransferTask implements Task {
     }
   }
 
+  // A task that has no stream yet is cancelled too: it stops once it gets one.
   cancel() {
-    if (this._handle && !this._cancelled) {
-      this._cancelled = true;
+    if (this._cancelled) {
+      return;
+    }
+
+    this._cancelled = true;
+    if (this._handle) {
       FileSystem.abortReadableStream(this._handle);
     }
   }
 
   isCancelled(): boolean {
     return this._cancelled;
+  }
+
+  private async _replaceFile({ tempFsPath, mode, beforeWrite, verify, publish }: SafeReplaceOption) {
+    const target = this._targetFsPath;
+    const targetFs = this._getGuardedTargetFs();
+    const { atime, mtime } = this._TransferOption;
+    // Nothing is written before the source can be read.
+    const handle = await this._srcFs.get(this._srcFsPath);
+    this._handle = handle;
+    // The source can fail before its content is read: keep the error for later.
+    let readError: Error | undefined;
+    handle.on('error', error => {
+      readError = readError || error;
+    });
+    const assertGoesOn = () => {
+      if (this._cancelled) {
+        throw cancelledError();
+      }
+      if (readError) {
+        throw readError;
+      }
+    };
+
+    let fd;
+    try {
+      if (beforeWrite) {
+        await beforeWrite();
+      }
+      assertGoesOn();
+      // A file that replaces another stays private until it gets its mode.
+      fd = await targetFs.open(tempFsPath, 'wx', mode === undefined ? 0o666 : 0o600);
+    } catch (error) {
+      FileSystem.abortReadableStream(handle);
+      throw error;
+    }
+
+    let isReplaced = false;
+    try {
+      try {
+        assertGoesOn();
+        await targetFs.put(handle, tempFsPath, { fd, autoClose: false });
+        if (atime && mtime) {
+          await targetFs
+            .futimes(fd, Math.floor(atime / 1000), Math.floor(mtime / 1000))
+            .catch(error => {
+              if (!hasWarnedModifedTimePermission) {
+                hasWarnedModifedTimePermission = true;
+                logger.warn(`Can't set modified time to the file because ${error.message}`);
+              }
+            });
+        }
+      } finally {
+        await this._targetFs.close(fd);
+      }
+
+      assertGoesOn();
+      if (mode !== undefined) {
+        await targetFs.chmod(tempFsPath, mode);
+      }
+      await verify();
+      // The user can cancel during the checks.
+      assertGoesOn();
+      if (publish) {
+        await publish();
+      } else {
+        await targetFs.rename(tempFsPath, target);
+      }
+      isReplaced = true;
+    } catch (error) {
+      if (!handle.destroyed) {
+        FileSystem.abortReadableStream(handle);
+      }
+      throw error;
+    } finally {
+      if (!isReplaced) {
+        await this._targetFs.unlink(tempFsPath).catch(error => {
+          logger.warn(`Can't remove the temporary file ${tempFsPath}: ${error.message}`);
+        });
+      }
+    }
   }
 
   private _getGuardedTargetFs(): FileSystem {
@@ -141,10 +264,54 @@ export default class TransferTask implements Task {
     let targetFd; // Destination file
     let uploadFd; // Temp file or destination file when no temp file is used
     const uploadTarget = target + (useTempFile ? ".new" : "");
+    const { exclusive, beforeWrite } = this._TransferOption;
+
+    if (beforeWrite || exclusive) {
+      // A write that has a check reads the source first: a source that fails
+      // leaves the target as it is. The target is then checked, and opened
+      // only while the transfer may still start. Only the local writes of a
+      // sync have a check, and they do not keep the mode of their target.
+      const handle = await srcFs.get(src);
+      this._handle = handle;
+      // The source can fail during the checks: its error comes first.
+      let readError: Error | undefined;
+      handle.on('error', error => {
+        readError = readError || error;
+      });
+      let fd;
+      try {
+        if (beforeWrite) {
+          await beforeWrite();
+        }
+        if (this._cancelled) {
+          throw cancelledError();
+        }
+        if (readError) {
+          throw readError;
+        }
+        fd = await this._getGuardedTargetFs().open(uploadTarget, exclusive ? 'wx' : 'w');
+        if (readError) {
+          throw readError;
+        }
+      } catch (error) {
+        const failure = readError || error;
+        // A file that the opening created or emptied stays: it may not be the
+        // one of this transfer.
+        if (fd !== undefined) {
+          await targetFs.close(fd).catch(closeError => {
+            logger.warn(`Can't close ${uploadTarget}: ${closeError.message}`);
+          });
+        }
+        if (!handle.destroyed) {
+          FileSystem.abortReadableStream(handle);
+        }
+        throw failure;
+      }
+      uploadFd = fd;
 
     // Use mode first.
     // Then check perserveTargetMode and fallback to fallbackMode if fail to get mode of target
-    if (mode === undefined && perserveTargetMode) {
+    } else if (mode === undefined && perserveTargetMode) {
       if (useTempFile) {
         [targetFd, uploadFd] = await Promise.all([
           targetFs.open(target, 'r')  // Get handle for reading the target mode
@@ -181,6 +348,10 @@ export default class TransferTask implements Task {
     }
 
     try {
+      if (this._cancelled) {
+        FileSystem.abortReadableStream(this._handle);
+        throw cancelledError();
+      }
       if (useTempFile) {
         logger.info("uploading temp file: " + uploadTarget);
       }
@@ -208,16 +379,31 @@ export default class TransferTask implements Task {
       }
 
       if (useTempFile) {
+        // A cancelled upload does not replace its target, even when the queue of
+        // FTP starts the change later. Its temporary file is kept: another
+        // operation may write the same name.
+        const publishFs = targetFs.guardedBy(() => {
+          if (this._cancelled) {
+            logger.warn(`The upload was cancelled: ${uploadTarget} is kept and ${target} is unchanged`);
+            throw cancelledError();
+          }
+        });
         logger.info("moving from: " + target + ".new" + " to: " + target);
         if(openSsh) {
-          await targetFs.renameAtomic(uploadTarget, target);
+          await publishFs.renameAtomic(uploadTarget, target);
         } else {
+          let removed = false;
           try {
-            await targetFs.unlink(target);
+            await publishFs.unlink(target);
+            removed = true;
           } catch(error) {
+            if (this._cancelled) {
+              throw error;
+            }
             // Just ignore
           }
-          await targetFs.rename(uploadTarget, target);
+          // Once the target is removed, a cancellation does not leave it missing.
+          await (removed ? targetFs : publishFs).rename(uploadTarget, target);
         }
       }
 

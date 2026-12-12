@@ -5,11 +5,10 @@ import {
   TransferTask,
   TransferOption as TransferTaskTransferOption,
   TransferDirection,
-  fileOperations,
 } from '../../core';
 import { OnEnd } from '../../core/endEvent';
+import { IgnoreSide } from '../../core/fileService';
 import { FileHandleOption } from '../option';
-import { flatten } from '../../utils';
 import logger from '../../logger';
 import { getOpenTextDocuments } from '../../host';
 
@@ -21,23 +20,6 @@ type ExternalTransferOption<T extends InternalTransferOption> = Pick<
 >;
 
 type TransferOption = ExternalTransferOption<InternalTransferOption>;
-interface SyncOption extends TransferOption {
-  // delete extraneous files from dest dirs
-  delete?: boolean;
-
-  // skip creating new files on dest
-  skipCreate?: boolean;
-
-  // skip updating files that exist on dest
-  ignoreExisting?: boolean;
-
-  // update the dest only if a newer version is on the src filesystem
-  update?: boolean;
-
-  // make newest file to be present in both locations.
-  bothDiretions?: boolean;
-}
-
 interface BaseTransferHandleConfig {
   srcFsPath: string;
   targetFsPath: string;
@@ -58,12 +40,6 @@ interface TransferHandleConfig<T> extends BaseTransferHandleConfig {
   transferOption: T;
 }
 
-function getAltDirection(direction: TransferDirection) {
-  return direction === TransferDirection.LOCAL_TO_REMOTE
-    ? TransferDirection.REMOTE_TO_LOCAL
-    : TransferDirection.LOCAL_TO_REMOTE;
-}
-
 function assertActive({ assertActive: check }: BaseTransferHandleConfig) {
   if (check) {
     check();
@@ -82,20 +58,17 @@ function trackChange({ trackChange: track }: BaseTransferHandleConfig, change: P
   }
 }
 
+// The side of the files that a transfer reads.
+function srcSideOf({ transferDirection }: BaseTransferHandleConfig): IgnoreSide {
+  return transferDirection === TransferDirection.LOCAL_TO_REMOTE ? 'local' : 'remote';
+}
+
 export function isFileModified(
   a: Pick<FileEntry, 'mtime' | 'size'>,
   b: Pick<FileEntry, 'mtime' | 'size'>
 ): boolean {
   // compare time at seconds
   return Math.floor(a.mtime / 1000) !== Math.floor(b.mtime / 1000) || a.size !== b.size;
-}
-
-function toHash<T, R = T>(items: T[], key: string, transform?: (a: T) => R): { [key: string]: R } {
-  return items.reduce((hash, item) => {
-    const transformedItem = transform ? transform(item) : item;
-    hash[transformedItem[key]] = transformedItem;
-    return hash;
-  }, {});
 }
 
 async function transferFolder(
@@ -105,7 +78,7 @@ async function transferFolder(
   const { srcFsPath, targetFsPath, srcFs, transferOption } = config;
   const targetFs = getGuardedTargetFs(config);
 
-  if (transferOption.ignore && transferOption.ignore(srcFsPath)) {
+  if (transferOption.ignore && transferOption.ignore(srcFsPath, srcSideOf(config), true)) {
     return;
   }
 
@@ -151,7 +124,10 @@ async function transferFile(
   fileType: FileType,
   collect: (t: TransferTask) => void
 ) {
-  if (config.transferOption.ignore && config.transferOption.ignore(config.srcFsPath)) {
+  if (
+    config.transferOption.ignore &&
+    config.transferOption.ignore(config.srcFsPath, srcSideOf(config), false)
+  ) {
     return;
   }
 
@@ -226,249 +202,7 @@ async function transferWithType(
   }
 }
 
-async function removeFile(file: string, fs: FileSystem, fileType: FileType, option) {
-  if (option.ignore && option.ignore(file)) {
-    return;
-  }
-
-  switch (fileType) {
-    case FileType.Directory:
-      await fileOperations.removeDir(file, fs, option);
-      logger.info('folder removed.');
-      break;
-    case FileType.File:
-    case FileType.SymbolicLink:
-      await fileOperations.removeFile(file, fs, option);
-      logger.info('file removed.');
-      break;
-    default:
-      break;
-  }
-}
-
-async function _sync(
-  config: TransferHandleConfig<SyncOption>,
-  collect: (t: TransferTask) => void,
-  deleted: FileEntry[]
-) {
-
-  const { srcFsPath, targetFsPath, srcFs, transferOption, transferDirection } = config;
-  const targetFs = getGuardedTargetFs(config);
-  if (transferOption.ignore && transferOption.ignore(srcFsPath)) {
-    return;
-  }
-
-  const altDirection = getAltDirection(transferDirection);
-  const syncFiles = (srcFileEntries: FileEntry[], desFileEntries: FileEntry[]) => {
-    const srcFileTable = toHash(srcFileEntries, 'id', fileEntry => ({
-      ...fileEntry,
-      id: fileEntry.name,
-    }));
-
-    const desFileTable = toHash(desFileEntries, 'id', fileEntry => ({
-      ...fileEntry,
-      id: fileEntry.name,
-    }));
-
-    const file2trans: [string, string, TransferDirection, InternalTransferOption][] = [];
-    const dir2trans: [string, string][] = [];
-    const dir2sync: [string, string][] = [];
-
-    const fileMissed: string[] = [];
-    const dirMissed: string[] = [];
-
-    Object.keys(srcFileTable).forEach(id => {
-      const srcFile = srcFileTable[id];
-      const desFile = desFileTable[id];
-      delete desFileTable[id];
-
-      // files exist on both side
-      if (desFile) {
-        if (transferOption.ignoreExisting) {
-          return;
-        }
-
-        let from: FileEntry = srcFile;
-        let to: FileEntry = desFile;
-        let direction: TransferDirection = transferDirection;
-        switch (from.type) {
-          case FileType.Directory:
-            dir2sync.push([from.fspath, to.fspath]);
-            break;
-          case FileType.File:
-          case FileType.SymbolicLink:
-            if (transferOption.bothDiretions) {
-              // from new to old
-              if (desFile.mtime > srcFile.mtime) {
-                from = desFile;
-                to = srcFile;
-                direction = altDirection;
-              }
-            }
-
-            if (transferOption.update) {
-              if (from.mtime <= to.mtime) {
-                return;
-              }
-            }
-
-            // only transfer changed files
-            if (isFileModified(from, to)) {
-              file2trans.push([
-                from.fspath,
-                to.fspath,
-                direction,
-                {
-                  ...transferOption,
-                  mode: to.mode, // prefer target mode
-                  mtime: from.mtime,
-                  atime: from.atime,
-                },
-              ]);
-            }
-            break;
-          default:
-          // do not process
-        }
-        return;
-      }
-
-      // files exist only on src
-      if (transferOption.skipCreate) {
-        return;
-      }
-
-      const fspath = targetFs.pathResolver.join(targetFsPath, srcFile.name);
-      switch (srcFile.type) {
-        case FileType.Directory:
-          dir2trans.push([srcFile.fspath, fspath]);
-          break;
-        case FileType.File:
-        case FileType.SymbolicLink:
-          file2trans.push([
-            srcFile.fspath,
-            fspath,
-            transferDirection,
-            {
-              ...transferOption,
-              fallbackMode: srcFile.mode,
-              mtime: srcFile.mtime,
-              atime: srcFile.atime,
-            },
-          ]);
-          break;
-        default:
-        // do not process
-      }
-    });
-
-    // files exist only on target
-    if (transferOption.bothDiretions) {
-      if (transferOption.skipCreate !== true) {
-        Object.keys(desFileTable).forEach(id => {
-          const file = desFileTable[id];
-          const fspath = srcFs.pathResolver.join(srcFsPath, file.name);
-          switch (file.type) {
-            case FileType.Directory:
-              dir2trans.push([file.fspath, fspath]);
-              break;
-            case FileType.File:
-            case FileType.SymbolicLink:
-              file2trans.push([
-                file.fspath,
-                fspath,
-                altDirection,
-                {
-                  ...transferOption,
-                  fallbackMode: file.mode,
-                  mtime: file.mtime,
-                  atime: file.atime,
-                },
-              ]);
-              break;
-            default:
-            // do not process
-          }
-        });
-      }
-    } else if (transferOption.delete) {
-      Object.keys(desFileTable).forEach(id => {
-        const file = desFileTable[id];
-        deleted.push(file);
-        switch (file.type) {
-          case FileType.Directory:
-            dirMissed.push(file.fspath);
-            break;
-          case FileType.File:
-          case FileType.SymbolicLink:
-            fileMissed.push(file.fspath);
-            break;
-          default:
-          // do not process
-        }
-      });
-    }
-
-    // side-effect
-    assertActive(config);
-    fileMissed.forEach(file =>
-      trackChange(config, removeFile(file, targetFs, FileType.File, transferOption))
-    );
-    dirMissed.forEach(file =>
-      trackChange(config, removeFile(file, targetFs, FileType.Directory, transferOption))
-    );
-
-    const transFilePromise = file2trans.map(([src, target, direction, option]) =>
-      transferFile(
-        {
-          ...config,
-          transferDirection: direction,
-          transferOption: option,
-          srcFsPath: src,
-          targetFsPath: target,
-        },
-        FileType.File,
-        collect
-      )
-    );
-
-    const transDirPromise = dir2trans.map(([src, target]) =>
-      transferFolder(
-        {
-          ...config,
-          srcFsPath: src,
-          targetFsPath: target,
-        },
-        collect
-      )
-    );
-
-    const syncPromise = dir2sync.map(([src, target]) =>
-      _sync(
-        {
-          ...config,
-          srcFsPath: src,
-          targetFsPath: target,
-        },
-        collect,
-        deleted
-      )
-    );
-
-    return Promise.all([...transFilePromise, ...transDirPromise, ...syncPromise]).then(flatten);
-  };
-
-  // create dir here so we don't have to ensure it for children files.
-  await targetFs.ensureDir(targetFsPath);
-
-  const files = await Promise.all([
-    srcFs.list(srcFsPath).catch(err => []),
-    targetFs.list(targetFsPath).catch(err => []),
-  ]);
-  await syncFiles(...files);
-}
-
-export { TransferOption, SyncOption, TransferDirection };
+export { TransferOption, TransferDirection };
 
 export async function transfer(
   config: TransferHandleConfig<TransferOption>,
@@ -484,13 +218,4 @@ export async function transfer(
     dirPerm: config?.dirPerm
   };
   await transferWithType({ ...config, transferOption, ensureDirExist: true }, stat.type, collect);
-}
-
-export async function sync(
-  config: TransferHandleConfig<SyncOption>,
-  collect: (t: TransferTask) => void
-): Promise<FileEntry[]> {
-  const deleted: FileEntry[] = [];
-  await _sync(config, collect, deleted);
-  return deleted;
 }

@@ -100,7 +100,7 @@ describe('uploadFile', () => {
     await uploadFile(createContext(ignoreSource), { srcFsPath: '/tmp/commit/src/a.js' });
 
     expect(ignoreSource).toHaveBeenCalledTimes(1);
-    expect(ignoreSource).toHaveBeenCalledWith('/local/src/a.js');
+    expect(ignoreSource).toHaveBeenCalledWith('/local/src/a.js', 'local');
     expect(fs.readFileSync('/remote/src/a.js', 'utf8')).toBe('committed');
   });
 

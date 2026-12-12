@@ -95,13 +95,20 @@ export interface FileServiceConfig
   };
 }
 
+// The side tells which context a path is relative to: a remote path can look
+// like a local one, for example `/var/www/app-prod` beside `/var/www/app`.
+export type IgnoreSide = 'local' | 'remote';
+// `side` is required for the callers, which know it. Without it, the side is
+// guessed from the path, for the callers that are not typed.
+export type IgnoreFn = (fsPath: string, side: IgnoreSide, isDirectory?: boolean) => boolean;
+
 export interface ServiceConfig
   extends Root,
     Host,
     Omit<ServiceOption, 'ignore'>,
     SftpOption,
     FtpOption {
-  ignore?: ((fsPath: string) => boolean) | null;
+  ignore?: IgnoreFn | null;
 }
 
 export interface WatcherService {
@@ -115,6 +122,15 @@ interface TransferScheduler {
   add(x: TransferTask): void;
   run(): Promise<void>;
   stop(): void;
+}
+
+// A command that the user can cancel, beyond its transfers: a sync, from the
+// comparison to its deletions.
+export interface CancellableOperation {
+  readonly isCancelled: boolean;
+  // Tells when it is cancelled.
+  readonly onCancel: OnEnd;
+  end(): void;
 }
 
 type ConfigValidator = (x: any) => { message: string } | undefined;
@@ -148,6 +164,20 @@ function filesIgnoredFromConfig(config: FileServiceConfig): string[] {
 
 // The base directory has a lower-case drive letter on Windows, but a local
 // path can have an upper-case one.
+// Whether a path is in the local context, when its side is not given.
+function isLocalPath(fsPath: string, localContext: string): boolean {
+  // vscode will always return path with / as separator
+  const normalizedPath = lowerCaseDriveLetter(path.normalize(fsPath));
+  const context = lowerCaseDriveLetter(localContext);
+  if (normalizedPath === context) {
+    return true;
+  }
+
+  // `/var/www/app` does not contain `/var/www/app-prod`.
+  const prefix = context.endsWith(path.sep) ? context : context + path.sep;
+  return normalizedPath.startsWith(prefix);
+}
+
 function lowerCaseDriveLetter(fsPath: string): string {
   if (process.platform === 'win32' && fsPath.charAt(1) === ':') {
     return fsPath.charAt(0).toLowerCase() + fsPath.slice(1);
@@ -414,9 +444,15 @@ enum Event {
 }
 
 // The work of a service that is disposed is refused or given up.
-class InactiveServiceError extends Error {
+export class InactiveServiceError extends Error {
   constructor() {
     super('This configuration is not active any more');
+  }
+}
+
+export class CancelledError extends Error {
+  constructor() {
+    super('The command was cancelled');
   }
 }
 
@@ -429,6 +465,7 @@ export default class FileService {
   private _profiles: string[];
   private _pendingTransferTasks: Set<TransferTask> = new Set();
   private _transferSchedulers: TransferScheduler[] = [];
+  private _operations: Set<{ cancel(): void }> = new Set();
   private _config: FileServiceConfig;
   private _isDisposed: boolean = false;
   private readonly _ending: EndEvent = new EndEvent();
@@ -486,11 +523,36 @@ export default class FileService {
   }
 
   isTransferring() {
-    return this._transferSchedulers.length > 0;
+    return this._transferSchedulers.length > 0 || this._operations.size > 0;
+  }
+
+  startOperation(): CancellableOperation {
+    const cancelling = new EndEvent();
+    let isCancelled = false;
+    const entry = {
+      cancel: () => {
+        isCancelled = true;
+        cancelling.emit(new CancelledError());
+      },
+    };
+    this._operations.add(entry);
+    return {
+      get isCancelled() {
+        return isCancelled;
+      },
+      onCancel: cancelling.on,
+      end: () => {
+        this._operations.delete(entry);
+      },
+    };
   }
 
   cancelTransferTasks() {
     // keep the order
+    // 0. the commands that are not transferring yet, or not any more
+    this._operations.forEach(operation => operation.cancel());
+    this._operations.clear();
+
     // 1, remove tasks not start
     this._transferSchedulers.forEach(transfer => transfer.stop());
     this._transferSchedulers.length = 0;
@@ -508,12 +570,19 @@ export default class FileService {
     this._eventEmitter.on(Event.AFTER_TRANSFER, listener);
   }
 
-  createTransferScheduler(concurrency): TransferScheduler {
+  // `onTaskDone` gets the end of each task of this scheduler only.
+  createTransferScheduler(
+    concurrency,
+    onTaskDone?: (err: Error | null, task: TransferTask) => void
+  ): TransferScheduler {
     const fileService = this;
     const scheduler = new Scheduler({
       autoStart: false,
       concurrency,
     });
+    if (onTaskDone) {
+      scheduler.onTaskDone((err, task) => onTaskDone(err, task as TransferTask));
+    }
     scheduler.onTaskStart(task => {
       this._pendingTransferTasks.add(task as TransferTask);
       this._eventEmitter.emit(Event.BEFORE_TRANSFER, task);
@@ -696,24 +765,19 @@ export default class FileService {
     }
 
     const ignore = Ignore.from(ignoreConfig);
-    const ignoreFunc = fsPath => {
-      // vscode will always return path with / as separator
-      const normalizedPath = path.normalize(fsPath);
-      let relativePath;
-      if (
-        lowerCaseDriveLetter(normalizedPath).indexOf(
-          lowerCaseDriveLetter(localContext)
-        ) === 0
-      ) {
-        // local path
-        relativePath = path.relative(localContext, fsPath);
-      } else {
-        // remote path
-        relativePath = upath.relative(remoteContext, fsPath);
-      }
+    const ignoreFunc: IgnoreFn = (fsPath, side?, isDirectory?) => {
+      const isLocal = side ? side === 'local' : isLocalPath(fsPath, localContext);
+      const relativePath = isLocal
+        ? path.relative(localContext, fsPath)
+        : upath.relative(remoteContext, fsPath);
 
       // skip root
-      return relativePath !== '' && ignore.ignores(relativePath);
+      if (relativePath === '') {
+        return false;
+      }
+
+      // A pattern that ends with a slash only matches a folder.
+      return ignore.ignores(isDirectory ? `${relativePath}/` : relativePath);
     };
 
     return ignoreFunc;

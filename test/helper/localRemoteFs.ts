@@ -7,7 +7,7 @@ import RemoteFileSystem from '../../src/core/fs/remoteFileSystem';
 // @ts-ignore
 export default class LocalRemoteFileSystem extends RemoteFileSystem {
   _createClient() {
-    return {};
+    return { isClosed: false, onEnd: () => () => undefined };
   }
 
   toFileStat(stat: fs.Stats): FileStats {
