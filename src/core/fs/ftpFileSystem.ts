@@ -327,22 +327,34 @@ export default class FTPFileSystem extends RemoteFileSystem {
     }
   }
 
+  /**
+   * With `strict`, a listing that may be incomplete is an error: the library
+   * gives no result when the listing is aborted, and a line that it fails to
+   * parse would hide an entry. A sync must not take a missing entry for one
+   * that does not exist.
+   */
   async list(
     dir: string,
-    { showHiddenFiles = false } = {}
+    { showHiddenFiles = false, strict = false } = {}
   ): Promise<FileEntry[]> {
     // -al flag only get partially support
     const stats = await this.atomicList(dir);
+    if (!Array.isArray(stats)) {
+      if (strict) {
+        throw new Error(`The listing of ${dir} is incomplete`);
+      }
+      return [];
+    }
 
-    return (
-      stats
-        // item will be a string if ftp fail to parse it (https://github.com/liximomo/vscode-sftp/issues/308)
-        // we simply ignore it by check whether it has a name property
-        .filter(item => item.name && item.name !== '.' && item.name !== '..')
-        .map(item =>
-          this.toFileEntry(this.pathResolver.join(dir, item.name), item)
-        )
-    );
+    // item will be a string if ftp fail to parse it (https://github.com/liximomo/vscode-sftp/issues/308)
+    // we simply ignore it by check whether it has a name property
+    if (strict && stats.some(item => !item || !item.name)) {
+      throw new Error(`The listing of ${dir} has an entry that cannot be read`);
+    }
+
+    return stats
+      .filter(item => item.name && item.name !== '.' && item.name !== '..')
+      .map(item => this.toFileEntry(this.pathResolver.join(dir, item.name), item));
   }
 
   async unlink(path: string): Promise<void> {
@@ -372,15 +384,16 @@ export default class FTPFileSystem extends RemoteFileSystem {
     return this.queue.add(task);
   }
 
-  private async atomicList(path: string): Promise<any[]> {
+  // The result is undefined when the listing is aborted.
+  private async atomicList(path: string): Promise<any[] | undefined> {
     const task = () =>
-      new Promise<any[]>((resolve, reject) => {
+      new Promise<any[] | undefined>((resolve, reject) => {
         this.ftp.list(path, (err, stats) => {
           if (err) {
             return reject(err);
           }
 
-          resolve(stats || []);
+          resolve(stats);
         });
       });
 

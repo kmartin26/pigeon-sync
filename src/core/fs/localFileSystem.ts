@@ -14,6 +14,8 @@ export default class LocalFileSystem extends FileSystem {
       mode: stat.mode & parseInt('777', 8),
       mtime: stat.mtime.getTime(),
       atime: stat.atime.getTime(),
+      // Some file systems have no inode numbers.
+      id: stat.ino ? `${stat.dev}:${stat.ino}` : undefined,
     };
   }
 

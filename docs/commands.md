@@ -41,13 +41,19 @@ Download the entire folder the current file is located in.
 1. Any files that exist on both local and remote that have a different timestamp between local and remote are copied over.
 2. Any files that only exist on the local are copied over.
 
+Both folders are compared before anything is changed. The command stops without changes when a folder cannot be read or when two entries conflict. A symbolic link is synced as a link. A folder that [ignore](configuration.md#ignore) excludes is not synced.
+
 You can change the default behavior by [syncOption](configuration.md#syncoption).
 
 ### SFTP: Sync Remote -> Local
 Same as `Sync Local -> Remote`, but in the opposite direction.
 
+A new local file is created only if nothing appeared at its path since the comparison, and a local file is replaced only if it did not change since then. Otherwise the local file is kept and its transfer fails. A file that a failed download leaves is not removed: the command cannot be sure that it is its own.
+
 ### SFTP: Sync Both Directions
 Compare file modification times, and will always perform the action that causes the newest file to be present in both locations.
+
+Each copy uses the settings of its own direction: a download does not use the upload settings, such as `useTempFile`. A local file is written only once the remote file is completely downloaded, and only if it did not change, or appear, after the comparison. The command stops without changes when a local file to replace has unsaved changes. A new local file needs a file system with hard links (FAT32 and exFAT have none, and some network shares may not support them): otherwise it is not created and its transfer fails. The command never deletes a file that exists on only one side, but an upload with `useTempFile` can remove the old version of a file just before the new one takes its place.
 
 *Only [skipCreate](configuration.md#syncoptionskipcreate) and [ignoreExisting](configuration.md#syncoptionignoreexisting) are valid for this command.*
 

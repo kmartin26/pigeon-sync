@@ -1,3 +1,5 @@
+import { IgnoreFn } from '../core/fileService';
+
 export interface FileHandleOption {
-  ignore?: ((filepath: string) => boolean) | null;
+  ignore?: IgnoreFn | null;
 }

@@ -11,7 +11,7 @@ function configIngoreFilterCreator(config) {
     return;
   }
 
-  return file => !config.ignore(file.fsPath);
+  return file => !config.ignore(file.fsPath, 'remote', file.type === FileType.Directory);
 }
 
 function createFileSelector(filterCreator?) {

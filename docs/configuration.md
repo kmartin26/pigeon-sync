@@ -201,6 +201,8 @@ Upload on every save operation of VSCode.
 ### useTempFile
 Upload temp file on every save operation of VSCode to avoid breaking a webpage when a user accesses it while the file is still being uploaded (is incomplete).
 
+Outside a sync, an existing `<name>.new` file is replaced. A sync stops without changes when it finds `<name>.new` next to a file that it uploads. When an upload is cancelled after `<name>.new` is created but before the target file is replaced, `<name>.new` is kept on the server and the target file is not changed. Without [openSsh](#openssh), the target file is removed before `<name>.new` takes its name: once that removal is done, a cancellation no longer stops the upload.
+
 | Key | Value | Default |
 | --- | --- | --- |
 | *useTempFile* | *boolean* | `false` |
@@ -266,7 +268,11 @@ Configure the behavior of the `Sync` command.
 | *syncOption* | *object* | `{}` |
 
 #### syncOption.delete
-Delete extraneous files from destination directories.
+Delete extraneous files from destination directories. **This option deletes files.**
+
+A sync compares both folders before it changes anything. Nothing is transferred or deleted when a folder cannot be read, or when two entries conflict (for example a file and a folder with the same name, a symbolic link and a file with the same name, or two names that differ only by case). The deletions start only after every transfer succeeded. Just before each deletion, folder creation or local write, the sync checks that the folders above it, up to the synced folder, are still folders and not symbolic links. Only their type is checked: a folder replaced by another folder at the same path is not detected. When the synced local folder is itself a symbolic link, the sync also checks that it still leads to the same folder. Just before each deletion and each local write, it also checks that the entry itself is still as the comparison saw it: the same type, and for a file or a link the same size and date. On a local disk, it also compares the identity of the entry (its inode), for folders too. A new local file is created only if nothing appeared at its path. An entry that changed, or that cannot be checked, is left as it is and reported. These checks are not atomic: a change made by another program between a check and the change itself can still be missed. On the server, SFTP and FTP give no identity, and their dates are less precise (to the second, and with FTP often to the minute or the day), so a file replaced there by another one of the same size and date is not detected. In particular, when a folder on the server is replaced by another one during the sync, a file of the new folder with the same name, size and date as a file to delete is deleted, and so is an empty folder with the name of a folder to delete. Uploads to the server are not checked this way. Do not run a sync with `delete` while other programs change the synced folders.
+
+Files that match [ignore](#ignore) are never deleted, even inside a folder that is deleted: such a folder is kept with them. A folder is deleted only once it is empty. When the sync downloads from an FTP server, local hidden files (names that start with a dot) are not deleted, since some servers do not list hidden files. With FTP, names that contain characters other than printable ASCII (for example accented letters) may not be read correctly from the server, so the same file could be seen under two different names. A sync that uses FTP with `delete`, `update`, `ignoreExisting` or both directions therefore stops without changes when a compared folder, on either side, contains such a name. Any sync that uses FTP also stops when it cannot tell whether the synced folder exists on the server. Sync such folders without these options: the files that the other settings select are then copied, and a file with such a name can be created under a wrong name. The output lists the deletions that were done, failed or not run.
 
 | Key | Value |
 | --- | --- |
@@ -306,6 +312,8 @@ Update the destination only if a newer version is on the source filesystem.
 
 ### useTempFile
 Upload temp file on every save operation of VSCode to avoid breaking a webpage when a user accesses it while the file is still being uploaded (is incomplete).
+
+Outside a sync, an existing `<name>.new` file is replaced. A sync stops without changes when it finds `<name>.new` next to a file that it uploads. When an upload is cancelled after `<name>.new` is created but before the target file is replaced, `<name>.new` is kept on the server and the target file is not changed. Without [openSsh](#openssh), the target file is removed before `<name>.new` takes its name: once that removal is done, a cancellation no longer stops the upload.
 
 | Key | Value | Default |
 | --- | --- | --- |

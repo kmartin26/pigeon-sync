@@ -63,10 +63,10 @@ import { getOpenTextDocuments } from '../../host';
 import FTPClient from '../../core/remote-client/ftpClient';
 import SSHClient from '../../core/remote-client/sshClient';
 import localFs from '../../core/localFs';
-import logger from '../../logger';
 import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
 import { uploadFile, uploadFolder, downloadFolder, sync2Remote, sync2Local } from '../transfer';
+import { planSync } from '../transfer/syncPlan';
 import { removeRemote } from '../remove';
 import { createRemoteFile, createRemoteFolder } from '../create';
 import { renameRemote } from '../rename';
@@ -357,10 +357,10 @@ describe('document with unsaved changes', () => {
 describe('change in progress', () => {
   test('SFTP: the files of a folder are kept when they are not deleted yet', async () => {
     let listed!: (error: null, entries: object[]) => void;
-    const file = { isDirectory: () => false, isFile: () => true, mode: 0o644, size: 1 };
+    const file = { isDirectory: () => false, isFile: () => true, mode: 0o644, size: 1, mtime: 1, atime: 1 };
     const directory = { ...file, isDirectory: () => true, isFile: () => false };
     const sftp = {
-      lstat: jest.fn((fsPath, cb) => cb(null, directory)),
+      lstat: jest.fn((fsPath, cb) => cb(null, fsPath.endsWith("/a") ? file : directory)),
       readdir: jest.fn((fsPath, cb) => (listed = cb)),
       unlink: jest.fn((fsPath, cb) => cb(null)),
       rmdir: jest.fn((fsPath, cb) => cb(null)),
@@ -468,10 +468,12 @@ type Tree = { [folder: string]: [string, '-' | 'd' | 'l'][] };
 
 // The commands do not answer until the test tells them to. The deletion of a
 // folder is the one of the library: `list` and `_send` are its only way out.
-function createFtpClient(tree: Tree): any {
+// With `missing`, the listing of a folder that the tree does not have fails.
+function createFtpClient(tree: Tree, { missing = false } = {}): any {
   const ftp = new FtpLibrary();
   const commands: string[] = [];
   const replies: ((error: Error | null) => void)[] = [];
+  const pending: string[] = [];
   // The state of the connection is the one of the client itself.
   ftp.list = function(fsPath, cb) {
     expect(this === ftp).toBe(true);
@@ -482,19 +484,31 @@ function createFtpClient(tree: Tree): any {
       size: 1,
       date: new Date(0),
     }));
-    replies.push(error => cb(error, entries));
+    pending.push(`LIST ${fsPath}`);
+    replies.push(error =>
+      missing && !tree[fsPath] ? cb(error || new Error('550 No such file')) : cb(error, entries)
+    );
   };
   ftp._send = function(command, cb) {
     expect(this === ftp).toBe(true);
     commands.push(command);
+    pending.push(command);
     replies.push(cb);
   };
   // Answer the oldest command that has no answer yet.
   const reply = async (error: Error | null = null) => {
+    pending.shift();
     replies.shift()!(error);
     await settle();
   };
-  return { ftp, commands, reply, isWaiting: () => replies.length > 0 };
+  // Answer the listings, up to the next command that changes something.
+  const answerLists = async () => {
+    while (pending.length && pending[0].startsWith('LIST')) {
+      await reply();
+    }
+  };
+  const deletions = () => commands.filter(command => command.startsWith('DELE'));
+  return { ftp, commands, reply, answerLists, deletions, isWaiting: () => replies.length > 0 };
 }
 
 function createFs(Constructor, fsClient): any {
@@ -526,7 +540,7 @@ describe('change that a transfer does not wait for', () => {
   });
 
   describe('SFTP: deletion of a folder during a sync', () => {
-    const directory = { isDirectory: () => true, isFile: () => false, mode: 0o755, size: 1 };
+    const directory = { isDirectory: () => true, isFile: () => false, mode: 0o755, size: 1, mtime: 1, atime: 1 };
     const file = { ...directory, isDirectory: () => false, isFile: () => true };
     let sftp;
     let listed: (error: Error | null, entries?: object[]) => void;
@@ -544,6 +558,7 @@ describe('change that a transfer does not wait for', () => {
         }),
         unlink: jest.fn((fsPath, cb) => cb(null)),
         rmdir: jest.fn((fsPath, cb) => cb(null)),
+        lstat: jest.fn((fsPath, cb) => cb(null, fsPath.endsWith("/a") ? file : directory)),
       };
       remoteFs = createFs(SFTPFileSystem, sftp);
       state = follow(sync2Remote(createContext('empty', DELETE)));
@@ -567,9 +582,7 @@ describe('change that a transfer does not wait for', () => {
       await settle();
 
       expect(state()).toBe(NOT_ACTIVE);
-      expect(logger.error).toHaveBeenCalledWith(
-        expect.objectContaining({ message: 'No response from server' })
-      );
+      expect(sftp.unlink).not.toHaveBeenCalled();
     });
 
     test('the command fails when the connection is closed during the listing', async () => {
@@ -628,17 +641,14 @@ describe('change that a transfer does not wait for', () => {
     });
   });
 
-  test.each<[string, string, () => Promise<unknown>]>([
-    ['deletion', 'unlink', () => sync2Remote(createContext('one', DELETE))],
-    ['permissions of the folder', 'chmod', () => uploadFile(createContext('one/a', { dirPerm: 755 }))],
-  ])('%s: the command fails even if the running transfer succeeds', async (_, method, run) => {
+  test('permissions of the folder: the command fails even if the running transfer succeeds', async () => {
     let refuse!: (error: Error) => void;
-    Object.defineProperty(remoteFs, method, {
+    Object.defineProperty(remoteFs, 'chmod', {
       value: () => new Promise((resolve, reject) => (refuse = reject)),
     });
     vol.fromJSON({ '/local/one/a': 'local a', '/remote/one/old': 'old' });
     const held = holdAfter(remoteFs, 'put');
-    const state = follow(run());
+    const state = follow(uploadFile(createContext('one/a', { dirPerm: 755 })));
     await settle();
     expect(held.isReached()).toBe(true);
     service.dispose();
@@ -652,9 +662,28 @@ describe('change that a transfer does not wait for', () => {
     expect(vol.readFileSync('/remote/one/a', 'utf8')).toBe('local a');
   });
 
-  test('a change made before the service is disposed is not a failure', async () => {
+  // The deletions of a sync start once its transfers are over.
+  test('deletion: the command fails when the service is disposed during a deletion', async () => {
+    let refuse!: (error: Error) => void;
+    Object.defineProperty(remoteFs, 'unlink', {
+      value: () => new Promise((resolve, reject) => (refuse = reject)),
+    });
     vol.fromJSON({ '/local/one/a': 'local a', '/remote/one/old': 'old' });
-    const held = holdAfter(remoteFs, 'put');
+    const state = follow(sync2Remote(createContext('one', DELETE)));
+    await settle();
+    expect(vol.readFileSync('/remote/one/a', 'utf8')).toBe('local a');
+    expect(refuse).toBeDefined();
+    service.dispose();
+    refuse(new Error('No response from server'));
+    await settle();
+
+    expect(state()).toBe(NOT_ACTIVE);
+    expect(vol.readFileSync('/remote/one/old', 'utf8')).toBe('old');
+  });
+
+  test('a deletion that is done before the service is disposed is not a failure', async () => {
+    vol.fromJSON({ '/local/one/a': 'local a', '/remote/one/old': 'old' });
+    const held = holdAfter(remoteFs, 'unlink');
     const state = follow(sync2Remote(createContext('one', DELETE)));
     await settle();
     expect(held.isReached()).toBe(true);
@@ -664,6 +693,20 @@ describe('change that a transfer does not wait for', () => {
     await settle();
 
     expect(state()).toBe('done');
+  });
+
+  test('a transfer that is done before the service is disposed is not a failure', async () => {
+    vol.fromJSON({ '/local/one/a': 'local a' });
+    const held = holdAfter(remoteFs, 'put');
+    const state = follow(sync2Remote(createContext('one', DELETE)));
+    await settle();
+    expect(held.isReached()).toBe(true);
+    service.dispose();
+    held.release();
+    await settle();
+
+    expect(state()).toBe('done');
+    expect(vol.readFileSync('/remote/one/a', 'utf8')).toBe('local a');
   });
 
   describe('FTP: permissions of a folder, behind a command of another service', () => {
@@ -754,7 +797,7 @@ describe('change that a transfer does not wait for', () => {
 describe('SFTP: connection closed during the listing of a folder to delete', () => {
   const READDIR = 12;
   const CLOSE = 4;
-  const directory = { isDirectory: () => true, isFile: () => false, mode: 0o755, size: 1 };
+  const directory = { isDirectory: () => true, isFile: () => false, mode: 0o755, size: 1, mtime: 1, atime: 1 };
   const file = { ...directory, isDirectory: () => false, isFile: () => true };
   const remote = jest.requireActual('../../core/remoteFs');
   const sizes = () => [remoteFs.getClient()._ending.size, (service as any)._ending.size];
@@ -774,6 +817,7 @@ describe('SFTP: connection closed during the listing of a folder to delete', () 
     sftp.unlink = jest.fn((fsPath, cb) => cb(null));
     sftp.rmdir = jest.fn((fsPath, cb) => cb(null));
     sftp.opendir = (fsPath, cb) => cb(null, Buffer.from('handle'));
+    sftp.lstat = (fsPath, cb) => cb(null, fsPath.endsWith('/a') ? file : directory);
     const { readdir } = sftp;
     sftp.readdir = function(where, ...args) {
       if (where === '/remote/empty') {
@@ -793,7 +837,7 @@ describe('SFTP: connection closed during the listing of a folder to delete', () 
     });
     (releaseRemoteFs as jest.Mock).mockImplementation(remote.releaseRemoteFs);
 
-    const config = { ...DELETE, host: 'ssh.example.com', username: 'user', password: 'p' };
+    const config = { ...DELETE, host: 'ssh.example.com', username: 'user', password: 'p', remoteTimeOffsetInHours: 0 };
     state = follow(sync2Remote(createContext('empty', config)));
     await settle();
     client.emit('ready');
@@ -856,7 +900,8 @@ describe('SFTP: connection closed during the listing of a folder to delete', () 
   });
 
   test('the folder is deleted otherwise', async () => {
-    expect(sizes()).toEqual([1, 0]);
+    // The listing waits for the end of the connection and of the service.
+    expect(sizes()).toEqual([1, 1]);
     const request: any = Object.values(sftp._requests)[0];
     sftp._requests = {};
     request.cb(undefined, [{ filename: 'a', attrs: file }]);
@@ -916,12 +961,15 @@ describe('FTP: connection closed during the deletions of a sync', () => {
       username: 'user',
       password: 'p',
       connectTimeout: 1,
+      remoteTimeOffsetInHours: 0,
     };
     state = follow(sync2Remote(createContext('empty', config)));
     await settle();
-    await client.reply();
-    await client.reply();
+    await client.answerLists();
+    // Each deletion checks its folder, then the entry itself.
     expect(client.commands).toEqual([
+      'LIST /remote',
+      'LIST /remote/empty',
       'LIST /remote',
       'LIST /remote/empty',
       'DELE /remote/empty/old',
@@ -945,12 +993,10 @@ describe('FTP: connection closed during the deletions of a sync', () => {
   test('the command succeeds when the files are deleted before', async () => {
     await client.reply();
     expect(state()).toBe('pending');
+    await client.answerLists();
     await client.reply();
 
-    expect(client.commands.slice(-2)).toEqual([
-      'DELE /remote/empty/old',
-      'DELE /remote/empty/older',
-    ]);
+    expect(client.deletions()).toEqual(['DELE /remote/empty/old', 'DELE /remote/empty/older']);
     expect(state()).toBe('done');
   });
 
@@ -967,7 +1013,8 @@ describe('FTP: connection closed during the deletions of a sync', () => {
     ['the service is disposed', () => service.dispose()],
   ])('the command succeeds when %s after the last answer', async (_, close) => {
     await client.reply();
-    expect(client.commands[3]).toBe('DELE /remote/empty/older');
+    await client.answerLists();
+    expect(client.deletions()[1]).toBe('DELE /remote/empty/older');
     const replied = client.reply();
     close();
     await replied;
@@ -984,7 +1031,7 @@ describe('FTP: connection closed during the deletions of a sync', () => {
     await replied;
 
     expect(state()).toBe(error);
-    expect(client.commands).toHaveLength(3);
+    expect(client.deletions()).toHaveLength(1);
   });
 
   test('a late answer does not change the failure', async () => {
@@ -998,6 +1045,8 @@ describe('FTP: connection closed during the deletions of a sync', () => {
   // Another service can keep the connection open.
   test('the last command that is sent before the service is disposed counts', async () => {
     await client.reply();
+    await client.answerLists();
+    expect(client.deletions()).toHaveLength(2);
     service.dispose();
     await settle();
     expect(state()).toBe('pending');
@@ -1032,8 +1081,7 @@ describe('FTP: a change that is over', () => {
   async function start() {
     const state = follow(sync2Remote(createContext('empty', DELETE)));
     await settle();
-    await client.reply();
-    await client.reply();
+    await client.answerLists();
     expect(client.commands.slice(-1)).toEqual(['DELE /remote/empty/old']);
     return state;
   }
@@ -1177,5 +1225,211 @@ describe('FTP: deletion of a folder', () => {
     expect(state()).toBe(NOT_ACTIVE);
     expect(otherState()).toBe('done');
     expect(client.commands).toEqual([...expected.slice(0, 2), ...expected]);
+  });
+});
+
+describe('FTP: listings of a sync', () => {
+  let client;
+
+  beforeEach(() => {
+    vol.mkdirSync('/local/empty');
+  });
+
+  test('a listing without a result stops the sync', async () => {
+    client = createFtpClient({ '/remote': [['empty', 'd']], '/remote/empty': [['old', '-']] });
+    const list = client.ftp.list;
+    // The library answers nothing when the listing is aborted.
+    client.ftp.list = function(fsPath, cb) {
+      list.call(this, fsPath, fsPath === '/remote/empty' ? error => cb(error) : cb);
+    };
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    const state = follow(sync2Remote(createContext('empty', DELETE)));
+    await settle();
+    await client.reply();
+    await client.reply();
+
+    expect(state()).toBe('The listing of /remote/empty is incomplete');
+    expect(client.commands).toEqual(['LIST /remote', 'LIST /remote/empty']);
+  });
+
+  test('a hidden local file is kept, since FTP may not list it', async () => {
+    client = createFtpClient({ '/remote': [['empty', 'd']], '/remote/empty': [] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    vol.fromJSON({ '/local/empty/.env': 'secret', '/local/empty/gone': 'gone' });
+    const state = follow(sync2Local(createContext('empty', DELETE)));
+    await settle();
+    await client.reply();
+    await client.reply();
+    await settle();
+
+    expect(state()).toBe('done');
+    expect(client.commands).toEqual(['LIST /remote', 'LIST /remote/empty']);
+    expect(vol.readFileSync('/local/empty/.env', 'utf8')).toBe('secret');
+    expect(vol.existsSync('/local/empty/gone')).toBe(false);
+  });
+});
+
+describe('FTP: sync plan', () => {
+  let client;
+
+  function planFrom(source, target, option = {}) {
+    return planSync({
+      source,
+      target,
+      direction: TransferDirection.LOCAL_TO_REMOTE,
+      option,
+      transferSettings: { perserveTargetMode: false },
+      reverseTransferSettings: { perserveTargetMode: false },
+      ends: [],
+    });
+  }
+
+  async function answered<T>(running: Promise<T>): Promise<T> {
+    running.catch(() => undefined);
+    for (let index = 0; index < 10; index++) {
+      await settle();
+      await client.answerLists();
+    }
+    return running;
+  }
+
+  test('the hidden files inside a local folder to delete are kept', async () => {
+    client = createFtpClient({ '/remote': [['empty', 'd']], '/remote/empty': [] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    vol.fromJSON({ '/local/empty/old/.env': 'secret', '/local/empty/old/x': 'x' });
+    const state = follow(sync2Local(createContext('empty', DELETE)));
+    await answered(Promise.resolve());
+
+    expect(state()).toBe('done');
+    expect(vol.readFileSync('/local/empty/old/.env', 'utf8')).toBe('secret');
+    expect(vol.existsSync('/local/empty/old/x')).toBe(false);
+  });
+
+  test('a folder that exists only with another case stops the sync', async () => {
+    client = createFtpClient({ '/remote': [['Empty', 'd']], '/remote/Empty': [['a', '-']] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    const state = follow(sync2Remote(createContext('empty', { syncOption: { ignoreExisting: true } })));
+    await answered(Promise.resolve());
+
+    expect(state()).toContain('/remote/empty does not exist, but /remote/Empty does');
+    expect(client.commands).toEqual(['LIST /remote']);
+  });
+
+  test('a target whose parent is missing gets every folder of the source', async () => {
+    client = createFtpClient({ '/remote': [['other', '-']] }, { missing: true });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    vol.fromJSON({ '/local/src/a': 'a', '/local/src/sub/b': 'b' });
+    const plan = await answered(
+      planFrom(
+        { fs: localFs, root: '/local/src', side: 'local' },
+        { fs: remoteFs, root: '/remote/new/deep', side: 'remote' }
+      )
+    );
+
+    expect(plan.createTargetRoot).toBe(true);
+    expect(plan.folders.map(folder => folder.fsPath)).toEqual(['/remote/new/deep/sub']);
+    expect(plan.transfers.map(transfer => transfer.targetFsPath).sort()).toEqual([
+      '/remote/new/deep/a',
+      '/remote/new/deep/sub/b',
+    ]);
+  });
+
+  test('a local link is not uploaded as a file', async () => {
+    client = createFtpClient({ '/remote': [['empty', 'd']], '/remote/empty': [] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    vol.fromJSON({ '/local/empty/real': 'real' });
+    vol.symlinkSync('/local/empty/real', '/local/empty/link');
+    const plan = await answered(
+      planFrom(
+        { fs: localFs, root: '/local/empty', side: 'local' },
+        { fs: remoteFs, root: '/remote/empty', side: 'remote' }
+      )
+    );
+
+    expect(plan.unsupported).toEqual(['/local/empty/link']);
+    expect(plan.transfers.map(transfer => transfer.srcFsPath)).toEqual(['/local/empty/real']);
+  });
+});
+
+describe('FTP: names that FTP may not read correctly', () => {
+  test('stop a sync that deletes', async () => {
+    vol.mkdirSync('/local/empty');
+    const client = createFtpClient({ '/remote': [['empty', 'd']], '/remote/empty': [['cafÃ©.txt', '-']] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    vol.fromJSON({ '/local/empty/café.txt': 'local' });
+    const state = follow(sync2Local(createContext('empty', DELETE)));
+    for (let index = 0; index < 10; index++) {
+      await settle();
+      await client.answerLists();
+    }
+
+    expect(state()).toContain('printable ASCII');
+    expect(vol.readFileSync('/local/empty/café.txt', 'utf8')).toBe('local');
+  });
+
+  test('do not stop a sync that keeps extra files', async () => {
+    vol.fromJSON({ '/local/empty/café.txt': 'local' });
+    const client = createFtpClient({ '/remote': [['empty', 'd']], '/remote/empty': [['cafÃ©.txt', '-']] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    const running = planSync({
+      source: { fs: remoteFs, root: '/remote/empty', side: 'remote' },
+      target: { fs: localFs, root: '/local/empty', side: 'local' },
+      direction: TransferDirection.REMOTE_TO_LOCAL,
+      option: {},
+      transferSettings: { perserveTargetMode: false },
+      reverseTransferSettings: { perserveTargetMode: false },
+      ends: [],
+    });
+    running.catch(() => undefined);
+    for (let index = 0; index < 10; index++) {
+      await settle();
+      await client.answerLists();
+    }
+
+    const plan = await running;
+    expect(plan.deletions).toEqual([]);
+    expect(plan.transfers.map(transfer => transfer.srcFsPath)).toEqual(['/remote/empty/cafÃ©.txt']);
+  });
+
+  test('stop a sync that compares, even without "delete"', async () => {
+    vol.mkdirSync('/local/empty');
+    const client = createFtpClient({ '/remote': [['empty', 'd']], '/remote/empty': [['cafÃ©.txt', '-']] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    vol.fromJSON({ '/local/empty/café.txt': 'local' });
+    const state = follow(sync2Remote(createContext('empty', { syncOption: { update: true } })));
+    for (let index = 0; index < 10; index++) {
+      await settle();
+      await client.answerLists();
+    }
+
+    expect(state()).toContain('printable ASCII');
+  });
+
+  test('stop a sync when FTP cannot tell whether its folder exists', async () => {
+    vol.fromJSON({ '/local/dépôt/a': 'a' });
+    const client = createFtpClient({ '/remote': [['dÃ©pÃ´t', 'd']] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    const put = jest.spyOn(remoteFs, 'put');
+    const state = follow(sync2Remote(createContext('dépôt', { syncOption: { ignoreExisting: true } })));
+    for (let index = 0; index < 10; index++) {
+      await settle();
+      await client.answerLists();
+    }
+
+    expect(state()).toContain('FTP cannot tell whether /remote/dépôt exists');
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  test('stop a sync when a folder next to its own has such a name', async () => {
+    vol.fromJSON({ '/local/dir/a': 'a' });
+    const client = createFtpClient({ '/remote': [['cafÃ©', 'd']] });
+    remoteFs = createFs(FTPFileSystem, client.ftp);
+    const state = follow(sync2Remote(createContext('dir')));
+    for (let index = 0; index < 10; index++) {
+      await settle();
+      await client.answerLists();
+    }
+
+    expect(state()).toContain('FTP cannot tell whether /remote/dir exists');
   });
 });

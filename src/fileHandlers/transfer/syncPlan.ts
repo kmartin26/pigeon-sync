@@ -1,0 +1,896 @@
+import * as nodeFs from 'fs';
+import {
+  FileSystem,
+  FileEntry,
+  FileStats,
+  FileType,
+  FTPFileSystem,
+  RemoteFileSystem,
+  TransferDirection,
+  TransferOption,
+} from '../../core';
+import { IgnoreFn, IgnoreSide } from '../../core/fileService';
+import { OnEnd } from '../../core/endEvent';
+import { isTempName } from '../../core/tempFile';
+import { getOpenTextDocuments } from '../../host';
+import { isFileModified } from './transfer';
+
+/*
+ * A sync is planned before anything is changed. The plan reads the two file
+ * systems and changes neither of them: the execution creates the folders,
+ * transfers the files and deletes what is left over, in this order.
+ *
+ * The plan fails, and nothing is changed, when a folder that it needs cannot be
+ * read, or when an action could overwrite or delete a file that it should not.
+ */
+
+export interface SyncOption {
+  ignore?: IgnoreFn | null;
+  // delete extraneous files from dest dirs
+  delete?: boolean;
+  // skip creating new files on dest
+  skipCreate?: boolean;
+  // skip updating files that exist on dest
+  ignoreExisting?: boolean;
+  // update the dest only if a newer version is on the src filesystem
+  update?: boolean;
+  // make newest file to be present in both locations.
+  bothDiretions?: boolean;
+}
+
+export interface SyncEndpoint {
+  fs: FileSystem;
+  root: string;
+  side: IgnoreSide;
+}
+
+type TransferSettings = Omit<TransferOption, 'mtime' | 'atime'>;
+
+export interface SyncPlanConfig {
+  source: SyncEndpoint;
+  target: SyncEndpoint;
+  // From the source to the target.
+  direction: TransferDirection;
+  option: SyncOption;
+  // The settings of the transfers to the target, and to the source when the
+  // sync goes both ways.
+  transferSettings: TransferSettings;
+  reverseTransferSettings: TransferSettings;
+  // The permissions of the new folders of the target.
+  dirPerm?: number;
+  // The comparison stops when one of them ends: the service, the user.
+  ends: OnEnd[];
+}
+
+export interface PlannedFolder {
+  // The direction of the transfer that creates it: it tells its side.
+  direction: TransferDirection;
+  fs: FileSystem;
+  fsPath: string;
+  // The permissions to set, in octal digits.
+  chmod?: number;
+}
+
+export interface PlannedTransfer {
+  direction: TransferDirection;
+  fileType: FileType;
+  srcFs: FileSystem;
+  srcFsPath: string;
+  targetFs: FileSystem;
+  targetFsPath: string;
+  option: TransferOption;
+  // A download of a sync both ways writes a temporary file, then publishes it
+  // only if the local path still is as the comparison saw it.
+  safeWrite?: boolean;
+  // The local entry that a download replaces, as the comparison saw it. None
+  // for a new local entry.
+  replaces?: FileStats;
+  // An upload of a new folder saves its open document first, as an upload does.
+  saveBeforeUpload?: boolean;
+}
+
+export interface PlannedDeletion {
+  fsPath: string;
+  type: FileType;
+  // The folder that contains it.
+  parent: string;
+  // The entry as the comparison saw it.
+  expected: FileStats;
+}
+
+export type KeptReason = 'excluded' | 'ftp-hidden';
+
+export interface SyncPlan {
+  config: SyncPlanConfig;
+  // The target folder is created, with its parents.
+  createTargetRoot: boolean;
+  // The real path of a local target folder that is a symbolic link.
+  targetRootRealpath?: string;
+  // The same for a local source folder, which a sync both ways writes to.
+  sourceRootRealpath?: string;
+  // Parents first.
+  folders: PlannedFolder[];
+  transfers: PlannedTransfer[];
+  // A folder comes after its content.
+  deletions: PlannedDeletion[];
+  kept: { fsPath: string; reason: KeptReason }[];
+  // The symbolic links that the target cannot create.
+  unsupported: string[];
+  // The ignore setting excludes the folder itself: nothing is planned.
+  excludedRoot?: boolean;
+}
+
+export class SyncPlanError extends Error {
+  constructor(readonly problems: string[]) {
+    super(
+      problems.length === 1
+        ? `Nothing was synced: ${problems[0]}`
+        : `Nothing was synced, because of ${problems.length} problems:\n- ${problems.join('\n- ')}`
+    );
+  }
+}
+
+const isDirectory = (entry: { type: FileType }) => entry.type === FileType.Directory;
+const isFileLike = (entry: { type: FileType }) =>
+  entry.type === FileType.File || entry.type === FileType.SymbolicLink;
+
+function isNotFound(error): boolean {
+  // `2` is the status of SFTP for a file that does not exist.
+  return !!error && (error.code === 'ENOENT' || error.code === 2);
+}
+
+// Two names that a file system can take for the same file.
+function collisionKey(fsPath: string): string {
+  return fsPath.normalize('NFC').toLowerCase();
+}
+
+// A name that a listing gives must be a single entry of its folder. The path
+// helpers of both sides take a backslash for a separator too.
+function isSafeName(name: string): boolean {
+  return !!name && name !== '.' && name !== '..' && !/[/\\\0]/.test(name);
+}
+
+function isAsciiName(name: string): boolean {
+  return /^[\x20-\x7e]*$/.test(name);
+}
+
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+
+// Windows writes another file, or none, for these names.
+function isWindowsName(name: string): boolean {
+  return (
+    !/[\\:<>"|?*\x00-\x1f]/.test(name) && !/[. ]$/.test(name) && !WINDOWS_RESERVED.test(name)
+  );
+}
+
+type Occupation = 'untouched' | 'replaced' | 'deleted' | 'excluded';
+
+// What is written on one side, and what is there already.
+class SideIndex {
+  private readonly occupied = new Map<string, { fsPath: string; how: Occupation }[]>();
+  private readonly writes = new Map<string, { fsPath: string; replaces: boolean }[]>();
+
+  occupy(fsPath: string, how: Occupation) {
+    const key = collisionKey(fsPath);
+    const list = this.occupied.get(key) || [];
+    const same = list.find(item => item.fsPath === fsPath);
+    if (same) {
+      same.how = how;
+    } else {
+      list.push({ fsPath, how });
+    }
+    this.occupied.set(key, list);
+  }
+
+  // `replaces` is true for the file that a transfer replaces.
+  write(fsPath: string, replaces = false) {
+    const key = collisionKey(fsPath);
+    const list = this.writes.get(key) || [];
+    list.push({ fsPath, replaces });
+    this.writes.set(key, list);
+  }
+
+  conflicts(): string[] {
+    const problems: string[] = [];
+    this.writes.forEach((writes, key) => {
+      if (writes.length > 1) {
+        problems.push(
+          `${writes.map(w => w.fsPath).join(' and ')} would be written over each other`
+        );
+        return;
+      }
+
+      const [written] = writes;
+      (this.occupied.get(key) || []).forEach(item => {
+        if (item.fsPath !== written.fsPath) {
+          problems.push(`${written.fsPath} would also write ${item.fsPath}`);
+        } else if (!(written.replaces && item.how === 'replaced')) {
+          problems.push(`${written.fsPath} would be overwritten`);
+        }
+      });
+    });
+    return problems;
+  }
+}
+
+type PathState = { exists: false } | { exists: true; stats: FileStats };
+
+class Planner {
+  private readonly plan: SyncPlan;
+  private readonly problems: string[] = [];
+  // By side, which can share a file system in the tests.
+  private readonly indexes = { source: new SideIndex(), target: new SideIndex() };
+  private stopped = false;
+
+  constructor(private readonly config: SyncPlanConfig) {
+    this.plan = {
+      config,
+      createTargetRoot: false,
+      folders: [],
+      transfers: [],
+      deletions: [],
+      kept: [],
+      unsupported: [],
+    };
+  }
+
+  async run(): Promise<SyncPlan> {
+    const { source, target } = this.config;
+    const [sourceRoot, targetRoot] = await Promise.all([
+      this.inspect(source),
+      this.inspect(target),
+    ]);
+
+    if (!sourceRoot.exists) {
+      throw new SyncPlanError([`${source.root} does not exist`]);
+    }
+    const sourceType = sourceRoot.stats.type;
+    if (sourceType === FileType.SymbolicLink && source.fs instanceof FTPFileSystem) {
+      throw new SyncPlanError([`${source.root} is a symbolic link, which FTP cannot follow safely`]);
+    }
+    if (sourceType !== FileType.Directory && sourceType !== FileType.SymbolicLink) {
+      throw new SyncPlanError([`${source.root} is not a folder`]);
+    }
+    if (sourceType === FileType.SymbolicLink && source.side === 'local') {
+      this.plan.sourceRootRealpath = await this.read(() => realpath(source.root));
+    }
+
+    // A folder that the ignore setting excludes is not synced at all.
+    if (this.isRootIgnored(source, true) || this.isRootIgnored(target, true)) {
+      this.plan.excludedRoot = true;
+      return this.plan;
+    }
+
+    let targetEntries: FileEntry[] = [];
+    if (!targetRoot.exists) {
+      this.plan.createTargetRoot = true;
+    } else {
+      const targetType = targetRoot.stats.type;
+      if (targetType === FileType.SymbolicLink) {
+        if (target.side === 'remote') {
+          throw new SyncPlanError([`${target.root} is a symbolic link, not a folder`]);
+        }
+        this.plan.targetRootRealpath = await this.read(() => realpath(target.root));
+      } else if (targetType !== FileType.Directory) {
+        throw new SyncPlanError([`${target.root} is not a folder`]);
+      }
+    }
+
+    const sourceEntries = await this.list(source.fs, source.root);
+    if (targetRoot.exists) {
+      targetEntries = await this.list(target.fs, target.root);
+    }
+    await this.compare(source.root, sourceEntries, target.root, targetEntries);
+
+    this.problems.push(...this.indexes.source.conflicts(), ...this.indexes.target.conflicts());
+    if (this.problems.length) {
+      throw new SyncPlanError(this.problems);
+    }
+
+    this.plan.folders.sort((a, b) => depth(a.fsPath) - depth(b.fsPath));
+    return this.plan;
+  }
+
+  private read<T>(read: () => Promise<T>, fs?: FileSystem): Promise<T> {
+    return raceEnds(read, this.config.ends, fs);
+  }
+
+  private list(fs: FileSystem, dir: string): Promise<FileEntry[]> {
+    return this.listOnce(fs, dir).then(
+      entries => {
+        const invalid = entries.find(entry => !isSafeName(entry.name));
+        if (invalid) {
+          throw new SyncPlanError([`${dir} lists an entry named "${invalid.name}", which is not a file name`]);
+        }
+        const unsure = this.comparesThroughFtp() && entries.find(entry => !isAsciiName(entry.name));
+        if (unsure) {
+          throw new SyncPlanError([
+            `${unsure.fspath} has a name with characters other than printable ASCII, which FTP may not read correctly. ` +
+              'A sync with "delete", "update", "ignoreExisting" or both ways could take it for another file. ' +
+              'Sync this folder without these options.',
+          ]);
+        }
+        return entries;
+      }
+    ).catch(error => {
+      this.stopped = true;
+      throw error;
+    });
+  }
+
+  // The FTP library reads names as Latin-1, whatever the encoding of the server:
+  // a name with other characters can differ on both sides for the same file.
+  // Such a name is refused when the result of the comparison decides what is
+  // deleted, kept or replaced. Otherwise every file of the source is copied
+  // anyway, possibly under a wrong name.
+  private comparesThroughFtp(): boolean {
+    const { source, target, option } = this.config;
+    return (
+      (!!option.delete || !!option.update || !!option.ignoreExisting || !!option.bothDiretions) &&
+      (source.fs instanceof FTPFileSystem || target.fs instanceof FTPFileSystem)
+    );
+  }
+
+  // A failure that the caller can explain does not stop the comparison.
+  private listOnce(fs: FileSystem, dir: string): Promise<FileEntry[]> {
+    return this.read(() => fs.list(dir, { strict: true }), fs);
+  }
+
+  private async inspect({ fs, root }: SyncEndpoint): Promise<PathState> {
+    if (fs instanceof FTPFileSystem) {
+      return this.inspectFtp(fs, root);
+    }
+
+    try {
+      return { exists: true, stats: await this.read(() => fs.lstat(root), fs) };
+    } catch (error) {
+      if (isNotFound(error)) {
+        return { exists: false };
+      }
+      throw error;
+    }
+  }
+
+  // FTP has no command that tells whether a path exists: its parent is listed.
+  // A listing does not show the hidden files of every server, and some servers
+  // list a folder that does not exist as an empty one.
+  private async inspectFtp(fs: FileSystem, fsPath: string): Promise<PathState> {
+    const resolver = fs.pathResolver;
+    const parent = resolver.dirname(fsPath);
+    if (parent === fsPath) {
+      return {
+        exists: true,
+        stats: { type: FileType.Directory, mode: 0o755, size: 0, mtime: 0, atime: 0 },
+      };
+    }
+
+    const name = resolver.basename(fsPath);
+    let entries: FileEntry[];
+    try {
+      entries = await this.listOnce(fs, parent);
+    } catch (error) {
+      // An error is an answer only for a parent that does not exist.
+      const parentState = await this.inspectFtp(fs, parent);
+      if (!parentState.exists) {
+        return { exists: false };
+      }
+      throw error;
+    }
+
+    const entry = entries.find(item => item.name === name);
+    if (entry) {
+      return { exists: true, stats: entry };
+    }
+    if (name.startsWith('.')) {
+      throw new SyncPlanError([
+        `FTP cannot tell whether ${fsPath} exists: the server may hide it`,
+      ]);
+    }
+    // A server that ignores the case would use the other folder.
+    const variant = entries.find(item => collisionKey(item.name) === collisionKey(name));
+    if (variant) {
+      throw new SyncPlanError([
+        `${fsPath} does not exist, but ${variant.fspath} does: the server may take one for the other`,
+      ]);
+    }
+    // A name that FTP may not read correctly can be missing from the listing
+    // while it exists.
+    const unsure = !isAsciiName(name) ? name : entries.map(item => item.name).find(item => !isAsciiName(item));
+    if (unsure !== undefined) {
+      throw new SyncPlanError([
+        `FTP cannot tell whether ${fsPath} exists: "${unsure}" has characters other than printable ASCII, ` +
+          'which FTP may not read correctly',
+      ]);
+    }
+    if (entries.length > 0) {
+      return { exists: false };
+    }
+
+    // An empty parent does not contain it, and neither does a missing one.
+    await this.inspectFtp(fs, parent);
+    return { exists: false };
+  }
+
+  private isRootIgnored({ root, side }: SyncEndpoint, isDir: boolean): boolean {
+    const { ignore } = this.config.option;
+    return !!ignore && ignore(root, side, isDir);
+  }
+
+  private isIgnored({ side }: SyncEndpoint, entry: FileEntry): boolean {
+    if (isTempName(entry.name)) {
+      return true;
+    }
+
+    const { ignore } = this.config.option;
+    return !!ignore && ignore(entry.fspath, side, isDirectory(entry));
+  }
+
+  // The source and the target of a transfer in this direction.
+  private sidesOf(direction: TransferDirection) {
+    const { source, target } = this.config;
+    const forward = direction === this.config.direction;
+    return forward
+      ? { from: source, to: target, fromIndex: this.indexes.source, toIndex: this.indexes.target }
+      : { from: target, to: source, fromIndex: this.indexes.target, toIndex: this.indexes.source };
+  }
+
+  private fail(problem: string) {
+    this.problems.push(problem);
+    this.stopped = true;
+  }
+
+  // Each folder is compared once both of its listings are known.
+  private async compare(
+    srcDir: string,
+    srcEntries: FileEntry[],
+    targetDir: string,
+    targetEntries: FileEntry[]
+  ) {
+    const { source, target, option, direction } = this.config;
+    const reverse = reverseOf(direction);
+    const srcIndex = this.indexes.source;
+    const targetIndex = this.indexes.target;
+
+    // A name that is excluded on one side is left alone on both.
+    const excluded = new Set<string>();
+    srcEntries.forEach(entry => {
+      srcIndex.occupy(entry.fspath, 'untouched');
+      if (this.isIgnored(source, entry)) {
+        excluded.add(entry.name);
+      }
+    });
+    targetEntries.forEach(entry => {
+      targetIndex.occupy(entry.fspath, 'untouched');
+      if (this.isIgnored(target, entry)) {
+        excluded.add(entry.name);
+      }
+    });
+
+    const targetTable = new Map(targetEntries.map(entry => [entry.name, entry] as [string, FileEntry]));
+    const work: Promise<void>[] = [];
+
+    for (const srcEntry of srcEntries) {
+      const targetEntry = targetTable.get(srcEntry.name);
+      targetTable.delete(srcEntry.name);
+      if (excluded.has(srcEntry.name)) {
+        if (targetEntry) {
+          targetIndex.occupy(targetEntry.fspath, 'excluded');
+        }
+        srcIndex.occupy(srcEntry.fspath, 'excluded');
+        continue;
+      }
+
+      // files exist on both side
+      if (targetEntry) {
+        if (option.ignoreExisting) {
+          continue;
+        }
+
+        if (isDirectory(srcEntry) || isDirectory(targetEntry)) {
+          if (isDirectory(srcEntry) && isDirectory(targetEntry)) {
+            work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath));
+          } else {
+            this.fail(
+              `${srcEntry.fspath} and ${targetEntry.fspath} are not both folders`
+            );
+          }
+          continue;
+        }
+
+        if (isFileLike(srcEntry) && isFileLike(targetEntry)) {
+          work.push(this.compareFiles(srcEntry, targetEntry));
+        }
+        continue;
+      }
+
+      // files exist only on src
+      if (option.skipCreate) {
+        continue;
+      }
+      const fsPath = target.fs.pathResolver.join(targetDir, srcEntry.name);
+      if (isDirectory(srcEntry)) {
+        work.push(this.createFolder(srcEntry.fspath, fsPath, direction));
+      } else if (isFileLike(srcEntry)) {
+        this.addTransfer({
+          direction,
+          fileType: srcEntry.type,
+          from: srcEntry,
+          targetFsPath: fsPath,
+          option: { fallbackMode: srcEntry.mode },
+        });
+      }
+    }
+
+    // files exist only on target
+    targetTable.forEach(entry => {
+      if (excluded.has(entry.name)) {
+        if (option.delete && !option.bothDiretions) {
+          this.plan.kept.push({ fsPath: entry.fspath, reason: 'excluded' });
+        }
+        targetIndex.occupy(entry.fspath, 'excluded');
+        return;
+      }
+
+      if (option.bothDiretions) {
+        if (option.skipCreate) {
+          return;
+        }
+        const fsPath = source.fs.pathResolver.join(srcDir, entry.name);
+        if (isDirectory(entry)) {
+          work.push(this.createFolder(entry.fspath, fsPath, reverse));
+        } else if (isFileLike(entry)) {
+          this.addTransfer({
+            direction: reverse,
+            fileType: entry.type,
+            from: entry,
+            targetFsPath: fsPath,
+            option: { fallbackMode: entry.mode },
+          });
+        }
+      } else if (option.delete) {
+        work.push(this.planRemoval(entry, targetDir).then(() => undefined));
+      }
+    });
+
+    await settleAll(work);
+  }
+
+  private async compareFolders(srcDir: string, targetDir: string) {
+    if (this.stopped) {
+      return;
+    }
+    const { source, target } = this.config;
+    const [srcEntries, targetEntries] = await Promise.all([
+      this.list(source.fs, srcDir),
+      this.list(target.fs, targetDir),
+    ]);
+    if (this.stopped) {
+      return;
+    }
+    await this.compare(srcDir, srcEntries, targetDir, targetEntries);
+  }
+
+  private async compareFiles(srcEntry: FileEntry, targetEntry: FileEntry) {
+    const { option, direction } = this.config;
+    let from = srcEntry;
+    let to = targetEntry;
+    let transferDirection = direction;
+
+    // A link is transferred as a link: it never replaces a file, nor the reverse.
+    if (srcEntry.type !== targetEntry.type) {
+      this.fail(`${srcEntry.fspath} and ${targetEntry.fspath} are not both files or both links`);
+      return;
+    }
+
+    // Two links that point to the same path are the same. Two links that point
+    // to different paths are a conflict: their size and date do not tell which
+    // one is right. A link that cannot be read stops the comparison.
+    let linksDiffer = false;
+    if (srcEntry.type === FileType.SymbolicLink) {
+      const [srcLink, targetLink] = await Promise.all([
+        this.read(() => this.config.source.fs.readlink(srcEntry.fspath), this.config.source.fs),
+        this.read(() => this.config.target.fs.readlink(targetEntry.fspath), this.config.target.fs),
+      ]);
+      if (srcLink === targetLink) {
+        return;
+      }
+      linksDiffer = true;
+    }
+
+    if (option.bothDiretions) {
+      // from new to old
+      if (targetEntry.mtime > srcEntry.mtime) {
+        from = targetEntry;
+        to = srcEntry;
+        transferDirection = reverseOf(direction);
+      }
+    }
+
+    if (option.update) {
+      if (from.mtime <= to.mtime) {
+        return;
+      }
+    }
+
+    if (linksDiffer) {
+      this.fail(`${srcEntry.fspath} and ${targetEntry.fspath} are links to different paths`);
+      return;
+    }
+
+    // only transfer changed files
+    if (isFileModified(from, to)) {
+      this.addTransfer({
+        direction: transferDirection,
+        fileType: from.type,
+        from,
+        targetFsPath: to.fspath,
+        // prefer target mode
+        option: { mode: to.mode },
+        replaces: to,
+      });
+    }
+  }
+
+  // A folder that only the source of its transfer has.
+  private async createFolder(srcDir: string, targetDir: string, direction: TransferDirection) {
+    if (this.stopped) {
+      return;
+    }
+    const { from, to, fromIndex, toIndex } = this.sidesOf(direction);
+    const forward = direction === this.config.direction;
+    if (!this.canWrite(to, targetDir)) {
+      return;
+    }
+    toIndex.write(targetDir);
+    this.plan.folders.push({
+      direction,
+      fs: to.fs,
+      fsPath: targetDir,
+      chmod: forward ? this.config.dirPerm : undefined,
+    });
+
+    const entries = await this.list(from.fs, srcDir);
+    const work: Promise<void>[] = [];
+    entries.forEach(entry => {
+      fromIndex.occupy(entry.fspath, 'untouched');
+      if (this.isIgnored(from, entry)) {
+        return;
+      }
+      const fsPath = to.fs.pathResolver.join(targetDir, entry.name);
+      if (isDirectory(entry)) {
+        work.push(this.createFolder(entry.fspath, fsPath, direction));
+      } else if (isFileLike(entry)) {
+        // As an upload of a folder, a link is created as a link.
+        this.addTransfer({
+          direction,
+          fileType: entry.type,
+          from: entry,
+          targetFsPath: fsPath,
+          option: {},
+          saveBeforeUpload: direction === TransferDirection.LOCAL_TO_REMOTE,
+        });
+      }
+    });
+    await settleAll(work);
+  }
+
+  // Windows would write a local file under another name than the remote one.
+  private canWrite(to: SyncEndpoint, fsPath: string): boolean {
+    if (to.side !== 'local' || process.platform !== 'win32') {
+      return true;
+    }
+    const name = to.fs.pathResolver.basename(fsPath);
+    if (isWindowsName(name)) {
+      return true;
+    }
+    this.fail(`${fsPath} cannot be written on Windows under this name`);
+    return false;
+  }
+
+  private addTransfer({
+    direction,
+    fileType,
+    from,
+    targetFsPath,
+    option,
+    replaces,
+    saveBeforeUpload,
+  }: {
+    direction: TransferDirection;
+    fileType: FileType;
+    from: FileEntry;
+    targetFsPath: string;
+    option: Partial<TransferOption>;
+    replaces?: FileEntry;
+    saveBeforeUpload?: boolean;
+  }) {
+    const { from: srcEnd, to: targetEnd, toIndex: index } = this.sidesOf(direction);
+    const srcFs = srcEnd.fs;
+    const targetFs = targetEnd.fs;
+    const forward = direction === this.config.direction;
+    const settings = forward ? this.config.transferSettings : this.config.reverseTransferSettings;
+
+    if (replaces && replaces.type === FileType.SymbolicLink) {
+      // The file would be written where the link points to.
+      this.fail(`${replaces.fspath} is a symbolic link, which would be written through`);
+      return;
+    }
+
+    if (fileType === FileType.SymbolicLink && targetFs instanceof FTPFileSystem) {
+      this.plan.unsupported.push(from.fspath);
+      return;
+    }
+    if (!this.canWrite(targetEnd, targetFsPath)) {
+      return;
+    }
+
+    const isDownloadOfBothWays =
+      !!this.config.option.bothDiretions && direction === TransferDirection.REMOTE_TO_LOCAL;
+    if (replaces && isDownloadOfBothWays) {
+      const document = getOpenTextDocuments().find(doc => doc.fileName === replaces.fspath);
+      if (document && !document.isClosed && document.isDirty) {
+        this.fail(`${replaces.fspath} has unsaved changes, which the remote file would replace`);
+        return;
+      }
+    }
+
+    index.write(targetFsPath, !!replaces);
+    if (replaces) {
+      index.occupy(replaces.fspath, 'replaced');
+    }
+    const useTempFile = !!settings.useTempFile && fileType === FileType.File;
+    if (useTempFile) {
+      index.write(targetFsPath + '.new');
+    }
+
+    this.plan.transfers.push({
+      direction,
+      fileType,
+      srcFs,
+      srcFsPath: from.fspath,
+      targetFs,
+      targetFsPath,
+      option: {
+        ...settings,
+        ...option,
+        mtime: from.mtime,
+        atime: from.atime,
+      } as TransferOption,
+      safeWrite: isDownloadOfBothWays && fileType === FileType.File,
+      replaces: targetEnd.side === 'local' ? replaces : undefined,
+      saveBeforeUpload,
+    });
+  }
+
+  // Returns whether the whole entry is deleted.
+  private async planRemoval(entry: FileEntry, parent: string): Promise<boolean> {
+    const { source, target } = this.config;
+    const index = this.indexes.target;
+    if (this.isIgnored(target, entry)) {
+      index.occupy(entry.fspath, 'excluded');
+      this.plan.kept.push({ fsPath: entry.fspath, reason: 'excluded' });
+      return false;
+    }
+    // FTP may not list the hidden files of the source.
+    if (source.fs instanceof FTPFileSystem && entry.name.startsWith('.')) {
+      index.occupy(entry.fspath, 'excluded');
+      this.plan.kept.push({ fsPath: entry.fspath, reason: 'ftp-hidden' });
+      return false;
+    }
+
+    if (!isDirectory(entry)) {
+      if (!isFileLike(entry)) {
+        return false;
+      }
+      index.occupy(entry.fspath, 'deleted');
+      this.plan.deletions.push({ fsPath: entry.fspath, type: entry.type, parent, expected: entry });
+      return true;
+    }
+
+    if (this.stopped) {
+      return false;
+    }
+    const children = await this.list(target.fs, entry.fspath);
+    const results = await settleAll(
+      children.map(child => this.planRemoval(child, entry.fspath))
+    );
+    if (results.every(Boolean)) {
+      index.occupy(entry.fspath, 'deleted');
+      this.plan.deletions.push({ fsPath: entry.fspath, type: entry.type, parent, expected: entry });
+      return true;
+    }
+
+    // It keeps an excluded file.
+    index.occupy(entry.fspath, 'excluded');
+    this.plan.kept.push({ fsPath: entry.fspath, reason: 'excluded' });
+    return false;
+  }
+}
+
+/**
+ * Run a read that stops when one of the ends comes first: the service, the
+ * user, or the connection of a remote file system. A read of a closed
+ * connection could wait forever.
+ */
+export function raceEnds<T>(read: () => Promise<T>, endEvents: OnEnd[], fs?: FileSystem): Promise<T> {
+  const ends = [...endEvents];
+  if (fs instanceof RemoteFileSystem) {
+    const client = fs.getClient();
+    if (client && typeof client.onEnd === 'function') {
+      ends.push(listener => client.onEnd(listener));
+    }
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const leaves: (() => void)[] = [];
+    let isSettled = false;
+    const settle = (fn: () => void) => {
+      if (isSettled) {
+        return;
+      }
+      isSettled = true;
+      leaves.forEach(leave => leave());
+      fn();
+    };
+    ends.forEach(onEnd => {
+      if (!isSettled) {
+        leaves.push(onEnd(error => settle(() => reject(error))));
+      }
+    });
+    if (isSettled) {
+      leaves.forEach(leave => leave());
+      return;
+    }
+
+    let reading: Promise<T>;
+    try {
+      reading = read();
+    } catch (error) {
+      settle(() => reject(error));
+      return;
+    }
+    reading.then(
+      value => settle(() => resolve(value)),
+      error => settle(() => reject(error))
+    );
+  });
+}
+
+// The target folder is local when it is a link.
+export function realpath(fsPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    nodeFs.realpath(fsPath, (error, resolved) => (error ? reject(error) : resolve(resolved)));
+  });
+}
+
+function reverseOf(direction: TransferDirection): TransferDirection {
+  return direction === TransferDirection.LOCAL_TO_REMOTE
+    ? TransferDirection.REMOTE_TO_LOCAL
+    : TransferDirection.LOCAL_TO_REMOTE;
+}
+
+function depth(fsPath: string): number {
+  return fsPath.split(/[\\/]/).length;
+}
+
+// Waits for every branch, then fails with the first error: no branch goes on
+// after the comparison is over.
+async function settleAll<T>(work: Promise<T>[]): Promise<T[]> {
+  let failure: { error: Error } | undefined;
+  const results = await Promise.all(
+    work.map(item =>
+      item.catch(error => {
+        failure = failure || { error };
+        return undefined as any;
+      })
+    )
+  );
+  if (failure) {
+    throw failure.error;
+  }
+  return results;
+}
+
+export async function planSync(config: SyncPlanConfig): Promise<SyncPlan> {
+  return new Planner(config).run();
+}

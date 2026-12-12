@@ -1,9 +1,11 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import * as debounce from 'lodash.debounce';
 import logger from '../logger';
 import { isValidFile, fileDepth } from '../helper';
 import { upload, removeRemote } from '../fileHandlers';
 import { WatcherService, TransferDirection } from '../core';
+import { isTempName } from '../core/tempFile';
 import app from '../app';
 import StatusBarItem from '../ui/statusBarItem';
 import { getFileService, getRunningTransformTasks } from './serviceManager';
@@ -71,8 +73,13 @@ function doDelete() {
 const debouncedUpload = debounce(doUpload, ACTION_INTEVAL, { leading: true, trailing: true });
 const debouncedDelete = debounce(doDelete, ACTION_INTEVAL, { leading: true, trailing: true });
 
+// The temporary file of a download is not a change of the user.
+function isWatchedFile(uri: vscode.Uri) {
+  return isValidFile(uri) && !isTempName(path.basename(uri.fsPath));
+}
+
 function uploadHandler(uri: vscode.Uri) {
-  if (!isValidFile(uri)) {
+  if (!isWatchedFile(uri)) {
     return;
   }
 
@@ -122,7 +129,7 @@ function createWatcher(
 
   if (watcherConfig.autoDelete) {
     watcher.onDidDelete(uri => {
-      if (!isValidFile(uri)) {
+      if (!isWatchedFile(uri)) {
         return;
       }
 

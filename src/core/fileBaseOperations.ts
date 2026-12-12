@@ -23,13 +23,22 @@ export function transferSymlink(
   des: string,
   srcFs: FileSystem,
   desFs: FileSystem,
-  option: FileOption
+  option: FileOption,
+  // Throws when the link must not be created, just before its creation.
+  beforeCreate?: () => Promise<void>
 ): Promise<void> {
-  return srcFs.readlink(src).then(targetPath => {
-    return desFs.symlink(targetPath, des).catch(err => {
-      // ignore file already exist
+  return srcFs.readlink(src).then(async targetPath => {
+    if (beforeCreate) {
+      await beforeCreate();
+    }
+    return desFs.symlink(targetPath, des).catch(async err => {
+      // A link that exists already is a success only if it is the same link.
+      // SFTP uses `4` for any failure, not only for an existing file.
       if (err.code === 4 || err.code === 'EEXIST') {
-        return;
+        const existing = await desFs.readlink(des).catch(() => undefined);
+        if (existing === targetPath) {
+          return;
+        }
       }
       throw err;
     });
