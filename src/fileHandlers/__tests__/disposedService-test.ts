@@ -902,7 +902,8 @@ describe('FTP: connection closed during the deletions of a sync', () => {
       '/remote': [['empty', 'd']],
       '/remote/empty': [['old', '-'], ['older', '-']],
     });
-    client.ftp.connect = jest.fn();
+    // Ready at once: the connection must not wait for its short timeout.
+    client.ftp.connect = jest.fn(() => client.ftp.emit('ready'));
     client.ftp.end = jest.fn();
     jest.spyOn(FTPClient.prototype, '_initClient').mockReturnValue(client.ftp);
     (createRemoteIfNoneExist as jest.Mock).mockImplementation(
@@ -917,8 +918,6 @@ describe('FTP: connection closed during the deletions of a sync', () => {
       connectTimeout: 1,
     };
     state = follow(sync2Remote(createContext('empty', config)));
-    await flush();
-    client.ftp.emit('ready');
     await settle();
     await client.reply();
     await client.reply();
