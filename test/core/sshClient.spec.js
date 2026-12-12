@@ -274,3 +274,70 @@ describe('SSHClient closed SFTP channel', () => {
     expect(onDisconnected).toHaveBeenCalledWith('close');
   });
 });
+
+describe('SSHClient end', () => {
+  test('does not connect after it', async () => {
+    const option = { host: 'example.com', port: 22, username: 'user', password: 'secret' };
+    const client = createFakeClient();
+    jest.spyOn(SSHClient.prototype, '_initClient').mockReturnValue(client);
+    try {
+      const sshClient = new SSHClient(option);
+      sshClient.end();
+      sshClient.end();
+
+      await expect(sshClient.connect(option, { askForPasswd: jest.fn() })).rejects.toThrow('closed');
+      expect(client.connect).not.toHaveBeenCalled();
+      expect(client.end).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+});
+
+describe('SSHClient interactive authentication', () => {
+  async function answersSent(interactiveAuth, prompts, typedAnswer) {
+    const { promise, client, askForPasswd } = connect({ interactiveAuth }, typedAnswer);
+    const finish = jest.fn();
+    client.emit('keyboard-interactive', '', '', '', prompts.map(prompt => ({ prompt })), finish);
+    await promise;
+    await new Promise(resolve => setImmediate(resolve));
+
+    return { answers: finish.mock.calls[0][0], askForPasswd };
+  }
+
+  test('does not keep a typed answer in the configuration', async () => {
+    const interactiveAuth = ['predefined'];
+
+    const first = await answersSent(interactiveAuth, ['Password:', 'Code:'], '111111');
+    expect(first.answers).toEqual(['predefined', '111111']);
+    expect(interactiveAuth).toEqual(['predefined']);
+
+    // A one-time code must be asked again by the next connection.
+    const second = await answersSent(interactiveAuth, ['Password:', 'Code:'], '222222');
+    expect(second.answers).toEqual(['predefined', '222222']);
+    expect(second.askForPasswd).toHaveBeenCalledTimes(1);
+  });
+
+  test('answers several rounds of questions', async () => {
+    const { promise, client, askForPasswd } = connect(
+      { interactiveAuth: ['password', 'pin'] },
+      '123456'
+    );
+    const rounds = [['Password:'], ['Pin:', 'Code:'], ['Another code:']];
+    const answers = [];
+    for (const prompts of rounds) {
+      const finish = jest.fn();
+      client.emit('keyboard-interactive', '', '', '', prompts.map(prompt => ({ prompt })), finish);
+      await new Promise(resolve => setImmediate(resolve));
+      answers.push(...finish.mock.calls);
+    }
+    await promise;
+
+    // A predefined answer is sent once: the password is not sent as a code.
+    expect(answers).toEqual([[['password']], [['pin', '123456']], [['123456']]]);
+    expect(askForPasswd.mock.calls.map(([prompt]) => prompt)).toEqual([
+      '[example.com]: Code:',
+      '[example.com]: Another code:',
+    ]);
+  });
+});

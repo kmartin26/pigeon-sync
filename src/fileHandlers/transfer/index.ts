@@ -1,5 +1,6 @@
 import { Uri } from 'vscode';
-import { FileStats } from '../../core';
+import { FileService, FileStats, FileSystem, RemoteFileSystem } from '../../core';
+import logger from '../../logger';
 import { refreshRemoteExplorer } from '../shared';
 import createFileHandler, { FileHandlerContext, handleCtxFromUri } from '../createFileHandler';
 import {
@@ -11,12 +12,57 @@ import {
   TransferDirection,
 } from './transfer';
 
+// Some changes run beside the transfer: the deletions of a sync and the
+// permissions of the folders. The command must fail when they are given up
+// because the service is disposed or the connection is closed.
+function createChangeTracker(fileService: FileService, targetFs: FileSystem) {
+  const pending = new Set<Promise<void>>();
+  let failure: Error | undefined;
+  const isGivenUp = () =>
+    fileService.isDisposed || (targetFs instanceof RemoteFileSystem && targetFs.isClosed);
+
+  return {
+    track(change: Promise<void>) {
+      const ended = change.then(
+        () => undefined,
+        error => {
+          if (isGivenUp()) {
+            failure = failure || error;
+            logger.error(error);
+          }
+        }
+      );
+      pending.add(ended);
+      ended.then(() => pending.delete(ended));
+
+      // Nothing handles the other failures.
+      change.catch(error => {
+        if (!isGivenUp()) {
+          throw error;
+        }
+      });
+    },
+    async finish() {
+      // Each of them ends, even when the service or the connection does.
+      await Promise.all(pending);
+      if (failure) {
+        fileService.assertActive();
+        throw failure;
+      }
+    },
+  };
+}
+
 function createTransferHandle(direction: TransferDirection) {
   return async function handle(this: FileHandlerContext, option) {
     const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
     const localFs = this.fileService.getLocalFileSystem();
     const { localFsPath, remoteFsPath } = this.target;
     const scheduler = this.fileService.createTransferScheduler(this.config.concurrency);
+    const changes = createChangeTracker(
+      this.fileService,
+      direction === TransferDirection.REMOTE_TO_LOCAL ? localFs : remoteFs
+    );
     let transferConfig;
 
     if (direction === TransferDirection.REMOTE_TO_LOCAL) {
@@ -27,6 +73,9 @@ function createTransferHandle(direction: TransferDirection) {
         targetFs: localFs,
         transferOption: option,
         transferDirection: TransferDirection.REMOTE_TO_LOCAL,
+        assertActive: this.fileService.assertActive,
+        onInactive: this.fileService.onInactive,
+        trackChange: changes.track,
       };
     } else {
       // `srcFsPath` uploads another local file, for example a file extracted from a
@@ -43,11 +92,15 @@ function createTransferHandle(direction: TransferDirection) {
         filePerm: this.config.filePerm,
         dirPerm: this.config.dirPerm,
         transferDirection: TransferDirection.LOCAL_TO_REMOTE,
+        assertActive: this.fileService.assertActive,
+        onInactive: this.fileService.onInactive,
+        trackChange: changes.track,
       };
     }
     // todo: abort at here. we should stop collect task
     await transfer(transferConfig, t => scheduler.add(t));
     await scheduler.run();
+    await changes.finish();
   };
 }
 
@@ -61,6 +114,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
     const localFs = this.fileService.getLocalFileSystem();
     const { localFsPath, remoteFsPath } = this.target;
     const scheduler = this.fileService.createTransferScheduler(this.config.concurrency);
+    const changes = createChangeTracker(this.fileService, remoteFs);
     // Attach filePerm and dirPerm to transferOption
     option.filePerm = this.config.filePerm;
     option.dirPerm = this.config.dirPerm;
@@ -72,10 +126,14 @@ export const sync2Remote = createFileHandler<SyncOption>({
         targetFs: remoteFs,
         transferOption: option,
         transferDirection: TransferDirection.LOCAL_TO_REMOTE,
+        assertActive: this.fileService.assertActive,
+        onInactive: this.fileService.onInactive,
+        trackChange: changes.track,
       },
       t => scheduler.add(t)
     );
     await scheduler.run();
+    await changes.finish();
   },
   transformOption() {
     const config = this.config;
@@ -104,6 +162,7 @@ export const sync2Local = createFileHandler<SyncOption>({
     const localFs = this.fileService.getLocalFileSystem();
     const { localFsPath, remoteFsPath } = this.target;
     const scheduler = this.fileService.createTransferScheduler(this.config.concurrency);
+    const changes = createChangeTracker(this.fileService, localFs);
     await sync(
       {
         srcFsPath: remoteFsPath,
@@ -112,10 +171,14 @@ export const sync2Local = createFileHandler<SyncOption>({
         targetFs: localFs,
         transferOption: option,
         transferDirection: TransferDirection.REMOTE_TO_LOCAL,
+        assertActive: this.fileService.assertActive,
+        onInactive: this.fileService.onInactive,
+        trackChange: changes.track,
       },
       t => scheduler.add(t)
     );
     await scheduler.run();
+    await changes.finish();
   },
   transformOption() {
     const config = this.config;

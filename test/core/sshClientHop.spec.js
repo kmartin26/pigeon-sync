@@ -107,4 +107,22 @@ describe('SSHClient private key of an intermediate hop', () => {
     expect(remoteReads).toEqual([REMOTE_PATH, REMOTE_PATH]);
     option.hop.forEach(entry => expect(entry.privateKey).toBeUndefined());
   });
+
+  test.each([
+    ['one hop', { host: 'target', username: 'user', password: 'p' }, [22]],
+    [
+      'a list of hops',
+      [
+        { host: 'hopb', username: 'user', password: 'p' },
+        { host: 'target', username: 'user', password: 'p' },
+      ],
+      [22, 22],
+    ],
+    ['an explicit port', { host: 'target', port: 2222, username: 'user', password: 'p' }, [2222]],
+  ])('opens each tunnel to the default port unless one is set: %s', async (_, hop, ports) => {
+    await connect({ ...createOption(), hop });
+
+    const tunnels = fakeClients.flatMap(client => client.forwardOut.mock.calls);
+    expect(tunnels.map(([srcHost, srcPort, dstHost, dstPort]) => dstPort)).toEqual(ports);
+  });
 });

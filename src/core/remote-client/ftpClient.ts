@@ -56,13 +56,16 @@ export default class FTPClient extends RemoteClient {
     return new Promise<void>((resolve, reject) => {
       setTimeout(() => { // DevSkim: ignore DS172411
         if (!this.connected) {
-          this.end();
-          reject(new Error('Timeout while connecting to server'));
+          this.end(new Error('Timeout while connecting to server'));
         }
       }, connectTimeout);
 
       this._client
         .on('ready', () => {
+          if (this._isEnded) {
+            return;
+          }
+
           this.connected = true;
           if (option.passive) {
             this._client._pasv(resolve);
@@ -71,6 +74,7 @@ export default class FTPClient extends RemoteClient {
           }
         })
         .on('error', err => {
+          this.end(err);
           reject(err);
         })
         .connect({
@@ -85,8 +89,8 @@ export default class FTPClient extends RemoteClient {
     });
   }
 
-  end() {
-    return this._client.end();
+  _endClient() {
+    this._client.end();
   }
 
   getFsClient() {

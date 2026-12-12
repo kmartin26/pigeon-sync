@@ -6,7 +6,9 @@ import { FileHandleOption } from './option';
 export const createRemoteFile = createFileHandler<FileHandleOption & { skipDir?: boolean }>({
   name: 'createRemoteFile',
   async handle(option) {
-    const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
+    const remoteFs = (await this.fileService.getRemoteFileSystem(this.config)).guardedBy(
+      this.fileService.assertActive
+    );
     const { remoteFsPath } = this.target;
 
     let promise;
@@ -45,7 +47,9 @@ export const createRemoteFile = createFileHandler<FileHandleOption & { skipDir?:
 export const createRemoteFolder = createFileHandler<FileHandleOption & { skipDir?: boolean }>({
   name: 'createRemoteFolder',
   async handle(option) {
-    const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
+    const remoteFs = (await this.fileService.getRemoteFileSystem(this.config)).guardedBy(
+      this.fileService.assertActive
+    );
     const { remoteFsPath } = this.target;
 
     let promise;

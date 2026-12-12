@@ -7,7 +7,9 @@ import logger from '../logger';
 export const removeRemote = createFileHandler<FileHandleOption & { skipDir?: boolean }>({
   name: 'removeRemote',
   async handle(option) {
-    const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
+    const remoteFs = (await this.fileService.getRemoteFileSystem(this.config)).guardedBy(
+      this.fileService.assertActive
+    );
     const { remoteFsPath } = this.target;
     const stat = await remoteFs.lstat(remoteFsPath);
     let promise;

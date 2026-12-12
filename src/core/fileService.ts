@@ -9,9 +9,10 @@ import { replaceHomePath, resolvePath } from '../helper';
 import { CONFIG_PATH, SETTING_KEY_REMOTE } from '../constants';
 import upath from './upath';
 import Ignore from './ignore';
+import EndEvent, { OnEnd } from './endEvent';
 import { FileSystem } from './fs';
 import Scheduler from './scheduler';
-import { createRemoteIfNoneExist, removeRemoteFs } from './remoteFs';
+import { createRemoteIfNoneExist, releaseRemoteFs } from './remoteFs';
 import TransferTask from './transferTask';
 import localFs from './localFs';
 
@@ -182,6 +183,16 @@ function chooseDefaultPort(protocol) {
   return protocol === 'ftp' ? 21 : 22;
 }
 
+// Return a copy: the config of the service and of its profiles is reused.
+function completeHop<T extends { port?: number }>(hop: T): T {
+  const completed = { ...hop };
+  // An empty entry means that there is no hop.
+  if (Object.keys(hop).length > 0 && completed.port === undefined) {
+    completed.port = chooseDefaultPort('sftp');
+  }
+  return completed;
+}
+
 function setConfigValue(config, key, value) {
   if (config[key] === undefined) {
     if (key === 'port') {
@@ -337,9 +348,13 @@ function getCompleteConfig(
     );
   }
 
-  const hops: SftpOption[] = mergedConfig.hop
-    ? ([] as SftpOption[]).concat(mergedConfig.hop)
-    : [];
+  let hops: (Host & SftpOption)[] = [];
+  if (Array.isArray(mergedConfig.hop)) {
+    mergedConfig.hop = hops = mergedConfig.hop.map(completeHop);
+  } else if (mergedConfig.hop) {
+    mergedConfig.hop = completeHop(mergedConfig.hop);
+    hops = [mergedConfig.hop];
+  }
   [mergedConfig, ...hops].forEach(option => {
     if (!option.localPrivateKeyPath) {
       return;
@@ -398,6 +413,13 @@ enum Event {
   AFTER_TRANSFER = 'AFTER_TRANSFER',
 }
 
+// The work of a service that is disposed is refused or given up.
+class InactiveServiceError extends Error {
+  constructor() {
+    super('This configuration is not active any more');
+  }
+}
+
 let id = 0;
 
 export default class FileService {
@@ -408,6 +430,8 @@ export default class FileService {
   private _pendingTransferTasks: Set<TransferTask> = new Set();
   private _transferSchedulers: TransferScheduler[] = [];
   private _config: FileServiceConfig;
+  private _isDisposed: boolean = false;
+  private readonly _ending: EndEvent = new EndEvent();
   private _configValidator: ConfigValidator;
   private _watcherService: WatcherService = {
     create() {
@@ -496,21 +520,31 @@ export default class FileService {
     });
     scheduler.onTaskDone((err, task) => {
       this._pendingTransferTasks.delete(task as TransferTask);
+      if (err instanceof InactiveServiceError) {
+        isIncomplete = true;
+      }
       this._eventEmitter.emit(Event.AFTER_TRANSFER, err, task);
     });
 
     let runningPromise: Promise<void> | null = null;
-    let isStopped: boolean = false;
+    let isStopped: boolean = this._isDisposed;
+    // Files are left out because the service is disposed, not because the user
+    // cancelled: the caller must not take it for a success.
+    let isIncomplete: boolean = false;
     const transferScheduler: TransferScheduler = {
       get size() {
         return scheduler.size;
       },
       stop() {
         isStopped = true;
+        if (fileService._isDisposed && scheduler.size > 0) {
+          isIncomplete = true;
+        }
         scheduler.empty();
       },
       add(task: TransferTask) {
         if (isStopped) {
+          isIncomplete = isIncomplete || fileService._isDisposed;
           return;
         }
 
@@ -518,7 +552,8 @@ export default class FileService {
       },
       run() {
         if (isStopped) {
-          return Promise.resolve();
+          fileService._removeScheduler(transferScheduler);
+          return isIncomplete ? Promise.reject(new InactiveServiceError()) : Promise.resolve();
         }
 
         if (scheduler.size <= 0) {
@@ -527,10 +562,14 @@ export default class FileService {
         }
 
         if (!runningPromise) {
-          runningPromise = new Promise(resolve => {
+          runningPromise = new Promise((resolve, reject) => {
             scheduler.onIdle(() => {
               runningPromise = null;
               fileService._removeScheduler(transferScheduler);
+              if (isIncomplete) {
+                reject(new InactiveServiceError());
+                return;
+              }
               resolve();
             });
             scheduler.start();
@@ -548,8 +587,28 @@ export default class FileService {
     return localFs;
   }
 
-  getRemoteFileSystem(config: ServiceConfig): Promise<FileSystem> {
-    return createRemoteIfNoneExist(getHostInfo(config));
+  async getRemoteFileSystem(config: ServiceConfig): Promise<FileSystem> {
+    // Nothing would release this connection.
+    this.assertActive();
+    const remoteFs = await createRemoteIfNoneExist(getHostInfo(config), this);
+    // Another service can keep the connection open.
+    this.assertActive();
+    return remoteFs;
+  }
+
+  // To call when a change actually starts: the service can be disposed between
+  // the request and that time. A change that has started is not interrupted.
+  readonly assertActive = () => {
+    if (this._isDisposed) {
+      throw new InactiveServiceError();
+    }
+  };
+
+  // For the changes that have not started yet.
+  readonly onInactive: OnEnd = this._ending.on;
+
+  get isDisposed(): boolean {
+    return this._isDisposed;
   }
 
   getConfig(useProfile = app.state.profile): ServiceConfig {
@@ -589,6 +648,11 @@ export default class FileService {
   }
 
   dispose() {
+    this._isDisposed = true;
+    this._ending.emit(new InactiveServiceError());
+    // Leave the running transfers alone, unlike `cancelTransferTasks()`: they
+    // would leave partial files.
+    this._transferSchedulers.forEach(scheduler => scheduler.stop());
     this._disposeWatcher();
     this._disposeFileSystem();
   }
@@ -677,8 +741,8 @@ export default class FileService {
     this._watcherService.dispose(this.baseDir);
   }
 
-  // fixme: remote all profiles
+  // Whatever the active profile is.
   private _disposeFileSystem() {
-    return removeRemoteFs(getHostInfo(this.getConfig()));
+    releaseRemoteFs(this);
   }
 }

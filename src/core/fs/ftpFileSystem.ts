@@ -4,6 +4,7 @@ import logger from '../../logger';
 import { FileEntry, FileType, FileStats, FileOption } from './fileSystem';
 import RemoteFileSystem from './remoteFileSystem';
 import { FTPClient } from '../remote-client';
+import { OnEnd } from '../endEvent';
 
 interface FtpFileHandle {
   path: string;
@@ -33,6 +34,33 @@ function toNumMode(rightObj) {
   return parseInt(modeStr, 8);
 }
 
+// The deletion of a folder by the library sends several commands. Call `check`
+// before each of them, in the same turn of the queue.
+function guardRemoval(ftp, check: () => void) {
+  const guarded = Object.create(ftp);
+  const guard = (cb: (err: Error) => void, send: () => void) => {
+    try {
+      check();
+    } catch (error) {
+      cb(error);
+      return;
+    }
+    send();
+  };
+  // The commands themselves belong to the real client, which keeps their state.
+  guarded.list = (path, cb) => ftp.list(path, cb);
+  guarded.delete = (path, cb) => guard(cb, () => ftp.delete(path, cb));
+  guarded.rmdir = (path, ...args) => {
+    const cb = args.pop();
+    if (args[0]) {
+      guard(cb, () => ftp.rmdir.call(guarded, path, true, cb));
+    } else {
+      guard(cb, () => ftp.rmdir(path, cb));
+    }
+  };
+  return guarded;
+}
+
 export default class FTPFileSystem extends RemoteFileSystem {
   private _supportMFMT: boolean = true;
 
@@ -49,6 +77,61 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   private queue: any = new PQueue({ concurrency: 1 });
+
+  // The commands wait for the previous ones, of any user of the connection.
+  guardedBy(check: () => void, onInactive?: OnEnd): this {
+    const view = super.guardedBy(check);
+    const guard = this.refusingWhenClosed(check);
+    view.queue = {
+      add: async task => {
+        guard();
+        return new Promise((resolve, reject) => {
+          // The previous commands may never be answered.
+          const subscriptions: (() => void)[] = [];
+          const leave = () => subscriptions.forEach(unsubscribe => unsubscribe());
+          const giveUp = (error: Error) => {
+            leave();
+            reject(error);
+          };
+          subscriptions.push(this.getClient().onEnd(giveUp));
+          if (onInactive) {
+            subscriptions.push(onInactive(giveUp));
+          }
+          this.queue
+            .add(async () => {
+              leave();
+              guard();
+              return task();
+            })
+            .then(resolve, reject);
+        });
+      },
+    };
+    Object.defineProperty(view, 'removalClient', { get: () => guardRemoval(this.ftp, guard) });
+    return view;
+  }
+
+  private get removalClient() {
+    return this.ftp;
+  }
+
+  // The library drops the commands of a closed connection without an answer.
+  // Its answer and the end of the connection settle the promise as they come, so
+  // the first of them counts, however long its callers take to be notified.
+  private answerOf(send: (cb: (err?: Error | null) => void) => void): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const leaveClient = this.getClient().onEnd(reject);
+      send(err => {
+        leaveClient();
+        if (err) {
+          reject(err);
+          return;
+        }
+
+        resolve();
+      });
+    });
+  }
 
   get ftp() {
     return this.getClient().getFsClient();
@@ -156,6 +239,8 @@ export default class FTPFileSystem extends RemoteFileSystem {
     try {
       await this.atomicPut(input, path);
     } catch (error) {
+      // Nothing reads it when the command is refused.
+      input.destroy();
       throw inputError || error;
     }
   }
@@ -333,16 +418,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   private async atomicDeleteFile(path: string): Promise<void> {
-    const task = () =>
-      new Promise<void>((resolve, reject) => {
-        this.ftp.delete(path, err => {
-          if (err) {
-            return reject(err);
-          }
-
-          resolve();
-        });
-      });
+    const task = () => this.answerOf(cb => this.ftp.delete(path, cb));
 
     return this.queue.add(task);
   }
@@ -366,31 +442,13 @@ export default class FTPFileSystem extends RemoteFileSystem {
     path: string,
     recursive: boolean
   ): Promise<void> {
-    const task = () =>
-      new Promise<void>((resolve, reject) => {
-        this.ftp.rmdir(path, recursive, err => {
-          if (err) {
-            return reject(err);
-          }
-
-          resolve();
-        });
-      });
+    const task = () => this.answerOf(cb => this.removalClient.rmdir(path, recursive, cb));
 
     return this.queue.add(task);
   }
 
   private async atomicSite(command: string): Promise<void> {
-    const task = () =>
-      new Promise<void>((resolve, reject) => {
-        this.ftp.site(command, err => {
-          if (err) {
-            return reject(err);
-          }
-
-          resolve();
-        });
-      });
+    const task = () => this.answerOf(cb => this.ftp.site(command, cb));
 
     return this.queue.add(task);
   }

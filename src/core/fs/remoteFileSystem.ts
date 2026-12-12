@@ -1,4 +1,5 @@
 import FileSystem, { FileOption } from './fileSystem';
+import { OnEnd } from '../endEvent';
 import { RemoteClient, ConnectOption, RemoteClientConfig } from '../remote-client';
 
 interface RFSOptionDefaults {
@@ -66,6 +67,24 @@ export default abstract class RemoteFileSystem extends FileSystem {
 
   end() {
     this.client.end();
+  }
+
+  get isClosed(): boolean {
+    return this.client.isClosed;
+  }
+
+  guardedBy(check: () => void, _onInactive?: OnEnd): this {
+    return super.guardedBy(this.refusingWhenClosed(check));
+  }
+
+  // Refuse also the changes that would not be answered.
+  protected refusingWhenClosed(check: () => void): () => void {
+    return () => {
+      check();
+      if (this.isClosed) {
+        throw new Error('The connection was closed');
+      }
+    };
   }
 
   toLocalTime(remoteTimeMilliseconds: number): number {
