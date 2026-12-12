@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'crypto';
 import upath from './upath';
 import { promptForPassword } from '../host';
 import logger from '../logger';
@@ -11,34 +12,80 @@ import {
 } from './fs';
 import localFs from './localFs';
 
-function hashOption(opiton) {
-  return Object.keys(opiton)
-    .map(key => opiton[key])
-    .join('');
+// The identity of a connection is a keyed digest: the options contain secrets,
+// so neither their values nor a digest that could be checked against a guess may
+// stay in the keys of the cache.
+const identityKey = randomBytes(32);
+
+// Objects whose content cannot be read are only identical to themselves.
+const opaqueIds = new WeakMap<object, number>();
+let lastOpaqueId = 0;
+
+// Unambiguous text form of an option: it keeps the type and the boundaries of
+// each value, the content of nested objects and the order of lists (e.g. hops).
+// The order of the keys of an object is not significant.
+function serialize(value: any): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(serialize).join(',')}]`;
+  }
+
+  if (Object.prototype.toString.call(value) === '[object Object]') {
+    const entries = Object.keys(value)
+      .filter(key => value[key] !== undefined)
+      .sort()
+      .map(key => `${JSON.stringify(key)}:${serialize(value[key])}`);
+    return `{${entries.join(',')}}`;
+  }
+
+  if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+    let opaqueId = opaqueIds.get(value);
+    if (opaqueId === undefined) {
+      opaqueId = ++lastOpaqueId;
+      opaqueIds.set(value, opaqueId);
+    }
+    return `opaque ${opaqueId}`;
+  }
+
+  return `${typeof value} ${JSON.stringify(String(value))}`;
 }
 
-class KeepAliveRemoteFs {
-  private isValid: boolean = false;
+// Two options share a connection only when they have the same identity, so it
+// must cover every option that selects a server or an account, in each hop too.
+export function getConnectionIdentity(option): string {
+  return createHmac('sha256', identityKey)
+    .update(serialize(option))
+    .digest('hex');
+}
 
-  private pendingPromise: Promise<RemoteFileSystem> | null;
+interface Acquisition {
+  promise: Promise<RemoteFileSystem>;
+  cancel(error: Error): void;
+}
+
+// One attempt to connect and, once open, its connection. It owns its file
+// system and is never opened again after it is closed: a late event of an
+// attempt cannot reach the one that replaced it in the cache.
+class RemoteConnection {
+  private isOpen: boolean = false;
+
+  private isClosed: boolean = false;
+
+  private opening: Promise<RemoteFileSystem>;
 
   private fs: RemoteFileSystem;
 
-  async getFs(
+  private connectOption: ConnectOption;
+
+  // One entry per owner, whatever the number of its requests.
+  private acquisitions: Map<object, Acquisition> = new Map();
+
+  constructor(
+    private identity: string,
     option: ConnectOption & {
       protocol: string;
       remoteTimeOffsetInHours: number;
     }
-  ): Promise<RemoteFileSystem> {
-    if (this.isValid) {
-      this.pendingPromise = null;
-      return Promise.resolve(this.fs);
-    }
-
-    if (this.pendingPromise) {
-      return this.pendingPromise;
-    }
-
+  ) {
     const connectOption = Object.assign({}, option);
     let FsConstructor: typeof SFTPFileSystem | typeof FTPFileSystem;
     if (option.protocol === 'sftp') {
@@ -74,69 +121,100 @@ class KeepAliveRemoteFs {
       clientOption: connectOption,
       remoteTimeOffsetInHours: option.remoteTimeOffsetInHours,
     });
-    this.fs.onDisconnected(this.invalid.bind(this));
+    this.connectOption = connectOption;
+    this.fs.onDisconnected(reason => {
+      // An error before the connection is open makes connect() fail with it.
+      if (this.isOpen || reason !== 'error') {
+        this.close();
+      }
+    });
+  }
 
-    app.sftpBarItem.showMsg('connecting...', connectOption.connectTimeout);
-    this.pendingPromise = this.fs
-      .connect(connectOption, {
+  open() {
+    app.sftpBarItem.showMsg('connecting...', this.connectOption.connectTimeout);
+    this.opening = this.fs
+      .connect(this.connectOption, {
         askForPasswd: promptForPassword,
       })
       .then(
         () => {
+          if (this.isClosed) {
+            throw new Error('The connection was closed');
+          }
+
           app.sftpBarItem.reset();
-          this.isValid = true;
+          this.isOpen = true;
           return this.fs;
         },
         err => {
-          this.fs.end();
-          this.invalid('error');
+          this.close();
           throw err;
         }
       );
-
-    return this.pendingPromise;
   }
 
-  invalid(reason: string) {
-    this.pendingPromise = null;
-    this.fs.end();
-    this.isValid = false;
+  acquire(owner: object): Promise<RemoteFileSystem> {
+    let acquisition = this.acquisitions.get(owner);
+    if (acquisition === undefined) {
+      let cancel!: Acquisition['cancel'];
+      const promise = new Promise<RemoteFileSystem>((resolve, reject) => {
+        cancel = reject;
+        this.opening.then(resolve, reject);
+      });
+      acquisition = { promise, cancel };
+      this.acquisitions.set(owner, acquisition);
+    }
+
+    return acquisition.promise;
   }
 
-  end() {
+  // The last owner closes the connection.
+  release(owner: object) {
+    const acquisition = this.acquisitions.get(owner);
+    if (acquisition === undefined) {
+      return;
+    }
+
+    this.acquisitions.delete(owner);
+    acquisition.cancel(new Error('The connection was closed'));
+    if (this.acquisitions.size <= 0) {
+      this.close();
+    }
+  }
+
+  private close() {
+    if (this.isClosed) {
+      return;
+    }
+
+    this.isClosed = true;
+    if (connections.get(this.identity) === this) {
+      connections.delete(this.identity);
+    }
     this.fs.end();
   }
 }
 
-function getLocalFs() {
-  return Promise.resolve(localFs);
-}
+const connections = new Map<string, RemoteConnection>();
 
-const fsTable: {
-  [x: string]: KeepAliveRemoteFs;
-} = {};
-
-export function createRemoteIfNoneExist(option): Promise<FileSystem> {
+// The connection stays open until each of its owners releases it.
+export async function createRemoteIfNoneExist(option, owner: object): Promise<FileSystem> {
   if (option.protocol === 'local') {
-    return getLocalFs();
+    return localFs;
   }
 
-  const identity = hashOption(option);
-  const fs = fsTable[identity];
-  if (fs !== undefined) {
-    return fs.getFs(option);
+  const identity = getConnectionIdentity(option);
+  let connection = connections.get(identity);
+  if (connection === undefined) {
+    connection = new RemoteConnection(identity, option);
+    connections.set(identity, connection);
+    connection.open();
   }
 
-  const fsInstance = new KeepAliveRemoteFs();
-  fsTable[identity] = fsInstance;
-  return fsInstance.getFs(option);
+  return connection.acquire(owner);
 }
 
-export function removeRemoteFs(option) {
-  const identity = hashOption(option);
-  const fs = fsTable[identity];
-  if (fs !== undefined) {
-    fs.end();
-    delete fsTable[identity];
-  }
+// Release all the connections of an owner, including the ones that are opening.
+export function releaseRemoteFs(owner: object) {
+  connections.forEach(connection => connection.release(owner));
 }

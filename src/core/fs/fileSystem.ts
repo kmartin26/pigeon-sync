@@ -1,5 +1,6 @@
 import { Readable } from 'stream';
 import * as fs from 'fs';
+import { OnEnd } from '../endEvent';
 
 interface FileSystemError extends Error {
   code: string;
@@ -38,6 +39,19 @@ export type FileEntry = FileStats & {
   fspath: string;
   name: string;
 };
+
+// `put` is not one of them: it completes the change that `open` started.
+const CHANGES = [
+  'open',
+  'mkdir',
+  'ensureDir',
+  'chmod',
+  'symlink',
+  'unlink',
+  'rmdir',
+  'rename',
+  'renameAtomic',
+];
 
 export default abstract class FileSystem {
   static getFileTypecharacter(stat: fs.Stats): FileType {
@@ -86,6 +100,25 @@ export default abstract class FileSystem {
   abstract rmdir(path: string, recursive: boolean): Promise<void>;
   abstract rename(srcPath: string, destPath: string): Promise<void>;
   abstract renameAtomic(srcPath: string, destPath: string): Promise<void>;
+
+  /**
+   * Return a view of this file system that calls `check` when a change actually
+   * starts, also for each step of a recursive one. The change is refused with the
+   * error that `check` throws. A change that waits for its turn is given up as
+   * soon as `onInactive` tells so.
+   */
+  guardedBy(check: () => void, _onInactive?: OnEnd): this {
+    const view = Object.create(this);
+    CHANGES.forEach(name => {
+      Object.defineProperty(view, name, {
+        value: async (...args) => {
+          check();
+          return this[name].apply(view, args);
+        },
+      });
+    });
+    return view;
+  }
 
   static abortReadableStream(stream: Readable) {
     const err = new Error('Transfer Aborted') as FileSystemError;

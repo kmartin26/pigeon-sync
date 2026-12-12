@@ -1,0 +1,1057 @@
+const { EventEmitter } = require('events');
+const { Readable, Writable } = require('stream');
+const { inspect } = require('util');
+const { utils } = require('ssh2');
+// `src/core` must be loaded first: the modules import each other.
+const { TransferTask, TransferDirection, FileType } = require('../../src/core');
+const { default: FileService } = require('../../src/core/fileService');
+const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
+const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
+const { default: localFs } = require('../../src/core/localFs');
+const { default: app } = require('../../src/app');
+const host = require('../../src/host');
+
+// Keys are generated at test time, so no private key is committed.
+const encryptedKey = utils.generateKeyPairSync('ed25519', {
+  passphrase: 'secret',
+  cipher: 'aes256-ctr',
+  rounds: 1,
+}).private;
+
+// A client whose events are all sent by the test.
+class FakeClient extends EventEmitter {
+  constructor() {
+    super();
+    this.connect = jest.fn();
+    this.end = jest.fn();
+    this.sftp = jest.fn(cb => {
+      this.sftpOpened = cb;
+    });
+    this.forwardOut = jest.fn((srcHost, srcPort, dstHost, dstPort, cb) => {
+      this.tunnelOpened = cb;
+    });
+  }
+
+  get isEnded() {
+    return this.end.mock.calls.length > 0;
+  }
+
+  // The SSH connection is authenticated and its SFTP channel is open.
+  async open(sftp = new EventEmitter()) {
+    this.emit('ready');
+    await flush();
+    this.sftpOpened(null, sftp);
+    await flush();
+  }
+}
+
+let count = 0;
+let server;
+let clients;
+let prompts;
+
+beforeEach(() => {
+  app.state.subscribe(() => undefined);
+  // The cache of connections outlives a test: use another host in each one.
+  server = `server-${++count}.example.com`;
+  clients = [];
+  prompts = [];
+  const createClient = () => {
+    const client = new FakeClient();
+    clients.push(client);
+    return client;
+  };
+  jest.spyOn(SSHClient.prototype, '_initClient').mockImplementation(createClient);
+  jest.spyOn(FTPClient.prototype, '_initClient').mockImplementation(createClient);
+  jest.spyOn(localFs, 'readFile').mockImplementation(async () => Buffer.from(encryptedKey));
+  jest.spyOn(host, 'promptForPassword').mockImplementation(
+    message => new Promise(answer => prompts.push({ message, answer }))
+  );
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  app.state.profile = null;
+});
+
+// Run everything that does not wait for an event of the test.
+function flush() {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
+const failed = expect.stringMatching(/^failed: /);
+
+function createService(config) {
+  return new FileService('/workspace', '/workspace', {
+    protocol: 'sftp',
+    host: server,
+    username: 'user',
+    password: 'p',
+    remotePath: '/remote',
+    remoteTimeOffsetInHours: 0,
+    ignore: [],
+    // Never read the SSH config of the machine that runs the tests.
+    sshConfigPath: '/nonexistent/ssh_config',
+    ...config,
+  });
+}
+
+// Start to open a connection. `state()` tells what its caller got so far:
+// `pending`, `open` or the message of the error.
+function start(service, profile) {
+  const promise = service.getRemoteFileSystem(service.getConfig(profile));
+  let result = 'pending';
+  promise.then(
+    () => {
+      result = 'open';
+    },
+    error => {
+      result = `failed: ${error.message}`;
+    }
+  );
+  const state = async () => {
+    await flush();
+    return result;
+  };
+  return { promise, state };
+}
+
+async function open(service, profile, sftp) {
+  const index = clients.length;
+  const { promise } = start(service, profile);
+  await flush();
+  await clients[index].open(sftp);
+  return promise;
+}
+
+// The client of a file system, without printing the whole object on a failure.
+function clientOf(fs) {
+  return clients.indexOf(fs.getClient()._client);
+}
+
+describe('events of an old connection', () => {
+  test('a late close keeps the new connection', async () => {
+    const service = createService();
+    await open(service);
+    const [a] = clients;
+    a.emit('end');
+    const newFs = await open(service);
+    const b = clients[1];
+    a.emit('close');
+
+    expect(b.isEnded).toBe(false);
+    expect((await start(service).promise) === newFs).toBe(true);
+    expect(clients).toHaveLength(2);
+  });
+
+  test('a late close keeps the new connection that is still opening', async () => {
+    const service = createService();
+    await open(service);
+    const [a] = clients;
+    a.emit('end');
+    const first = start(service);
+    await flush();
+    a.emit('close');
+    const second = start(service);
+    await flush();
+
+    // Both callers wait for the same connection.
+    expect(clients).toHaveLength(2);
+    await clients[1].open();
+    expect((await first.promise) === (await second.promise)).toBe(true);
+    expect(clients[1].isEnded).toBe(false);
+  });
+
+  test('a late failure keeps the new connection', async () => {
+    const service = createService();
+    const first = start(service);
+    await flush();
+    const [a] = clients;
+    a.emit('end');
+    await flush();
+    const newFs = await open(service);
+    a.emit('error', new Error('late'));
+
+    expect(await first.state()).toEqual(failed);
+    expect(clients[1].isEnded).toBe(false);
+    expect((await start(service).promise) === newFs).toBe(true);
+    expect(clients).toHaveLength(2);
+  });
+
+  test('a late failure keeps the new connection that is still opening', async () => {
+    const service = createService();
+    start(service);
+    await flush();
+    const [a] = clients;
+    a.emit('end');
+    await flush();
+    const second = start(service);
+    await flush();
+    a.emit('error', new Error('late'));
+    await flush();
+
+    expect(clients[1].isEnded).toBe(false);
+    await clients[1].open();
+    expect(clientOf(await second.promise)).toBe(1);
+  });
+
+  test('a late success is not delivered', async () => {
+    const service = createService();
+    const first = start(service);
+    await flush();
+    const [a] = clients;
+    a.emit('end');
+    await flush();
+    await open(service);
+    a.emit('ready');
+    await flush();
+    if (a.sftpOpened) {
+      a.sftpOpened(null, new EventEmitter());
+    }
+
+    expect(await first.state()).toEqual(failed);
+    expect(clients[1].isEnded).toBe(false);
+    expect(clientOf(await start(service).promise)).toBe(1);
+  });
+
+  test('an old connection is closed, whatever the number of its events', async () => {
+    const service = createService();
+    await open(service);
+    const [a] = clients;
+    // Like a socket that fails: each call to end() can report the close again.
+    a.end.mockImplementation(() => {
+      if (a.end.mock.calls.length < 5) {
+        a.emit('close');
+      }
+    });
+    a.emit('error', new Error('reset'));
+    a.emit('end');
+    a.emit('close');
+
+    expect(a.end).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('connection closed before it is ready', () => {
+  test('by the server, without an error', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    clients[0].emit('close');
+
+    expect(await state()).toEqual(failed);
+    // The next attempt is a new one.
+    expect(clientOf(await open(service))).toBe(1);
+  });
+
+  test('by the server, after an error: reports the error', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    // Like a socket, which emits both in a row.
+    clients[0].emit('error', new Error('connect ECONNREFUSED'));
+    clients[0].emit('close');
+
+    expect(await state()).toBe(`failed: [${server}]: connect ECONNREFUSED`);
+    expect(clientOf(await open(service))).toBe(1);
+  });
+
+  test('by the service', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    expect(clients[0].isEnded).toBe(true);
+
+    await clients[0].open().catch(() => undefined);
+    expect(await state()).toEqual(failed);
+    expect(clientOf(await open(createService()))).toBe(1);
+  });
+
+  test('by the service, in the same turn as its opening', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    clients[0].emit('ready');
+    await flush();
+    clients[0].sftpOpened(null, new EventEmitter());
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    expect(clients[0].isEnded).toBe(true);
+  });
+
+  test('during the password prompt', async () => {
+    const service = createService({ password: undefined });
+    const { state } = start(service);
+    await flush();
+    expect(prompts).toHaveLength(1);
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    prompts[0].answer('p');
+    await flush();
+    expect(clients[0].connect).not.toHaveBeenCalled();
+  });
+
+  test('during the passphrase prompt', async () => {
+    const service = createService({ password: undefined, localPrivateKeyPath: '/keys/a' });
+    const { state } = start(service);
+    await flush();
+    expect(prompts).toHaveLength(1);
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    prompts[0].answer('secret');
+    await flush();
+    expect(clients[0].connect).not.toHaveBeenCalled();
+  });
+
+  test.each(['by the server', 'by the service'])(
+    'during a keyboard-interactive prompt, %s',
+    async closedBy => {
+      const service = createService({ password: undefined, interactiveAuth: true });
+      const { state } = start(service);
+      await flush();
+      const finish = jest.fn();
+      clients[0].emit('keyboard-interactive', '', '', '', [{ prompt: 'Code:' }], finish);
+      await flush();
+      expect(prompts).toHaveLength(1);
+      if (closedBy === 'by the server') {
+        clients[0].emit('close');
+      } else {
+        service.dispose();
+      }
+
+      expect(await state()).toEqual(failed);
+      expect(clients[0].isEnded).toBe(true);
+      prompts[0].answer('123456');
+      await flush();
+      expect(finish).not.toHaveBeenCalled();
+    }
+  );
+
+  test('when a prompt fails', async () => {
+    host.promptForPassword.mockRejectedValue(new Error('no prompt'));
+    const { state } = start(createService({ password: undefined, interactiveAuth: true }));
+    await flush();
+    clients[0].emit('keyboard-interactive', '', '', '', [{ prompt: 'Code:' }], jest.fn());
+
+    expect(await state()).toBe('failed: no prompt');
+  });
+
+  test('by the service, while the SFTP channel opens', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    clients[0].emit('ready');
+    await flush();
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    expect(clients[0].isEnded).toBe(true);
+    clients[0].sftpOpened(null, new EventEmitter());
+    expect(await state()).toEqual(failed);
+    expect(clientOf(await open(createService()))).toBe(1);
+  });
+
+  test('by the server, while the SFTP channel opens', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    clients[0].emit('ready');
+    await flush();
+    clients[0].emit('close');
+
+    expect(await state()).toEqual(failed);
+    expect(clientOf(await open(service))).toBe(1);
+  });
+
+  test('after a failure, the next attempt can succeed', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    clients[0].emit('error', new Error('refused'));
+
+    expect(await state()).toBe(`failed: [${server}]: refused`);
+    expect(clients[0].isEnded).toBe(true);
+    const fs = await open(service);
+    expect(clientOf(fs)).toBe(1);
+    expect((await start(service).promise) === fs).toBe(true);
+  });
+});
+
+// The end of an opening takes several promises. Close the connection between
+// each of them: it must never stay in the cache.
+describe('connection closed while its opening ends', () => {
+  const steps = Array.from({ length: 20 }, (_, index) => index);
+
+  async function runPromises(number) {
+    for (let index = 0; index < number; index++) {
+      await undefined;
+    }
+  }
+
+  // Tell whether the caller was given the connection before it was closed.
+  async function closeAfter(number, close) {
+    const service = createService();
+    const { promise, state } = start(service);
+    await flush();
+    const client = clients[clients.length - 1];
+    client.emit('ready');
+    await flush();
+    client.sftpOpened(null, new EventEmitter());
+    await runPromises(number);
+    const isDelivered = !inspect(promise).includes('<pending>');
+    close(service, client);
+    expect(client.isEnded).toBe(true);
+    return { isDelivered, state: await state() };
+  }
+
+  test.each(steps)('by the server, after %d promises', async number => {
+    const opened = jest.spyOn(app.sftpBarItem, 'reset');
+    let isOpen;
+    const { state } = await closeAfter(number, (service, client) => {
+      isOpen = opened.mock.calls.length > 0;
+      client.emit('close');
+    });
+
+    expect(state).toEqual(isOpen ? 'open' : failed);
+    expect(clientOf(await open(createService()))).toBe(1);
+  });
+
+  test.each(steps)('by the service, after %d promises', async number => {
+    const { isDelivered, state } = await closeAfter(number, service => service.dispose());
+
+    expect(state).toEqual(isDelivered ? 'open' : failed);
+    expect(clientOf(await open(createService()))).toBe(1);
+  });
+
+  test('by the service: both outcomes are tested', async () => {
+    const before = await closeAfter(0, service => service.dispose());
+    expect(before).toEqual({ isDelivered: false, state: failed });
+    const after = await closeAfter(steps.length - 1, service => service.dispose());
+    expect(after).toEqual({ isDelivered: true, state: 'open' });
+  });
+
+  test.each(steps)('by a hop, after %d promises', async number => {
+    const { state } = start(createService({ hop: { host: 'target', password: 'p' } }));
+    await flush();
+    const bastion = clients[1];
+    bastion.emit('ready');
+    await flush();
+    bastion.sftpOpened(null, new EventEmitter());
+    await runPromises(number);
+    bastion.emit('close');
+
+    expect(await state()).toEqual(failed);
+    expect(bastion.isEnded).toBe(true);
+  });
+
+  test.each(steps)('by the service, %d promises after the tunnel is open', async number => {
+    const service = createService({ hop: { host: 'target', password: 'p' } });
+    const { state } = start(service);
+    await flush();
+    const [target, bastion] = clients;
+    await bastion.open();
+    bastion.tunnelOpened(null, new EventEmitter());
+    await runPromises(number);
+    service.dispose();
+    await flush();
+
+    expect(await state()).toEqual(failed);
+    // The target is either not connected or closed after its connection.
+    const [connection] = target.connect.mock.invocationCallOrder;
+    const [end] = target.end.mock.invocationCallOrder;
+    expect(connection === undefined || connection < end).toBe(true);
+  });
+});
+
+describe('connection with a hop closed before it is ready', () => {
+  // The client of the target is created first.
+  const TARGET = 0;
+  const BASTION = 1;
+  const hop = { host: 'target', username: 'user', localPrivateKeyPath: '/keys/target' };
+
+  async function openBastion(service) {
+    const attempt = start(service);
+    await flush();
+    await clients[BASTION].open();
+    return attempt;
+  }
+
+  test('when the hop is closed', async () => {
+    const { state } = start(createService({ hop }));
+    await flush();
+    clients[BASTION].emit('close');
+
+    expect(await state()).toEqual(failed);
+  });
+
+  test('by the service, while the hop opens', async () => {
+    const service = createService({ hop });
+    const { state } = start(service);
+    await flush();
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    expect(clients[BASTION].isEnded).toBe(true);
+  });
+
+  test('by the service, while the tunnel opens', async () => {
+    const service = createService({ hop });
+    const { state } = await openBastion(service);
+    expect(clients[BASTION].forwardOut).toHaveBeenCalled();
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    expect(clients[BASTION].isEnded).toBe(true);
+    clients[BASTION].tunnelOpened(null, new EventEmitter());
+    await flush();
+    expect(prompts).toHaveLength(0);
+    expect(clients[TARGET].connect).not.toHaveBeenCalled();
+  });
+
+  test('by the service, before the next hop is created', async () => {
+    const service = createService({ hop: [{ ...hop, host: 'relay' }, hop] });
+    const { state } = await openBastion(service);
+    service.dispose();
+    clients[BASTION].tunnelOpened(null, new EventEmitter());
+
+    expect(await state()).toEqual(failed);
+    expect(clients).toHaveLength(2);
+  });
+
+  test.each(['the hop', 'the service'])(
+    'by %s, during the passphrase prompt of the target',
+    async closedBy => {
+      const service = createService({ hop });
+      const { state } = await openBastion(service);
+      clients[BASTION].tunnelOpened(null, new EventEmitter());
+      await flush();
+      expect(prompts).toHaveLength(1);
+      if (closedBy === 'the hop') {
+        clients[BASTION].emit('close');
+      } else {
+        service.dispose();
+      }
+
+      expect(await state()).toEqual(failed);
+      expect(clients[BASTION].isEnded).toBe(true);
+      prompts[0].answer('secret');
+      await flush();
+      expect(clients[TARGET].connect).not.toHaveBeenCalled();
+    }
+  );
+
+  test('reports the error of the hop', async () => {
+    const { state } = start(createService({ hop }));
+    await flush();
+    clients[BASTION].emit('error', new Error('refused'));
+    clients[BASTION].emit('close');
+
+    expect(await state()).toBe(`failed: [${server}]: refused`);
+  });
+});
+
+describe('FTP connection', () => {
+  // The client keeps its timeout after the connection.
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  async function openFtp(service) {
+    const index = clients.length;
+    const { promise } = start(service);
+    await flush();
+    clients[index].emit('ready');
+    return promise;
+  }
+
+  test.each(['end', 'close'])('fails on `%s` before it is ready', async event => {
+    const service = createService({ protocol: 'ftp' });
+    const { state } = start(service);
+    await flush();
+    clients[0].emit(event);
+
+    expect(await state()).toEqual(failed);
+    expect(clientOf(await openFtp(service))).toBe(1);
+  });
+
+  test('reports the error of the server', async () => {
+    const { state } = start(createService({ protocol: 'ftp' }));
+    await flush();
+    clients[0].emit('error', new Error('530 Login incorrect'));
+    clients[0].emit('close');
+
+    expect(await state()).toBe('failed: 530 Login incorrect');
+  });
+
+  test('closed by the service before it is ready', async () => {
+    const service = createService({ protocol: 'ftp' });
+    const { state } = start(service);
+    await flush();
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    expect(clients[0].isEnded).toBe(true);
+    clients[0].emit('ready');
+    expect(await state()).toEqual(failed);
+  });
+
+  test('closed by the service during the password prompt', async () => {
+    const service = createService({ protocol: 'ftp', password: undefined });
+    const { state } = start(service);
+    await flush();
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    prompts[0].answer('p');
+    await flush();
+    expect(clients[0].connect).not.toHaveBeenCalled();
+  });
+
+  test('reports a timeout', async () => {
+    const { state } = start(createService({ protocol: 'ftp', connectTimeout: 1000 }));
+    await flush();
+    jest.advanceTimersByTime(1000);
+
+    expect(await state()).toBe('failed: Timeout while connecting to server');
+    expect(clients[0].isEnded).toBe(true);
+  });
+
+  test.each([
+    ['certificate checks', { rejectUnauthorized: true }, { rejectUnauthorized: false }],
+    ['authority', { ca: 'a' }, { ca: 'b' }],
+  ])('does not share a connection with other TLS settings: %s', async (_, a, b) => {
+    const config = { protocol: 'ftp', secure: true };
+    const first = await openFtp(createService({ ...config, secureOptions: a }));
+    const second = await openFtp(createService({ ...config, secureOptions: b }));
+
+    expect(first === second).toBe(false);
+    expect(clients.map(({ connect }) => connect.mock.calls[0][0].secureOptions)).toEqual([a, b]);
+  });
+
+  test('does not share a connection with another TLS mode', async () => {
+    const first = await openFtp(createService({ protocol: 'ftp', secure: 'control' }));
+    const second = await openFtp(createService({ protocol: 'ftp', secure: true }));
+
+    expect(first === second).toBe(false);
+  });
+});
+
+describe('owners of a connection', () => {
+  const profiles = {
+    dev: { host: 'dev.example.com' },
+    prod: { host: 'prod.example.com' },
+  };
+
+  function createServiceWithProfiles() {
+    // The user name makes the profiles specific to the test.
+    return createService({ username: server, profiles });
+  }
+
+  test('a service closes the connections of all its profiles', async () => {
+    const service = createServiceWithProfiles();
+    await open(service, 'dev');
+    await open(service, 'prod');
+    app.state.profile = 'dev';
+    service.dispose();
+
+    expect(clients.map(client => client.isEnded)).toEqual([true, true]);
+  });
+
+  test('a service closes the connections that are still opening', async () => {
+    const service = createServiceWithProfiles();
+    const attempts = ['dev', 'prod'].map(profile => start(service, profile));
+    await flush();
+    service.dispose();
+
+    expect(await Promise.all(attempts.map(({ state }) => state()))).toEqual([failed, failed]);
+    expect(clients.map(client => client.isEnded)).toEqual([true, true]);
+  });
+
+  test('a service can be disposed when its profile does not exist any more', async () => {
+    const service = createServiceWithProfiles();
+    await open(service, 'dev');
+    app.state.profile = 'removed';
+    service.dispose();
+
+    expect(clients[0].isEnded).toBe(true);
+  });
+
+  test('a reloaded service opens its own connections', async () => {
+    const before = createServiceWithProfiles();
+    await open(before, 'dev');
+    await open(before, 'prod');
+    before.dispose();
+    const after = createServiceWithProfiles();
+
+    expect(clientOf(await open(after, 'dev'))).toBe(2);
+    expect(clientOf(await open(after, 'prod'))).toBe(3);
+    // Late events of the old connections.
+    clients[0].emit('close');
+    clients[1].emit('close');
+    before.dispose();
+    expect(clients.map(client => client.isEnded)).toEqual([true, true, false, false]);
+  });
+
+  test('a disposed service does not open a connection', async () => {
+    const service = createService();
+    service.dispose();
+    const { state } = start(service);
+
+    expect(await state()).toEqual(failed);
+    expect(clients).toHaveLength(0);
+  });
+
+  test('a shared connection stays open for the other services', async () => {
+    const a = createService();
+    const b = createService();
+    const fs = await open(a);
+    expect((await start(b).promise) === fs).toBe(true);
+
+    a.dispose();
+    expect(clients[0].isEnded).toBe(false);
+    expect((await start(b).promise) === fs).toBe(true);
+
+    b.dispose();
+    expect(clients[0].end).toHaveBeenCalledTimes(1);
+    expect(clients).toHaveLength(1);
+  });
+
+  test('a shared connection stays open for a service that waits for it', async () => {
+    const a = createService();
+    const b = createService();
+    const first = start(a);
+    const second = start(b);
+    await flush();
+    a.dispose();
+
+    // The caller of the disposed service does not wait for the other one.
+    expect(await first.state()).toEqual(failed);
+    expect(await second.state()).toBe('pending');
+    expect(clients[0].isEnded).toBe(false);
+
+    await clients[0].open();
+    expect(clientOf(await second.promise)).toBe(0);
+    expect(await first.state()).toEqual(failed);
+  });
+
+  test('a service owns a connection once, whatever the number of its requests', async () => {
+    const service = createService();
+    const attempts = [start(service), start(service)];
+    await flush();
+    await clients[0].open();
+    await Promise.all(attempts.map(({ promise }) => promise));
+    await start(service).promise;
+    service.dispose();
+
+    expect(clients).toHaveLength(1);
+    expect(clients[0].end).toHaveBeenCalledTimes(1);
+  });
+
+  test('disposing a service again does not release the connection of another one', async () => {
+    const a = createService();
+    const b = createService();
+    await open(a);
+    await start(b).promise;
+    a.dispose();
+    a.dispose();
+
+    expect(clients[0].isEnded).toBe(false);
+    expect(clientOf(await start(b).promise)).toBe(0);
+  });
+
+  test('services disposed while the connection closes', async () => {
+    const a = createService();
+    const b = createService();
+    await open(a);
+    await start(b).promise;
+    clients[0].end.mockImplementation(() => {
+      clients[0].emit('close');
+      b.dispose();
+    });
+    clients[0].emit('end');
+    a.dispose();
+    b.dispose();
+
+    expect(clients[0].end).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failure of the connection is seen by every service', async () => {
+    const a = createService();
+    const b = createService();
+    await open(a);
+    await start(b).promise;
+    clients[0].emit('error', new Error('reset'));
+    clients[0].emit('close');
+
+    const newFs = await open(b);
+    expect(clientOf(newFs)).toBe(1);
+    expect((await start(a).promise) === newFs).toBe(true);
+    expect(clients).toHaveLength(2);
+  });
+
+  test('a service does not own the connection opened after a failure by another one', async () => {
+    const a = createService();
+    const b = createService();
+    await open(a);
+    await start(b).promise;
+    clients[0].emit('close');
+    await open(b);
+    a.dispose();
+
+    expect(clients[1].isEnded).toBe(false);
+    b.dispose();
+    expect(clients[1].isEnded).toBe(true);
+  });
+});
+
+// Two services share a connection, and one of them is disposed.
+describe('transfers of a disposed service', () => {
+  const NOT_ACTIVE = 'This configuration is not active any more';
+  let a;
+  let b;
+  let fs;
+  let sftp;
+  let transfers;
+
+  // A server on which the test decides when the writing of a file ends.
+  class FakeSftp extends EventEmitter {
+    constructor() {
+      super();
+      this.opened = [];
+      this.closed = [];
+      this.content = {};
+      this.finish = {};
+    }
+
+    open(path, flags, mode, cb) {
+      this.opened.push(path);
+      cb(null, path);
+    }
+
+    close(path, cb) {
+      this.closed.push(path);
+      cb(null);
+    }
+
+    createWriteStream(path) {
+      this.content[path] = '';
+      return new Writable({
+        write: (chunk, encoding, cb) => {
+          this.content[path] += chunk;
+          cb();
+        },
+        final: cb => {
+          this.finish[path] = cb;
+        },
+      });
+    }
+  }
+
+  beforeEach(async () => {
+    a = createService();
+    b = createService();
+    sftp = new FakeSftp();
+    fs = await open(a, undefined, sftp);
+    expect((await start(b).promise) === fs).toBe(true);
+    transfers = [];
+    a.afterTransfer((error, task) => transfers.push([error, task.targetFsPath]));
+  });
+
+  function createTask(target) {
+    return new TransferTask(
+      { fsPath: '/workspace/file', fileSystem: { get: async () => Readable.from([target]) } },
+      { fsPath: target, fileSystem: fs },
+      {
+        fileType: FileType.File,
+        transferDirection: TransferDirection.LOCAL_TO_REMOTE,
+        transferOption: { perserveTargetMode: false },
+      }
+    );
+  }
+
+  // `state()` tells how the wait for all the tasks ended.
+  function run(service, concurrency, targets) {
+    const scheduler = service.createTransferScheduler(concurrency);
+    targets.forEach(target => scheduler.add(createTask(target)));
+    let result = 'pending';
+    scheduler.run().then(
+      () => {
+        result = 'done';
+      },
+      error => {
+        result = `failed: ${error.message}`;
+      }
+    );
+    const state = async () => {
+      await flush();
+      return result;
+    };
+    return { scheduler, state };
+  }
+
+  test('the started transfer ends, the next one never starts, the other service goes on', async () => {
+    const ofA = run(a, 1, ['/remote/first', '/remote/second']);
+    expect(await ofA.state()).toBe('pending');
+    expect(sftp.opened).toEqual(['/remote/first']);
+
+    a.dispose();
+    expect(await ofA.state()).toBe('pending');
+    expect(clients[0].isEnded).toBe(false);
+
+    sftp.finish['/remote/first']();
+    expect(await ofA.state()).toBe(`failed: ${NOT_ACTIVE}`);
+    expect(sftp.content).toEqual({ '/remote/first': '/remote/first' });
+    expect(sftp.opened).toEqual(['/remote/first']);
+    expect(sftp.closed).toEqual(['/remote/first']);
+    expect(transfers).toEqual([[null, '/remote/first']]);
+    expect(a.getPendingTransferTasks()).toEqual([]);
+    expect(a.isTransferring()).toBe(false);
+
+    // The other service keeps the connection and can use it.
+    expect((await start(b).promise) === fs).toBe(true);
+    const ofB = run(b, 1, ['/remote/third', '/remote/fourth']);
+    await flush();
+    sftp.finish['/remote/third']();
+    await flush();
+    sftp.finish['/remote/fourth']();
+    expect(await ofB.state()).toBe('done');
+    expect(sftp.opened).toEqual(['/remote/first', '/remote/third', '/remote/fourth']);
+    expect(clients).toHaveLength(1);
+    expect(clients[0].isEnded).toBe(false);
+  });
+
+  test('succeed when all of them were started', async () => {
+    const { state } = run(a, 2, ['/remote/first', '/remote/second']);
+    await flush();
+    a.dispose();
+    sftp.finish['/remote/first']();
+    expect(await state()).toBe('pending');
+    sftp.finish['/remote/second']();
+
+    expect(await state()).toBe('done');
+    expect(transfers).toEqual([[null, '/remote/first'], [null, '/remote/second']]);
+  });
+
+  test('do not start when the scheduler is not running yet', async () => {
+    const scheduler = a.createTransferScheduler(1);
+    scheduler.add(createTask('/remote/first'));
+    a.dispose();
+    scheduler.add(createTask('/remote/second'));
+
+    await expect(scheduler.run()).rejects.toThrow(NOT_ACTIVE);
+    await flush();
+    expect(sftp.opened).toEqual([]);
+  });
+
+  test('do not start when they are added after it is disposed', async () => {
+    const running = run(a, 1, ['/remote/first']);
+    await flush();
+    a.dispose();
+    running.scheduler.add(createTask('/remote/second'));
+    sftp.finish['/remote/first']();
+
+    expect(await running.state()).toBe(`failed: ${NOT_ACTIVE}`);
+    const { state } = run(a, 1, ['/remote/third']);
+    expect(await state()).toBe(`failed: ${NOT_ACTIVE}`);
+    expect(sftp.opened).toEqual(['/remote/first']);
+  });
+
+  test('nothing to transfer is not a failure', async () => {
+    const scheduler = a.createTransferScheduler(1);
+    a.dispose();
+
+    await expect(scheduler.run()).resolves.toBeUndefined();
+  });
+
+  test('do not affect the transfers of the other service', async () => {
+    const ofA = run(a, 1, ['/remote/a1', '/remote/a2']);
+    const ofB = run(b, 1, ['/remote/b1', '/remote/b2']);
+    await flush();
+    a.dispose();
+    sftp.finish['/remote/b1']();
+    expect(await ofB.state()).toBe('pending');
+    sftp.finish['/remote/b2']();
+
+    expect(await ofB.state()).toBe('done');
+    expect(await ofA.state()).toBe('pending');
+    expect(sftp.opened).toEqual(['/remote/a1', '/remote/b1', '/remote/b2']);
+  });
+
+  test('cancelled by the user still end without an error', async () => {
+    const scheduler = a.createTransferScheduler(1);
+    scheduler.add(createTask('/remote/first'));
+    a.cancelTransferTasks();
+
+    await expect(scheduler.run()).resolves.toBeUndefined();
+    expect(sftp.opened).toEqual([]);
+  });
+});
+
+describe('steps of an ended connection', () => {
+  test('the SFTP channel is not opened', async () => {
+    const service = createService();
+    const { state } = start(service);
+    await flush();
+    clients[0].emit('ready');
+    service.dispose();
+
+    expect(await state()).toEqual(failed);
+    expect(clients[0].sftp).not.toHaveBeenCalled();
+  });
+
+  test('a keyboard-interactive question is not asked', async () => {
+    const service = createService({ password: undefined, interactiveAuth: true });
+    const { state } = start(service);
+    await flush();
+    service.dispose();
+    const finish = jest.fn();
+    clients[0].emit('keyboard-interactive', '', '', '', [{ prompt: 'Code:' }], finish);
+
+    expect(await state()).toEqual(failed);
+    expect(prompts).toHaveLength(0);
+    expect(finish).not.toHaveBeenCalled();
+  });
+
+  test('the next keyboard-interactive question is not asked', async () => {
+    const service = createService({ password: undefined, interactiveAuth: true });
+    start(service);
+    await flush();
+    clients[0].emit(
+      'keyboard-interactive', '', '', '', [{ prompt: 'A:' }, { prompt: 'B:' }], jest.fn()
+    );
+    await flush();
+    expect(prompts).toHaveLength(1);
+    service.dispose();
+    prompts[0].answer('a');
+    await flush();
+
+    expect(prompts).toHaveLength(1);
+  });
+
+  test('FTP does not enter the passive mode', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+    try {
+      const service = createService({ protocol: 'ftp', passive: true });
+      const { state } = start(service);
+      await flush();
+      clients[0]._pasv = jest.fn();
+      service.dispose();
+      clients[0].emit('ready');
+
+      expect(await state()).toEqual(failed);
+      expect(clients[0]._pasv).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

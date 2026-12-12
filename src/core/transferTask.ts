@@ -36,6 +36,7 @@ export default class TransferTask implements Task {
   private readonly _targetFs: FileSystem;
   private readonly _transferDirection: TransferDirection;
   private readonly _TransferOption: TransferOption;
+  private readonly _assertActive?: () => void;
   private _handle: Readable;
   private _cancelled: boolean;
   // private _fileStatus: FileStatus;
@@ -47,6 +48,8 @@ export default class TransferTask implements Task {
       fileType: FileType;
       transferDirection: TransferDirection;
       transferOption: TransferOption;
+      // Throws when the transfer must not start any more.
+      assertActive?: () => void;
     }
   ) {
     this._srcFsPath = src.fsPath;
@@ -55,6 +58,7 @@ export default class TransferTask implements Task {
     this._targetFs = target.fileSystem;
     this._TransferOption = option.transferOption;
     this._transferDirection = option.transferDirection;
+    this._assertActive = option.assertActive;
     this.fileType = option.fileType;
   }
 
@@ -82,7 +86,9 @@ export default class TransferTask implements Task {
     const src = this._srcFsPath;
     const target = this._targetFsPath;
     const srcFs = this._srcFs;
-    const targetFs = this._targetFs;
+    if (this._assertActive) {
+      this._assertActive();
+    }
     switch (this.fileType) {
       case FileType.File:
         await this._transferFile();
@@ -92,7 +98,7 @@ export default class TransferTask implements Task {
           src,
           target,
           srcFs,
-          targetFs,
+          this._getGuardedTargetFs(),
           this._TransferOption
         );
         break;
@@ -110,6 +116,10 @@ export default class TransferTask implements Task {
 
   isCancelled(): boolean {
     return this._cancelled;
+  }
+
+  private _getGuardedTargetFs(): FileSystem {
+    return this._assertActive ? this._targetFs.guardedBy(this._assertActive) : this._targetFs;
   }
 
   private async _transferFile() {
@@ -174,7 +184,8 @@ export default class TransferTask implements Task {
       if (useTempFile) {
         logger.info("uploading temp file: " + uploadTarget);
       }
-      await targetFs.put(this._handle, uploadTarget, {
+      // Over FTP, the writing starts here and can wait for other commands.
+      await this._getGuardedTargetFs().put(this._handle, uploadTarget, {
         mode,
         fd: uploadFd,
         autoClose: false,

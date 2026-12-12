@@ -342,6 +342,25 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     });
   }
 
+  // ssh2 lists a folder with several commands, and sends the last one even if the
+  // connection is closed: it is never answered. The end of the connection can
+  // also overtake an answer here, as the deletions that follow would be refused.
+  private listToDelete(path: string): Promise<FileEntry[]> {
+    return new Promise((resolve, reject) => {
+      const leaveClient = this.getClient().onEnd(reject);
+      this.list(path).then(
+        fileEntries => {
+          leaveClient();
+          resolve(fileEntries);
+        },
+        err => {
+          leaveClient();
+          reject(err);
+        }
+      );
+    });
+  }
+
   rmdir(path: string, recursive: boolean): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (!recursive) {
@@ -355,7 +374,7 @@ export default class SFTPFileSystem extends RemoteFileSystem {
         return;
       }
 
-      this.list(path).then(
+      this.listToDelete(path).then(
         fileEntries => {
           if (!fileEntries.length) {
             this.rmdir(path, false).then(resolve, e => {
