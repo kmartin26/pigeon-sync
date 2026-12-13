@@ -9,6 +9,7 @@ let mockSaveListener;
 let mockOpenListener;
 const mockOpenDisposable = { dispose: jest.fn() };
 const mockShowInformationMessage = jest.fn();
+const mockShowErrorMessage = jest.fn(() => Promise.resolve());
 
 jest.mock('vscode', () => {
   const { EventEmitter } = require('events');
@@ -49,6 +50,7 @@ jest.mock('vscode', () => {
     window: {
       createOutputChannel: () => ({ appendLine: jest.fn(), show: jest.fn() }),
       showInformationMessage: mockShowInformationMessage,
+      showErrorMessage: mockShowErrorMessage,
     },
   };
 });
@@ -147,6 +149,27 @@ describe('fileActivityMonitor config reload', () => {
     expect(serviceManager.disposeFileService.mock.calls[0][0]).toBe(oldService);
     expect(readConfigsFromFile).toHaveBeenCalledWith(CONFIG_FILE);
     expect(serviceManager.createFileService).toHaveBeenCalledWith(newConfig, WORKSPACE);
+  });
+
+  test('reports a config that is not valid JSON without its content', async () => {
+    const { readConfigsFromFile: read } = jest.requireActual('../../src/modules/config');
+    jest
+      .spyOn(require('fs-extra'), 'readFile')
+      .mockResolvedValue('{"host": "example.com", "password": watcher-fake-secret}');
+    readConfigsFromFile.mockImplementation(read);
+
+    watcher.fire('change', configUri);
+    await settle();
+
+    const shown = mockShowErrorMessage.mock.calls.map(call => call[0]).join('\n');
+    const logged = logger.error.mock.calls.map(call => call.join(' ')).join('\n');
+    expect(shown).toBe(`${CONFIG_FILE} is not valid JSON.`);
+    expect(logged).toContain(`${CONFIG_FILE} is not valid JSON.`);
+    [shown, logged].forEach(text => {
+      expect(text).not.toContain('watcher-fake-secret');
+      expect(text).not.toContain('password');
+    });
+    expect(serviceManager.createFileService).not.toHaveBeenCalled();
   });
 
   test('reloads the config when the file is created', async () => {
