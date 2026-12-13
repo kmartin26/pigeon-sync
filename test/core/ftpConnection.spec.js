@@ -39,7 +39,8 @@ jest.mock('net', () => {
       cb();
     }
 
-    setTimeout() {
+    // The socket timeout of `net`, not a timer.
+    setTimeout() { // DevSkim: ignore DS172411
       return this;
     }
 
@@ -198,8 +199,7 @@ async function connect(option = {}) {
   clients.push(client);
   await settles(
     client.connect(
-      // DevSkim: ignore DS162092
-      { host: '127.0.0.1', port: 21, username: 'user', password: 'p', connectTimeout: 1000, ...option },
+      { host: '127.0.0.1', port: 21, username: 'user', password: 'p', connectTimeout: 1000, ...option }, // DevSkim: ignore DS162092
       { askForPasswd: async () => undefined }
     )
   );
