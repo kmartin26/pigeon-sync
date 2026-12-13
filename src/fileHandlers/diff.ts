@@ -2,12 +2,16 @@ import * as path from 'path';
 import { diffFiles } from '../host';
 import { EXTENSION_NAME } from '../constants';
 import { fileOperations } from '../core';
+import { assertNotConfigFile } from '../core/configFile';
 import { makeTmpFile } from '../helper';
 import createFileHandler from './createFileHandler';
 
 export const diff = createFileHandler({
   name: 'diff',
   async handle() {
+    // The remote copy of a config file is not read either.
+    assertNotConfigFile(this.target.localFsPath);
+    assertNotConfigFile(this.target.remoteFsPath);
     const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
     const localFs = this.fileService.getLocalFileSystem();
     const { localFsPath, remoteFsPath } = this.target;

@@ -1,4 +1,4 @@
-import * as nodeFs from 'fs';
+import * as path from 'path';
 import {
   FileSystem,
   FileEntry,
@@ -12,6 +12,7 @@ import {
 import { IgnoreFn, IgnoreSide } from '../../core/fileService';
 import { OnEnd } from '../../core/endEvent';
 import { isTempName } from '../../core/tempFile';
+import { isConfigTransfer, realpath } from '../../core/configFile';
 import { getOpenTextDocuments } from '../../host';
 import { isFileModified } from './transfer';
 
@@ -425,6 +426,29 @@ class Planner {
     return !!ignore && ignore(entry.fspath, side, isDirectory(entry));
   }
 
+  // A config file is left alone on both sides, whichever side has it under the
+  // computed path, also under the real path of the local root when it is a link.
+  private isConfigPair(end: SyncEndpoint, fsPath: string, counterpart: string): boolean {
+    const isLocal = end.side === 'local';
+    const localFsPath = isLocal ? fsPath : counterpart;
+    return isConfigTransfer(
+      localFsPath,
+      isLocal ? counterpart : fsPath,
+      this.realLocalPathOf(localFsPath)
+    );
+  }
+
+  private realLocalPathOf(localFsPath: string): string | undefined {
+    const { source, target } = this.config;
+    const local = source.side === 'local' ? source : target;
+    const rootRealpath =
+      local === source ? this.plan.sourceRootRealpath : this.plan.targetRootRealpath;
+    if (!rootRealpath) {
+      return undefined;
+    }
+    return path.join(rootRealpath, path.relative(local.root, localFsPath));
+  }
+
   // The source and the target of a transfer in this direction.
   private sidesOf(direction: TransferDirection) {
     const { source, target } = this.config;
@@ -455,13 +479,15 @@ class Planner {
     const excluded = new Set<string>();
     srcEntries.forEach(entry => {
       srcIndex.occupy(entry.fspath, 'untouched');
-      if (this.isIgnored(source, entry)) {
+      const counterpart = target.fs.pathResolver.join(targetDir, entry.name);
+      if (this.isIgnored(source, entry) || this.isConfigPair(source, entry.fspath, counterpart)) {
         excluded.add(entry.name);
       }
     });
     targetEntries.forEach(entry => {
       targetIndex.occupy(entry.fspath, 'untouched');
-      if (this.isIgnored(target, entry)) {
+      const counterpart = source.fs.pathResolver.join(srcDir, entry.name);
+      if (this.isIgnored(target, entry) || this.isConfigPair(target, entry.fspath, counterpart)) {
         excluded.add(entry.name);
       }
     });
@@ -653,10 +679,10 @@ class Planner {
     const work: Promise<void>[] = [];
     entries.forEach(entry => {
       fromIndex.occupy(entry.fspath, 'untouched');
-      if (this.isIgnored(from, entry)) {
+      const fsPath = to.fs.pathResolver.join(targetDir, entry.name);
+      if (this.isIgnored(from, entry) || this.isConfigPair(from, entry.fspath, fsPath)) {
         return;
       }
-      const fsPath = to.fs.pathResolver.join(targetDir, entry.name);
       if (isDirectory(entry)) {
         work.push(this.createFolder(entry.fspath, fsPath, direction));
       } else if (isFileLike(entry)) {
@@ -853,13 +879,6 @@ export function raceEnds<T>(read: () => Promise<T>, endEvents: OnEnd[], fs?: Fil
       value => settle(() => resolve(value)),
       error => settle(() => reject(error))
     );
-  });
-}
-
-// The target folder is local when it is a link.
-export function realpath(fsPath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    nodeFs.realpath(fsPath, (error, resolved) => (error ? reject(error) : resolve(resolved)));
   });
 }
 

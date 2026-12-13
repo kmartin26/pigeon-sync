@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { showTextDocument } from '../../host';
+import { assertNotConfigFile } from '../../core/configFile';
 import {
   upath,
   UResource,
@@ -225,9 +226,12 @@ export default class RemoteTreeData
       throw new Error(`Can't find remote for resource ${uri}.`);
     }
 
+    const fsPath = UResource.makeResource(uri).fsPath;
+    // A config file can contain credentials.
+    assertNotConfigFile(fsPath);
     const config = root.explorerContext.config;
     const remotefs = await root.explorerContext.fileService.getRemoteFileSystem(config);
-    const buffer = await remotefs.readFile(UResource.makeResource(uri).fsPath);
+    const buffer = await remotefs.readFile(fsPath);
     return buffer.toString();
   }
 

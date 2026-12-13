@@ -91,7 +91,7 @@ Open a terminal in VSCode and auto login to a specific server.
 An alternative command can be found when pressing `Alt` while opening a menu.
 
 ### Force Download
-Download file but disregard ignore rules.
+Download file but disregard ignore rules. The `.vscode/sftp.json` config files are still never downloaded.
 
 ### Force Upload
-Upload file but disregard ignore rules.
+Upload file but disregard ignore rules. The `.vscode/sftp.json` config files are still never uploaded.

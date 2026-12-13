@@ -11,6 +11,7 @@ import { IgnoreSide } from '../../core/fileService';
 import { FileHandleOption } from '../option';
 import logger from '../../logger';
 import { getOpenTextDocuments } from '../../host';
+import { isConfigTransfer, realLocalPath } from '../../core/configFile';
 
 interface InternalTransferOption extends FileHandleOption, TransferTaskTransferOption {}
 
@@ -63,6 +64,20 @@ function srcSideOf({ transferDirection }: BaseTransferHandleConfig): IgnoreSide 
   return transferDirection === TransferDirection.LOCAL_TO_REMOTE ? 'local' : 'remote';
 }
 
+// Whether a transfer would read or write a config file, under the computed path
+// of either end or the real path of the local one, whatever the ignore setting.
+// Logs the skipped path.
+async function isConfigEnd(config: BaseTransferHandleConfig): Promise<boolean> {
+  const isUpload = config.transferDirection === TransferDirection.LOCAL_TO_REMOTE;
+  const localFsPath = isUpload ? config.srcFsPath : config.targetFsPath;
+  const remoteFsPath = isUpload ? config.targetFsPath : config.srcFsPath;
+  if (!isConfigTransfer(localFsPath, remoteFsPath, await realLocalPath(localFsPath))) {
+    return false;
+  }
+  logger.info(`${localFsPath} is not transferred: a config file can contain credentials.`);
+  return true;
+}
+
 export function isFileModified(
   a: Pick<FileEntry, 'mtime' | 'size'>,
   b: Pick<FileEntry, 'mtime' | 'size'>
@@ -79,6 +94,11 @@ async function transferFolder(
   const targetFs = getGuardedTargetFs(config);
 
   if (transferOption.ignore && transferOption.ignore(srcFsPath, srcSideOf(config), true)) {
+    return;
+  }
+
+  // Before the folder is created or listed.
+  if (await isConfigEnd(config)) {
     return;
   }
 
@@ -128,6 +148,10 @@ async function transferFile(
     config.transferOption.ignore &&
     config.transferOption.ignore(config.srcFsPath, srcSideOf(config), false)
   ) {
+    return;
+  }
+
+  if (await isConfigEnd(config)) {
     return;
   }
 
@@ -195,7 +219,7 @@ async function transferWithType(
         }
       }
       // save before upload: end >>>
-      transferFile(config, fileType, collect);
+      await transferFile(config, fileType, collect);
       break;
     default:
       logger.warn(`Unsupported file type (type = ${fileType}). File ${config.srcFsPath}`);

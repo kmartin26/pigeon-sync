@@ -6,7 +6,8 @@ import app from '../app';
 import logger from '../logger';
 import { getUserSetting } from '../host';
 import { replaceHomePath, resolvePath } from '../helper';
-import { CONFIG_PATH, SETTING_KEY_REMOTE } from '../constants';
+import { SETTING_KEY_REMOTE } from '../constants';
+import { isConfigFile } from './configFile';
 import upath from './upath';
 import Ignore from './ignore';
 import EndEvent, { OnEnd } from './endEvent';
@@ -753,15 +754,14 @@ export default class FileService {
     }
   }
 
-  private _createIgnoreFn(config: FileServiceConfig): ServiceConfig['ignore'] {
+  // Whatever the ignore setting, the config files are never transferred.
+  private _createIgnoreFn(config: FileServiceConfig): IgnoreFn {
     const localContext = this.baseDir;
     const remoteContext = config.remotePath;
 
-    const ignoreConfig = filesIgnoredFromConfig(config).concat(
-      this._configFilePattern()
-    );
+    const ignoreConfig = filesIgnoredFromConfig(config);
     if (ignoreConfig.length <= 0) {
-      return null;
+      return isConfigFile;
     }
 
     const ignore = Ignore.from(ignoreConfig);
@@ -780,21 +780,8 @@ export default class FileService {
       return ignore.ignores(isDirectory ? `${relativePath}/` : relativePath);
     };
 
-    return ignoreFunc;
-  }
-
-  // The config file can contain credentials: never transfer it, whatever the
-  // ignore setting. Patterns are relative to the context.
-  private _configFilePattern(): string[] {
-    const configFile = path.relative(
-      this.baseDir,
-      path.join(this.workspace, CONFIG_PATH)
-    );
-    if (configFile.startsWith('..') || path.isAbsolute(configFile)) {
-      return [];
-    }
-
-    return ['/' + configFile.split(path.sep).join('/')];
+    return (fsPath, side, isDirectory) =>
+      isConfigFile(fsPath) || ignoreFunc(fsPath, side, isDirectory);
   }
 
   private _createWatcher() {

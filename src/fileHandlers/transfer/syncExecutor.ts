@@ -15,9 +15,9 @@ import {
   PlannedTransfer,
   PlannedDeletion,
   KeptReason,
-  realpath,
   raceEnds,
 } from './syncPlan';
+import { realpath } from '../../core/configFile';
 
 export type NotRunReason =
   | 'transfer-failed'
