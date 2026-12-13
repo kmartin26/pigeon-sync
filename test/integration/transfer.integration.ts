@@ -214,6 +214,26 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     }
   );
 
+  // A data connection opened at login stays unused, and can receive the data
+  // of the next listing, which then comes back empty.
+  (name === 'ftp' ? test : test.skip)(
+    'each new connection opens no data connection at login, and lists a folder whole',
+    async () => {
+      makeRemote('listed.txt', 'listed');
+      const count = 20;
+      for (let index = 0; index < count; index++) {
+        const fresh = createService();
+        const remoteFs = await fresh.getRemoteFileSystem(fresh.getConfig());
+        expect(logs.filter(line => line.startsWith('> PASV'))).toHaveLength(index);
+        const entries = await remoteFs.list(server.config.remotePath);
+        expect(entries.map(entry => entry.name)).toContain('listed.txt');
+        fresh.dispose();
+        releaseRemoteFs(fresh);
+      }
+      expect(logs.filter(line => line.startsWith('> USER'))).toHaveLength(count);
+    }
+  );
+
   test('syncs to local with delete, and keeps the ignored local files', async () => {
     writeLocal('keep.log', 'ignored');
     writeLocal('gone.txt', 'not on remote');
