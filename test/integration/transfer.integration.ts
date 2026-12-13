@@ -71,8 +71,14 @@ beforeAll(() => {
   fs.writeFileSync(path.join(root, 'ssh_config'), '');
 });
 
-afterAll(() => {
+afterAll(async () => {
   fs.rmSync(root, { recursive: true, force: true });
+  // The ended connections close shortly after. Let them close before the
+  // servers stop: the FTP client fails on a server that goes away first.
+  const deadline = Date.now() + 10000;
+  while (process.getActiveResourcesInfo().includes('TCPSocketWrap') && Date.now() < deadline) {
+    await delay(100);
+  }
 });
 
 describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
@@ -318,7 +324,8 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
   test('a cancelled sync in both directions keeps the replaced local file', async () => {
     makeRemote('large.bin', 64 * MIB);
     writeLocal('large.bin', 'old local content', new Date('2019-01-01T00:00:00Z'));
-    const syncing = createService({ ignore: ['.vscode'] });
+    // Only this download runs: the cancel must not race the start of an upload.
+    const syncing = createService({ ignore: ['.vscode', 'index.html', 'sub'] });
     const known = new Set(fs.readdirSync(local));
     const cancelling = cancelOnceWriting(syncing, known);
 
