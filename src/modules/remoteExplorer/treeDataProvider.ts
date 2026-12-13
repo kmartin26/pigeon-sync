@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { showTextDocument } from '../../host';
 import { assertNotConfigFile } from '../../core/configFile';
+import { withSafeNames } from '../../core/fileName';
 import {
   upath,
   UResource,
@@ -142,7 +143,10 @@ export default class RemoteTreeData
     }
     const config = root.explorerContext.config;
     const remotefs = await root.explorerContext.fileService.getRemoteFileSystem(config);
-    const fileEntries = await remotefs.list(item.resource.fsPath);
+    const fileEntries = withSafeNames(
+      item.resource.fsPath,
+      await remotefs.list(item.resource.fsPath)
+    );
 
     const filesExcludeList: string[] =
       config.remoteExplorer && config.remoteExplorer.filesExclude

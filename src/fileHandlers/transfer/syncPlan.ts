@@ -13,6 +13,7 @@ import { IgnoreFn, IgnoreSide } from '../../core/fileService';
 import { OnEnd } from '../../core/endEvent';
 import { isTempName } from '../../core/tempFile';
 import { isConfigTransfer, realpath } from '../../core/configFile';
+import { isSafeName, isWindowsName, unsafeNameError } from '../../core/fileName';
 import { getOpenTextDocuments } from '../../host';
 import { isFileModified } from './transfer';
 
@@ -145,23 +146,8 @@ function collisionKey(fsPath: string): string {
   return fsPath.normalize('NFC').toLowerCase();
 }
 
-// A name that a listing gives must be a single entry of its folder. The path
-// helpers of both sides take a backslash for a separator too.
-function isSafeName(name: string): boolean {
-  return !!name && name !== '.' && name !== '..' && !/[/\\\0]/.test(name);
-}
-
 function isAsciiName(name: string): boolean {
   return /^[\x20-\x7e]*$/.test(name);
-}
-
-const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
-
-// Windows writes another file, or none, for these names.
-function isWindowsName(name: string): boolean {
-  return (
-    !/[\\:<>"|?*\x00-\x1f]/.test(name) && !/[. ]$/.test(name) && !WINDOWS_RESERVED.test(name)
-  );
 }
 
 type Occupation = 'untouched' | 'replaced' | 'deleted' | 'excluded';
@@ -301,7 +287,7 @@ class Planner {
       entries => {
         const invalid = entries.find(entry => !isSafeName(entry.name));
         if (invalid) {
-          throw new SyncPlanError([`${dir} lists an entry named "${invalid.name}", which is not a file name`]);
+          throw new SyncPlanError([unsafeNameError(dir, invalid.name).message]);
         }
         const unsure = this.comparesThroughFtp() && entries.find(entry => !isAsciiName(entry.name));
         if (unsure) {

@@ -3,6 +3,7 @@ import { Uri } from 'vscode';
 import { COMMAND_LIST_ACTIVEFOLDER } from '../constants';
 import { showTextDocument } from '../host';
 import { FileType } from '../core';
+import { withSafeNames } from '../core/fileName';
 import { downloadFile, downloadFolder } from '../fileHandlers';
 import { checkCommand } from './abstract/createCommand';
 import { getActiveFolder } from './shared';
@@ -21,7 +22,10 @@ export default checkCommand({
     const ctx = handleCtxFromUri(folderUri);
     const config = ctx.config;
     const remotefs = await ctx.fileService.getRemoteFileSystem(config);
-    const fileEntry = await remotefs.list(ctx.target.remoteFsPath);
+    const fileEntry = withSafeNames(
+      ctx.target.remoteFsPath,
+      await remotefs.list(ctx.target.remoteFsPath)
+    );
     const filter = config.ignore
       ? file => !config.ignore!(file.fsPath, 'remote', file.type === FileType.Directory)
       : undefined;
