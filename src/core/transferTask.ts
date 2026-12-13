@@ -58,6 +58,18 @@ function cancelledError(): Error {
   return err;
 }
 
+const abandoned = new WeakSet<Readable>();
+
+// Aborts a source that will not be read. Only once: each abort emits an error.
+function abandon(handle: Readable) {
+  if (abandoned.has(handle)) {
+    return;
+  }
+  abandoned.add(handle);
+  handle.on('error', () => undefined);
+  FileSystem.abortReadableStream(handle);
+}
+
 export default class TransferTask implements Task {
   readonly fileType: FileType;
   private readonly _srcFsPath: string;
@@ -153,7 +165,7 @@ export default class TransferTask implements Task {
 
     this._cancelled = true;
     if (this._handle) {
-      FileSystem.abortReadableStream(this._handle);
+      abandon(this._handle);
     }
   }
 
@@ -341,15 +353,29 @@ export default class TransferTask implements Task {
       }
 
     } else {
-      [this._handle, uploadFd] = await Promise.all([
-        srcFs.get(src),
-        targetFs.open(uploadTarget, 'w'),
-      ]);
+      // The cancellation can abort the source as soon as it comes, even when
+      // the target is not open yet.
+      const getting = srcFs.get(src).then(handle => {
+        this._handle = handle;
+        if (this._cancelled) {
+          abandon(handle);
+        }
+        return handle;
+      });
+      try {
+        [this._handle, uploadFd] = await Promise.all([getting, targetFs.open(uploadTarget, 'w')]);
+      } catch (error) {
+        // A source that is not read can hold its connection: an FTP download
+        // waits until its content is read.
+        getting.then(abandon, () => undefined);
+        throw error;
+      }
     }
 
     try {
       if (this._cancelled) {
-        FileSystem.abortReadableStream(this._handle);
+        // The cancellation can have aborted it already.
+        abandon(this._handle);
         throw cancelledError();
       }
       if (useTempFile) {

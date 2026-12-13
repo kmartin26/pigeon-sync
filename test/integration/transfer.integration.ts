@@ -1,0 +1,429 @@
+// Runs the transfer commands against the disposable servers of
+// `docker-compose.yml`. Run it with `npm run test:integration`.
+jest.mock('vscode', () => {
+  const shared = jest.requireActual('../../__mocks__/vscode.js');
+  class Uri {}
+  return new Proxy(shared, {
+    get: (target, key) => (key === 'Uri' ? Uri : target[key]),
+  });
+});
+
+jest.mock('../../src/host', () => ({
+  getOpenTextDocuments: jest.fn(() => []),
+  diffFiles: jest.fn(),
+  promptForPassword: jest.fn(),
+}));
+
+const logs: string[] = [];
+jest.mock('../../src/logger', () => {
+  const record = (...args) =>
+    logs.push(args.map(arg => (arg instanceof Error ? arg.message : String(arg))).join(' '));
+  return {
+    __esModule: true,
+    default: { trace: record, debug: record, info: record, warn: record, error: record, log: record },
+  };
+});
+
+jest.mock('../../src/app', () => ({
+  __esModule: true,
+  default: {
+    state: { profile: null },
+    fsCache: new Map(),
+    sftpBarItem: { startSpinner: jest.fn(), stopSpinner: jest.fn(), showMsg: jest.fn(), reset: jest.fn() },
+  },
+}));
+
+jest.mock('../../src/modules/serviceManager', () => ({ getFileService: jest.fn() }));
+jest.mock('../../src/fileHandlers/shared', () => ({ refreshRemoteExplorer: jest.fn() }));
+
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { Readable } from 'stream';
+import { FileService } from '../../src/core';
+import { releaseRemoteFs } from '../../src/core/remoteFs';
+import upath from '../../src/core/upath';
+import { upload, uploadFile, download, sync2Remote, sync2Local } from '../../src/fileHandlers/transfer';
+
+const { PASSWORD, SERVERS, inServer } = require('./servers');
+
+const MIB = 1024 * 1024;
+const NO_IGNORE = { ignore: null };
+
+const sha256 = (content: Buffer) => crypto.createHash('sha256').update(content).digest('hex');
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+function readAll(stream: Readable): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    stream.on('data', chunk => chunks.push(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+let root: string;
+
+beforeAll(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'pigeon-sync-it-'));
+  // An empty SSH config: the suite never reads the one of the user.
+  fs.writeFileSync(path.join(root, 'ssh_config'), '');
+});
+
+afterAll(async () => {
+  fs.rmSync(root, { recursive: true, force: true });
+  // The ended connections close shortly after. Let them close before the
+  // servers stop: the FTP client fails on a server that goes away first.
+  const deadline = Date.now() + 10000;
+  while (process.getActiveResourcesInfo().includes('TCPSocketWrap') && Date.now() < deadline) {
+    await delay(100);
+  }
+});
+
+describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
+  const server = SERVERS[name];
+  const sh = (command: string) => inServer(name, command);
+  const remote = (rel: string) => `'${server.remoteDir}/${rel}'`;
+  const remoteExists = (rel: string) => sh(`test -e ${remote(rel)} && echo y || echo n`).trim() === 'y';
+  const remoteRead = (rel: string) => sh(`cat ${remote(rel)}`);
+  const remoteSha256 = (rel: string) => sh(`sha256sum ${remote(rel)}`).split(' ')[0];
+  // Random content of `size` bytes, or the given text, dated in the past.
+  const makeRemote = (rel: string, content: number | string) => {
+    const write =
+      typeof content === 'number'
+        ? `head -c ${content} /dev/urandom > ${remote(rel)}`
+        : `printf '%s' '${content}' > ${remote(rel)}`;
+    sh(`mkdir -p "$(dirname ${remote(rel)})" && ${write} && touch -t 202001010000 ${remote(rel)}`);
+  };
+
+  let local: string;
+  let service: FileService;
+  const services: FileService[] = [];
+
+  const localPath = (rel: string) => path.join(local, rel);
+  const localRead = (rel: string) => fs.readFileSync(localPath(rel), 'utf8');
+  const localExists = (rel: string) => fs.existsSync(localPath(rel));
+  const localSha256 = (rel: string) => sha256(fs.readFileSync(localPath(rel)));
+
+  function writeLocal(rel: string, content: string | Buffer, date?: Date) {
+    fs.mkdirSync(path.dirname(localPath(rel)), { recursive: true });
+    fs.writeFileSync(localPath(rel), content);
+    if (date) {
+      fs.utimesSync(localPath(rel), date, date);
+    }
+  }
+
+  function createService(extra = {}) {
+    const created = new FileService(local, local, {
+      host: '127.0.0.1', // DevSkim: ignore DS162092
+      username: 'tester',
+      password: PASSWORD,
+      sshConfigPath: path.join(root, 'ssh_config'),
+      connectTimeout: 5000,
+      remoteTimeOffsetInHours: 0,
+      concurrency: 2,
+      ignore: [],
+      ...server.config,
+      ...extra,
+    } as any);
+    services.push(created);
+    return created;
+  }
+
+  function ctx(rel: string, fileService = service): any {
+    const config = fileService.getConfig();
+    return {
+      target: {
+        localFsPath: rel ? localPath(rel) : local,
+        remoteFsPath: rel ? upath.join(config.remotePath, rel) : config.remotePath,
+      },
+      fileService,
+      config,
+    };
+  }
+
+  beforeEach(() => {
+    local = path.join(root, name, 'local');
+    fs.rmSync(path.dirname(local), { recursive: true, force: true });
+    sh(`rm -rf '${server.remoteDir}' && mkdir -p '${server.remoteDir}'`);
+    writeLocal('.vscode/sftp.json', JSON.stringify({ host: '127.0.0.1', password: PASSWORD })); // DevSkim: ignore DS162092
+    writeLocal('index.html', 'local index');
+    writeLocal('sub/a.txt', 'local a');
+    service = createService();
+    logs.length = 0;
+  });
+
+  afterEach(() => {
+    services.splice(0).forEach(created => {
+      created.dispose();
+      releaseRemoteFs(created);
+    });
+  });
+
+  test('uploads a folder and downloads it back, without the config file', async () => {
+    await upload(ctx(''));
+    expect(remoteRead('index.html')).toBe('local index');
+    expect(remoteRead('sub/a.txt')).toBe('local a');
+    expect(remoteExists('.vscode/sftp.json')).toBe(false);
+
+    makeRemote('sub/r.txt', 'remote new');
+    fs.rmSync(localPath('sub'), { recursive: true });
+    await download(ctx('sub'));
+    expect(localRead('sub/a.txt')).toBe('local a');
+    expect(localRead('sub/r.txt')).toBe('remote new');
+  });
+
+  test('refuses to upload the config file, even when nothing is ignored', async () => {
+    await expect(uploadFile(ctx('.vscode/sftp.json'), NO_IGNORE)).rejects.toThrow(/is not transferred/);
+    await expect(upload(ctx('.vscode'), NO_IGNORE)).resolves.toBeUndefined();
+    expect(remoteExists('.vscode/sftp.json')).toBe(false);
+  });
+
+  test('never downloads a remote config file, even when nothing is ignored', async () => {
+    makeRemote('.vscode/sftp.json', '{"host":"other"}');
+    makeRemote('r.txt', 'r');
+    await download(ctx(''), NO_IGNORE);
+    expect(localRead('.vscode/sftp.json')).toContain(PASSWORD);
+    expect(localRead('r.txt')).toBe('r');
+  });
+
+  test('syncs to the remote with delete, and keeps the ignored remote files', async () => {
+    makeRemote('only-remote.txt', 'o');
+    makeRemote('old/o.txt', 'o');
+    makeRemote('keep.log', 'k');
+    const syncing = createService({ syncOption: { delete: true }, ignore: ['.vscode', '*.log'] });
+    await sync2Remote(ctx('', syncing));
+    expect(remoteExists('only-remote.txt')).toBe(false);
+    expect(remoteExists('old')).toBe(false);
+    expect(remoteRead('keep.log')).toBe('k');
+    expect(remoteRead('sub/a.txt')).toBe('local a');
+  });
+
+  // vsftpd does not list dot files: a sync cannot see a remote dot folder.
+  (name === 'sftp' ? test : test.skip)(
+    'syncs to the remote with delete, and keeps the remote config file when nothing is ignored',
+    async () => {
+      makeRemote('.vscode/sftp.json', 'remote config');
+      makeRemote('only-remote.txt', 'o');
+      const syncing = createService({ syncOption: { delete: true } });
+      await sync2Remote(ctx('', syncing));
+      expect(remoteExists('only-remote.txt')).toBe(false);
+      expect(remoteRead('.vscode/sftp.json')).toBe('remote config');
+      expect(remoteRead('sub/a.txt')).toBe('local a');
+    }
+  );
+
+  test('syncs to local with delete, and keeps the ignored local files', async () => {
+    writeLocal('keep.log', 'ignored');
+    writeLocal('gone.txt', 'not on remote');
+    makeRemote('r.txt', 'r');
+    const syncing = createService({ syncOption: { delete: true }, ignore: ['*.log', '.vscode'] });
+    await sync2Local(ctx('', syncing));
+    expect(localRead('keep.log')).toBe('ignored');
+    expect(localExists('gone.txt')).toBe(false);
+    expect(localExists('index.html')).toBe(false);
+    expect(localRead('r.txt')).toBe('r');
+    expect(localRead('.vscode/sftp.json')).toContain(PASSWORD);
+  });
+
+  const FILES = [
+    ['empty.txt', 0],
+    ['small.txt', 5],
+    ['large.bin', 3 * MIB],
+  ] as const;
+
+  test('syncs to local the whole content of new and replaced files', async () => {
+    const past = new Date('2019-01-01T00:00:00Z');
+    FILES.forEach(([file, size]) => makeRemote(file, size));
+    FILES.forEach(([file, size]) => makeRemote(`new/${file}`, size));
+    // Older local files, replaced by the sync.
+    FILES.forEach(([file]) => writeLocal(file, 'old local content', past));
+    const syncing = createService({ ignore: ['.vscode'] });
+
+    await sync2Local(ctx('', syncing));
+
+    for (const [file, size] of FILES) {
+      for (const rel of [file, `new/${file}`]) {
+        expect([rel, fs.statSync(localPath(rel)).size]).toEqual([rel, size]);
+        expect([rel, localSha256(rel)]).toEqual([rel, remoteSha256(rel)]);
+      }
+    }
+  });
+
+  test('syncs to the remote the whole content of new and replaced files', async () => {
+    FILES.forEach(([file]) => makeRemote(file, 'old remote content'));
+    for (const [file, size] of FILES) {
+      for (const rel of [file, `new/${file}`]) {
+        writeLocal(rel, crypto.randomBytes(size));
+      }
+    }
+    const syncing = createService({ ignore: ['.vscode'] });
+
+    await sync2Remote(ctx('', syncing));
+
+    for (const [file] of FILES) {
+      for (const rel of [file, `new/${file}`]) {
+        expect([rel, remoteSha256(rel)]).toEqual([rel, localSha256(rel)]);
+      }
+    }
+  });
+
+  test('keeps the whole content of a download that is read later, without holding it', async () => {
+    makeRemote('large.bin', 16 * MIB);
+    makeRemote('small.txt', 'next');
+    const remoteFs = await service.getRemoteFileSystem(service.getConfig());
+    const remotePath = (rel: string) => upath.join(service.getConfig().remotePath, rel);
+
+    const stream = await remoteFs.get(remotePath('large.bin'));
+    await delay(1000);
+    // The download waits for its reader: the stream holds little of it.
+    const held = stream.readableLength + ((stream as any).writableLength || 0);
+    expect(held).toBeLessThan(MIB);
+    const content = await readAll(stream);
+
+    expect(content.length).toBe(16 * MIB);
+    expect(sha256(content)).toBe(remoteSha256('large.bin'));
+    // The connection serves the next download.
+    expect((await readAll(await remoteFs.get(remotePath('small.txt')))).toString()).toBe('next');
+  });
+
+  // Cancels the transfers of `fileService` once a file that is not in `known`
+  // has its first bytes.
+  async function cancelOnceWriting(fileService: FileService, known: Set<string>) {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const isWriting = fs
+        .readdirSync(local)
+        .filter(entry => !known.has(entry))
+        .some(entry => fs.statSync(path.join(local, entry)).size > 0);
+      if (isWriting) {
+        fileService.cancelTransferTasks();
+        return true;
+      }
+      await delay(1);
+    }
+    return false;
+  }
+
+  test('a cancelled download stops, and the next download is whole', async () => {
+    makeRemote('large.bin', 64 * MIB);
+    makeRemote('next.bin', 1 * MIB);
+    const cancelling = cancelOnceWriting(service, new Set(fs.readdirSync(local)));
+
+    await download(ctx('large.bin'));
+
+    expect(await cancelling).toBe(true);
+    expect(fs.statSync(localPath('large.bin')).size).toBeLessThan(64 * MIB);
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  // Only the sync in both directions replaces a local file through a
+  // temporary file. The other downloads write the file in place.
+  test('a cancelled sync in both directions keeps the replaced local file', async () => {
+    makeRemote('large.bin', 64 * MIB);
+    writeLocal('large.bin', 'old local content', new Date('2019-01-01T00:00:00Z'));
+    // Only this download runs: the cancel must not race the start of an upload.
+    const syncing = createService({ ignore: ['.vscode', 'index.html', 'sub'] });
+    const known = new Set(fs.readdirSync(local));
+    const cancelling = cancelOnceWriting(syncing, known);
+
+    await sync2Remote(ctx('', syncing), { bothDiretions: true }).catch(error =>
+      logs.push(`cancelled sync: ${error.message}`)
+    );
+
+    expect(await cancelling).toBe(true);
+    expect(localRead('large.bin')).toBe('old local content');
+    expect(fs.readdirSync(local).sort()).toEqual([...known].sort());
+    await sync2Remote(ctx('', syncing), { bothDiretions: true });
+    expect(localSha256('large.bin')).toBe(remoteSha256('large.bin'));
+  });
+
+  test('a failed download leaves the connection usable', async () => {
+    makeRemote('next.bin', 1 * MIB);
+    // The local target of this file is a folder: it cannot be opened.
+    makeRemote('blocked.bin', 1 * MIB);
+    fs.mkdirSync(localPath('blocked.bin'));
+    fs.writeFileSync(localPath('blocked.bin/keep.txt'), 'keep');
+    const errors: string[] = [];
+    service.afterTransfer(error => error && errors.push(error.message));
+
+    await expect(download(ctx('missing.txt'))).rejects.toThrow();
+    await download(ctx('blocked.bin'));
+    expect(errors).toEqual([expect.stringMatching(/EISDIR/)]);
+    expect(localRead('blocked.bin/keep.txt')).toBe('keep');
+
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  test('cancelling a sync with delete runs no deletion', async () => {
+    for (let i = 0; i < 40; i++) {
+      writeLocal(`many/f${i}.txt`, `content ${i}`);
+    }
+    makeRemote('only-remote.txt', 'o');
+    const syncing = createService({ syncOption: { delete: true }, concurrency: 1, ignore: ['.vscode'] });
+    let isCancelled = false;
+    syncing.afterTransfer(() => {
+      if (!isCancelled) {
+        isCancelled = true;
+        syncing.cancelTransferTasks();
+      }
+    });
+
+    await sync2Remote(ctx('', syncing)).catch(error => logs.push(`cancelled sync: ${error.message}`));
+
+    expect(isCancelled).toBe(true);
+    expect(remoteExists('only-remote.txt')).toBe(true);
+    expect(Number(sh(`ls ${remote('many')} 2>/dev/null | wc -l`).trim())).toBeLessThan(40);
+  });
+
+  test('ending the service during a sync fails it, without deletion', async () => {
+    for (let i = 0; i < 40; i++) {
+      writeLocal(`many/f${i}.txt`, `content ${i}`);
+    }
+    makeRemote('only-remote.txt', 'o');
+    const syncing = createService({ syncOption: { delete: true }, concurrency: 1, ignore: ['.vscode'] });
+    let isEnded = false;
+    syncing.afterTransfer(() => {
+      if (!isEnded) {
+        isEnded = true;
+        syncing.dispose();
+      }
+    });
+
+    await expect(sync2Remote(ctx('', syncing))).rejects.toThrow(/not active|connection was closed/i);
+    expect(remoteExists('only-remote.txt')).toBe(true);
+  });
+
+  test('a listed name that is not a file name stops the folder download', async () => {
+    makeRemote('d/a\\b.txt', 'x');
+    makeRemote('d/ok.txt', 'ok');
+    await expect(download(ctx('d'))).rejects.toThrow(/not a file name/);
+    expect(localExists('d/ok.txt')).toBe(false);
+    expect(fs.readdirSync(local).filter(entry => entry.includes('\\'))).toEqual([]);
+  });
+
+  test('on Windows, a name that Windows would change stops the download', async () => {
+    makeRemote('w/trailing.', 'x');
+    makeRemote('w/ok.txt', 'ok');
+    const platform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      await expect(download(ctx('w'))).rejects.toThrow(/cannot be written on Windows/);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform });
+    }
+    expect(localExists('w/ok.txt')).toBe(false);
+  });
+
+  test('the log never shows the password', async () => {
+    await upload(ctx('index.html'));
+    const all = logs.join('\n');
+    expect(all).not.toContain(PASSWORD);
+    if (name === 'ftp') {
+      expect(all).toMatch(/> PASS \*{6}/);
+    }
+  });
+});

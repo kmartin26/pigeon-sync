@@ -21,6 +21,11 @@ conventions when changing `src/**/__tests__/` or the shared `__mocks__/`.
 - For SSH tests, follow the fake clients in `core/sshClientHop.spec.js` and the
   test-time key generation in the SSH suites. Never read personal keys or depend
   on a reachable SSH/FTP server.
+- The only exception is the integration suite in `integration/`, run by
+  `npm run test:integration` and not by `npm test`. It uses the disposable
+  servers of `integration/docker-compose.yml` with their fake account only. Keep
+  its files out of the default Jest patterns (`*.integration.ts`), keep each
+  test independent of the others, and clean up what it creates.
 - For sync regressions, assert the source/target paths, resulting contents, and
   deletion behavior relevant to the bug, including the opposite direction when
   affected. Use `test/helper/localRemoteFs.ts` where appropriate.

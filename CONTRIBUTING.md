@@ -119,6 +119,28 @@ tests do not replace the separate type check. `tsconfig.json` excludes `test/`;
 that type-check command does not cover helpers under that directory. See
 [test/AGENTS.md](test/AGENTS.md) for mock and fixture conventions.
 
+### Run the integration suite
+
+`npm test` needs no server. A separate suite runs the transfer commands against
+disposable FTP and SFTP servers in Docker; it needs a running Docker engine with
+Docker Compose:
+
+```sh
+npm run test:integration
+```
+
+The suite starts the containers of
+[test/integration/docker-compose.yml](test/integration/docker-compose.yml),
+which listen on `127.0.0.1` only (ports 52222, 52121 and 52100-52109) and know a
+single test account with a fake password. It writes local files in a new
+temporary folder, and removes the folder and the containers at the end. Set
+`PIGEON_IT_KEEP_SERVERS=1` to keep the containers for debugging, then run
+`docker compose -f test/integration/docker-compose.yml down --volumes` to remove
+them. The images are pinned by digest; to update one, change its digest and
+run the suite again. Run this suite for changes to the transfer, sync, or
+remote file system code. It does not use your SSH configuration, keys, or agent,
+and must never point to a real server.
+
 For documentation-only changes, check relative links, examples, referenced paths,
 and `git diff --check`; a full application build is unnecessary. The current CI
 does not validate Markdown links. For code changes, run type checking and affected

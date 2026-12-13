@@ -1,0 +1,26 @@
+# Disposable servers for the integration suite. They listen on 127.0.0.1 only
+# and know a single test account with a fake password. Update an image by
+# changing its digest and running the suite again.
+name: pigeon-sync-it
+
+services:
+  sftp:
+    # atmoz/sftp:latest (OpenSSH), linux/amd64 only.
+    image: atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475
+    platform: linux/amd64
+    container_name: pigeon-sync-it-sftp
+    ports: ['127.0.0.1:52222:22'] # DevSkim: ignore DS162092
+    command: tester:it-fake-password:1001:1001:upload
+
+  ftp:
+    # delfer/alpine-ftp-server:latest (vsftpd), multi-platform.
+    image: delfer/alpine-ftp-server@sha256:b27013e7436cea343826ba7edb77aa3a8b2d22df14e366b82d10a3b0b5ecc880
+    container_name: pigeon-sync-it-ftp
+    ports:
+      - '127.0.0.1:52121:21' # DevSkim: ignore DS162092
+      - '127.0.0.1:52100-52109:52100-52109' # DevSkim: ignore DS162092
+    environment:
+      USERS: 'tester|it-fake-password|/ftp/tester'
+      ADDRESS: 127.0.0.1 # DevSkim: ignore DS162092
+      MIN_PORT: '52100'
+      MAX_PORT: '52109'

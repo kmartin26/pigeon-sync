@@ -722,6 +722,7 @@
     "compile": "webpack --mode production",
     "dev": "webpack --mode development --watch",
     "test": "jest",
+    "test:integration": "jest --config test/integration/jest.config.js --runInBand",
     "package": "npx @vscode/vsce package",
     "marketplace:publish": "npx @vscode/vsce publish",
     "openvsx:publish": "npx ovsx publish",
