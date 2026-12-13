@@ -34,7 +34,7 @@ function compose(...args) {
 // Resolves when the server greets a new connection.
 function greets(port, banner) {
   return new Promise(resolve => {
-    const socket = net.connect(port, '127.0.0.1');
+    const socket = net.connect(port, '127.0.0.1'); // DevSkim: ignore DS162092
     let received = '';
     const done = ok => {
       socket.destroy();
@@ -58,7 +58,7 @@ async function waitForServers(timeout = 120000) {
   for (const { port, banner } of Object.values(SERVERS)) {
     while (!(await greets(port, banner))) {
       if (Date.now() > deadline) {
-        throw new Error(`No server answers on 127.0.0.1:${port}`);
+        throw new Error(`No server answers on 127.0.0.1:${port}`); // DevSkim: ignore DS162092
       }
       await new Promise(resolve => setTimeout(resolve, 500));
     }

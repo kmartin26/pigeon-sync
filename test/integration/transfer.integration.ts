@@ -110,7 +110,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
 
   function createService(extra = {}) {
     const created = new FileService(local, local, {
-      host: '127.0.0.1',
+      host: '127.0.0.1', // DevSkim: ignore DS162092
       username: 'tester',
       password: PASSWORD,
       sshConfigPath: path.join(root, 'ssh_config'),
@@ -141,7 +141,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     local = path.join(root, name, 'local');
     fs.rmSync(path.dirname(local), { recursive: true, force: true });
     sh(`rm -rf '${server.remoteDir}' && mkdir -p '${server.remoteDir}'`);
-    writeLocal('.vscode/sftp.json', JSON.stringify({ host: '127.0.0.1', password: PASSWORD }));
+    writeLocal('.vscode/sftp.json', JSON.stringify({ host: '127.0.0.1', password: PASSWORD })); // DevSkim: ignore DS162092
     writeLocal('index.html', 'local index');
     writeLocal('sub/a.txt', 'local a');
     service = createService();
