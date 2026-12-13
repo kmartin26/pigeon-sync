@@ -346,7 +346,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
   async function ends(running: Promise<unknown>, ms = 20000) {
     let timer;
     const late = new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`The command did not end within ${ms} ms`)), ms);
+      timer = setTimeout(() => reject(new Error(`The command did not end within ${ms} ms`)), ms); // DevSkim: ignore DS172411
     });
     try {
       await Promise.race([running.catch(() => undefined), late]);

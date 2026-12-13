@@ -249,7 +249,7 @@ describe('the FTP download', () => {
 
 describe('the FTP upload', () => {
   // Like the library: the upload pauses its source, waits for the server, then
-  // reads the source until its end. `abort` sends ABOR.
+  // reads the source until its end. `abort` counts the ABOR commands.
   function createClient() {
     const client = {
       stores: [],
@@ -307,9 +307,9 @@ describe('the FTP upload', () => {
     await turns(2);
     const [store] = client.stores;
 
-    // Before the server answers 150.
+    // Before the server answers 150. An ABOR could stop another transfer.
     FileSystem.abortReadableStream(stream);
-    expect(client.aborts).toBe(1);
+    expect(client.aborts).toBe(0);
     store.send();
     await turns(2);
     // The data connection ends: the server can answer.
@@ -332,8 +332,12 @@ describe('the FTP upload', () => {
     await turns(2);
 
     FileSystem.abortReadableStream(stream);
-    expect(client.aborts).toBe(1);
-    store.finish(new Error('426 Transfer aborted'));
+    await turns(2);
+    expect(client.aborts).toBe(0);
+    // The data connection ends with what was sent.
+    expect(store.sink.writableFinished).toBe(true);
+    expect(store.sink.content().toString()).toBe('part');
+    store.finish();
     await turns(2);
 
     expect(state().code).toBe(ERROR_MSG_STREAM_INTERRUPT);
