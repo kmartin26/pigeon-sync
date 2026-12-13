@@ -1,7 +1,7 @@
 import * as PQueue from 'p-queue';
-import { Readable } from 'stream';
+import { PassThrough, Readable } from 'stream';
 import logger from '../../logger';
-import { FileEntry, FileType, FileStats, FileOption } from './fileSystem';
+import FileSystem, { FileEntry, FileType, FileStats, FileOption } from './fileSystem';
 import RemoteFileSystem from './remoteFileSystem';
 import { FTPClient } from '../remote-client';
 import { OnEnd } from '../endEvent';
@@ -32,6 +32,44 @@ function toNumMode(rightObj) {
   }, '');
 
   return parseInt(modeStr, 8);
+}
+
+// The library lets the content of a download flow as soon as it gives its
+// stream, and a reader that starts later loses the start of the file. Read
+// it at once into a stream that holds it until it is read: the download
+// waits while that stream is full. Ending that stream early aborts the
+// download.
+function readAtOnce(download: Readable): Readable {
+  const content = new PassThrough();
+  // An abort or an error can come before the reader listens: it must not
+  // throw, and the reader gets the error of the download once it listens.
+  content.on('error', () => undefined);
+  let isListened = false;
+  let failure: Error | undefined;
+  const fail = () => {
+    if (failure && !content.destroyed) {
+      content.destroy(failure);
+    }
+  };
+  download.on('error', error => {
+    failure = failure || error;
+    if (isListened) {
+      fail();
+    }
+  });
+  content.on('close', () => {
+    if (!download.readableEnded) {
+      FileSystem.abortReadableStream(download);
+    }
+  });
+  download.pipe(content);
+  content.on('newListener', event => {
+    if (event === 'error' && !isListened) {
+      isListened = true;
+      process.nextTick(fail);
+    }
+  });
+  return content;
 }
 
 // The deletion of a folder by the library sends several commands. Call `check`
@@ -408,7 +446,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
             return reject(err);
           }
 
-          resolve(stream);
+          resolve(stream && readAtOnce(stream));
         });
       });
 
