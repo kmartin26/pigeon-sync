@@ -4,24 +4,72 @@ import RemoteClient, { ConnectOption } from './remoteClient';
 Client.prototype._send = function(cmd: string, cb: (err: Error) => void, promote: boolean) {
   clearTimeout(this._keepalive);
   if (cmd !== undefined) {
-    if (promote) this._queue.unshift({ cmd: cmd, cb: cb });
-    else this._queue.push({ cmd: cmd, cb: cb });
+    const request = { cmd: cmd, cb: cb, isSent: false };
+    if (promote) this._queue.unshift(request);
+    else this._queue.push(request);
 
     if (cmd === 'ABOR') {
-      if (this._pasvSocket) this._pasvSocket.aborting = true;
-      this._debug && this._debug('[connection] > ' + cmd);
-      this._socket.write(cmd + '\r\n');
-      return;
+      // While a data connection is prepared, the ABOR waits at the head of
+      // the queue: the command that waits for this connection sees it and is
+      // not sent, then the ABOR is sent and gets its answer.
+      if (this._isPreparingData || (this._curReq && this._curReq.cmd === 'PASV')) {
+        return;
+      }
+      // An ABOR stops the current request at once. Without a current request,
+      // it waits for its turn like any command, so that the answer of the
+      // server reaches it.
+      if (this._curReq) {
+        if (this._pasvSocket) this._pasvSocket.aborting = true;
+        request.isSent = true;
+        this._debug && this._debug('[connection] > ' + cmd);
+        this._socket.write(cmd + '\r\n');
+        return;
+      }
     }
   }
   var queueLen = this._queue.length;
-  if (!this._curReq && queueLen && this._socket && this._socket.readable) {
+  // An ABOR that waits for a data connection stays at the head of the queue
+  // until the connection is made, even when another answer frees the queue.
+  var isAbortWaiting = this._isPreparingData && queueLen && this._queue[0].cmd === 'ABOR';
+  if (!this._curReq && queueLen && !isAbortWaiting && this._socket && this._socket.readable) {
     this._curReq = this._queue.shift();
-    if (this._curReq.cmd !== 'ABOR') {
+    if (!this._curReq.isSent) {
+      if (this._curReq.cmd === 'ABOR' && this._pasvSocket) this._pasvSocket.aborting = true;
       this._debug && this._debug('[connection] > ' + this._curReq.cmd);
       this._socket.write(this._curReq.cmd + '\r\n');
     }
   } else if (!this._curReq && !queueLen && this._ending) this._reset();
+};
+
+// The library does not always go on with the queue after a failed PASV (an
+// answer it cannot read): an ABOR that waits for the data connection would
+// stay unsent. The queue goes on once the answer is handled.
+const pasv = Client.prototype._pasv;
+Client.prototype._pasv = function(cb: (err?: Error, sock?: any) => void) {
+  return pasv.call(this, (err?: Error, sock?: any) => {
+    cb(err, sock);
+    if (err) {
+      process.nextTick(() => {
+        // `_send` stops the keepalive: only when a command waits.
+        if (!this._curReq && this._queue.length) this._send();
+      });
+    }
+  });
+};
+
+// Tells `_send` when a passive data connection is being made.
+const pasvConnect = Client.prototype._pasvConnect;
+Client.prototype._pasvConnect = function(ip: string, port: number, cb: (err?: Error, sock?: any) => void) {
+  this._isPreparingData = true;
+  return pasvConnect.call(this, ip, port, (err?: Error, sock?: any) => {
+    this._isPreparingData = false;
+    const current = this._curReq;
+    cb(err, sock);
+    // After a failure, the library may try another address: it then forgets
+    // the current request (a keepalive NOOP or a command sent meanwhile),
+    // whose answer would reach the next one.
+    if (err && current && !this._curReq && this._isPreparingData) this._curReq = current;
+  });
 };
 
 Client.prototype.setLastMod = function(path: string, date: Date, cb) {
@@ -67,11 +115,10 @@ export default class FTPClient extends RemoteClient {
           }
 
           this.connected = true;
-          if (option.passive) {
-            this._client._pasv(resolve);
-          } else {
-            resolve();
-          }
+          // Each command that needs data opens its own passive connection. A
+          // connection opened here would stay unused, and could receive the
+          // data of the next command.
+          resolve();
         })
         .on('error', err => {
           this.end(err);
