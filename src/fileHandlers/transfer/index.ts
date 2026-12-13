@@ -1,6 +1,7 @@
 import { Uri } from 'vscode';
 import { FileService, FileStats, FileSystem, RemoteFileSystem } from '../../core';
 import { InactiveServiceError } from '../../core/fileService';
+import { assertNotConfigFile } from '../../core/configFile';
 import logger from '../../logger';
 import { refreshRemoteExplorer } from '../shared';
 import createFileHandler, { FileHandlerContext, handleCtxFromUri } from '../createFileHandler';
@@ -74,6 +75,9 @@ function createTransferHandle(direction: TransferDirection) {
       // applied the ignore rules to the target path; they have no meaning for the
       // source path.
       const { srcFsPath, ...transferOption } = option;
+      if (srcFsPath) {
+        assertNotConfigFile(srcFsPath);
+      }
       transferConfig = {
         srcFsPath: srcFsPath || localFsPath,
         srcFs: localFs,

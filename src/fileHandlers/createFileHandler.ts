@@ -1,6 +1,12 @@
 import { Uri } from 'vscode';
 import app from '../app';
-import { UResource, FileService, ServiceConfig } from '../core';
+import { UResource, FileService, ServiceConfig, IgnoreFn } from '../core';
+import {
+  isConfigFile,
+  isConfigTransfer,
+  realLocalPath,
+  configFileError,
+} from '../core/configFile';
 import logger from '../logger';
 import { getFileService } from '../modules/serviceManager';
 
@@ -95,6 +101,22 @@ export default function createFileHandler<T>(
       : {};
     if (option) {
       Object.assign(invokeOption, option);
+    }
+
+    // The config files are never transferred, even by the commands that do not
+    // apply the ignore setting (`ignore: null`), whichever end of the transfer
+    // they are.
+    if ('ignore' in invokeOption) {
+      const ignore = invokeOption.ignore;
+      const realLocalFsPath = await realLocalPath(target.localFsPath);
+      if (isConfigTransfer(target.localFsPath, target.remoteFsPath, realLocalFsPath)) {
+        if (!ignore) {
+          throw configFileError(target.localFsPath);
+        }
+        return;
+      }
+      invokeOption.ignore = (...args: Parameters<IgnoreFn>) =>
+        isConfigFile(args[0]) || (!!ignore && ignore(...args));
     }
 
     if (invokeOption.ignore && invokeOption.ignore(target.localFsPath, 'local')) {

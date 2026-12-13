@@ -39,6 +39,14 @@ describe('FileService ignore on Windows', () => {
     expect(ignore('/remote/index.js')).toBe(false);
   });
 
+  test('never transfers the config file, under any of its Windows names', () => {
+    expect(ignore('C:\\proj\\.vscode\\sftp.json', 'local')).toBe(true);
+    expect(ignore('c:\\proj\\.VSCODE\\SFTP.JSON. ', 'local')).toBe(true);
+    expect(ignore('C:\\proj\\.vscode\\sftp.json:secret', 'local')).toBe(true);
+    expect(ignore('/remote/.vscode/sftp.json', 'remote')).toBe(true);
+    expect(ignore('C:\\proj\\.vscode\\settings.json', 'local')).toBe(false);
+  });
+
   test('uses the side that the caller gives', () => {
     expect(ignore('C:\\proj\\node_modules\\a', 'local', true)).toBe(true);
     expect(ignore('/remote/node_modules/a', 'remote', false)).toBe(true);
