@@ -103,6 +103,10 @@ export default abstract class RemoteFileSystem extends FileSystem {
       } catch (error) {
         return reject(error);
       }
+      const failure = FileSystem.sourceFailure(stream);
+      if (failure) {
+        return reject(failure);
+      }
 
       const arr: Buffer[] = [];
       const onData = chunk => {

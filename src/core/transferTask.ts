@@ -189,8 +189,10 @@ export default class TransferTask implements Task {
       if (this._cancelled) {
         throw cancelledError();
       }
-      if (readError) {
-        throw readError;
+      // It may have failed before this listener.
+      const failure = readError || FileSystem.sourceFailure(handle);
+      if (failure) {
+        throw failure;
       }
     };
 
@@ -290,6 +292,8 @@ export default class TransferTask implements Task {
       handle.on('error', error => {
         readError = readError || error;
       });
+      // It may have failed before this listener.
+      const sourceFailure = () => readError || FileSystem.sourceFailure(handle);
       let fd;
       try {
         if (beforeWrite) {
@@ -298,15 +302,15 @@ export default class TransferTask implements Task {
         if (this._cancelled) {
           throw cancelledError();
         }
-        if (readError) {
-          throw readError;
+        if (sourceFailure()) {
+          throw sourceFailure();
         }
         fd = await this._getGuardedTargetFs().open(uploadTarget, exclusive ? 'wx' : 'w');
-        if (readError) {
-          throw readError;
+        if (sourceFailure()) {
+          throw sourceFailure();
         }
       } catch (error) {
-        const failure = readError || error;
+        const failure = sourceFailure() || error;
         // A file that the opening created or emptied stays: it may not be the
         // one of this transfer.
         if (fd !== undefined) {

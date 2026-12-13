@@ -64,8 +64,7 @@ export default class LocalFileSystem extends FileSystem {
     return new Promise((resolve, reject) => {
       try {
         const stream = fs.createReadStream(path, option);
-        stream.once('error', reject);
-        resolve(stream);
+        resolve(FileSystem.watchSource(stream));
       } catch (err) {
         reject(err);
       }
@@ -88,6 +87,11 @@ export default class LocalFileSystem extends FileSystem {
     return new Promise<void>((resolve, reject) => {
       if (option && option.fd && typeof option.fd !== 'number') {
         return reject(new Error('fd is not a number'));
+      }
+      // A source that failed before emits nothing more.
+      const failure = FileSystem.sourceFailure(input);
+      if (failure) {
+        return reject(failure);
       }
 
       const writer = fs.createWriteStream(path, option as any);

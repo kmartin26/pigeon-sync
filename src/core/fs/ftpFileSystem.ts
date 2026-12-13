@@ -45,20 +45,34 @@ function readAtOnce(download: Readable): Readable {
   // throw, and the reader gets the error of the download once it listens.
   content.on('error', () => undefined);
   let isListened = false;
+  let isEnded = false;
   let failure: Error | undefined;
   const fail = () => {
     if (failure && !content.destroyed) {
       content.destroy(failure);
     }
   };
-  download.on('error', error => {
+  const failWith = (error: Error) => {
     failure = failure || error;
+    // A writer checks it before it listens.
+    FileSystem.recordSourceFailure(content, failure);
     if (isListened) {
       fail();
     }
+  };
+  download.on('error', failWith);
+  // The library emits 'end' and 'close' together once the download is done.
+  // `readableEnded` does not tell it.
+  download.on('end', () => {
+    isEnded = true;
+  });
+  download.on('close', () => {
+    if (!isEnded) {
+      failWith(FileSystem.prematureCloseError());
+    }
   });
   content.on('close', () => {
-    if (!download.readableEnded) {
+    if (!isEnded) {
       FileSystem.abortReadableStream(download);
     }
   });
@@ -263,23 +277,89 @@ export default class FTPFileSystem extends RemoteFileSystem {
     return await this.atomicSite(command);
   }
 
+  // The source can fail at any time, even before this upload has the
+  // connection: a failure must neither stop another command nor leave the
+  // upload pending.
   async put(input: Readable, path, _option?: FileOption): Promise<void> {
-    let inputError: Error | undefined;
-    input.once('error', err => {
-      inputError = err;
+    const before = FileSystem.sourceFailure(input);
+    if (before) {
+      throw before;
+    }
+
+    let failure: Error | undefined;
+    // Given to the library once this upload has the connection, so the
+    // library never reads a source that failed.
+    let relay: PassThrough | undefined;
+    let leaveQueue: ((error: Error) => void) | undefined;
+    let isEnded = false;
+    const onFailure = (error: Error) => {
+      if (failure) {
+        return;
+      }
+      failure = error;
+      FileSystem.recordSourceFailure(input, error);
+      if (!relay) {
+        // Still waiting for the connection: nothing to stop.
+        if (leaveQueue) {
+          leaveQueue(error);
+        }
+        return;
+      }
+      // The library does not send the STOR of this upload when an ABOR
+      // waits. Once the STOR is sent, the end of the relay ends it.
+      input.unpipe(relay);
+      relay.end();
       this.ftp.abort(abortErr => {
         if (abortErr) {
           logger.error(abortErr, 'fail to abort');
         }
       });
-    });
+    };
+    const onEnd = () => {
+      isEnded = true;
+    };
+    const onClose = () => {
+      if (!isEnded) {
+        onFailure(FileSystem.sourceFailure(input) || FileSystem.prematureCloseError());
+      }
+    };
+    input.on('error', onFailure);
+    input.on('end', onEnd);
+    input.on('close', onClose);
+
+    const storing = this.atomicPut(() => {
+      if (failure) {
+        throw failure;
+      }
+      relay = new PassThrough();
+      input.pipe(relay);
+      return relay;
+    }, path);
+    // A failed upload does not wait for the connection.
+    storing.catch(() => undefined);
 
     try {
-      await this.atomicPut(input, path);
+      await new Promise<void>((resolve, reject) => {
+        leaveQueue = reject;
+        storing.then(resolve, reject);
+      });
+      if (failure) {
+        throw failure;
+      }
     } catch (error) {
+      // A failure of the source wins: a cancellation keeps its code.
+      const cause = failure || FileSystem.sourceFailure(input) || error;
+      if (relay) {
+        input.unpipe(relay);
+        relay.destroy();
+      }
       // Nothing reads it when the command is refused.
       input.destroy();
-      throw inputError || error;
+      throw cause;
+    } finally {
+      input.removeListener('error', onFailure);
+      input.removeListener('end', onEnd);
+      input.removeListener('close', onClose);
     }
   }
 
@@ -453,10 +533,11 @@ export default class FTPFileSystem extends RemoteFileSystem {
     return this.queue.add(task);
   }
 
-  private async atomicPut(input: Readable, path: string): Promise<void> {
+  // `source` gives the content once the connection is free.
+  private async atomicPut(source: () => Readable, path: string): Promise<void> {
     const task = () =>
       new Promise<void>((resolve, reject) => {
-        this.ftp.put(input, path, err => {
+        this.ftp.put(source(), path, err => {
           if (err) {
             return reject(err);
           }

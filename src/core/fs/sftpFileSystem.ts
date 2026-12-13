@@ -181,7 +181,7 @@ export default class SFTPFileSystem extends RemoteFileSystem {
       try {
         // const stream = this.sftp.createReadStream(path, opt);
         const stream = this.sftp.createReadStream(path, option);
-        resolve(stream);
+        resolve(FileSystem.watchSource(stream));
       } catch (err) {
         reject(err);
       }
@@ -416,6 +416,11 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     }
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      // A source that failed before emits nothing more.
+      const failure = FileSystem.sourceFailure(input);
+      if (failure) {
+        return reject(failure);
+      }
       const writer: WriteStream = this.sftp.createWriteStream(path, option);
       writer.once('error', reject).once('finish', resolve); // transffered
 
