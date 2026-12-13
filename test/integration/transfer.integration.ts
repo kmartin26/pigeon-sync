@@ -44,6 +44,7 @@ import { Readable } from 'stream';
 import { FileService } from '../../src/core';
 import { releaseRemoteFs } from '../../src/core/remoteFs';
 import upath from '../../src/core/upath';
+import { ERROR_MSG_STREAM_INTERRUPT } from '../../src/core/fs/fileSystem';
 import { upload, uploadFile, download, sync2Remote, sync2Local } from '../../src/fileHandlers/transfer';
 
 const { PASSWORD, SERVERS, inServer } = require('./servers');
@@ -324,8 +325,8 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
   test('a cancelled sync in both directions keeps the replaced local file', async () => {
     makeRemote('large.bin', 64 * MIB);
     writeLocal('large.bin', 'old local content', new Date('2019-01-01T00:00:00Z'));
-    // Only this download runs: the cancel must not race the start of an upload.
-    const syncing = createService({ ignore: ['.vscode', 'index.html', 'sub'] });
+    // The uploads of index.html and sub/a.txt run beside the download.
+    const syncing = createService({ ignore: ['.vscode'] });
     const known = new Set(fs.readdirSync(local));
     const cancelling = cancelOnceWriting(syncing, known);
 
@@ -338,6 +339,91 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     expect(fs.readdirSync(local).sort()).toEqual([...known].sort());
     await sync2Remote(ctx('', syncing), { bothDiretions: true });
     expect(localSha256('large.bin')).toBe(remoteSha256('large.bin'));
+  });
+
+  // Fails when `running` does not end in time, instead of waiting for the
+  // timeout of the test.
+  async function ends(running: Promise<unknown>, ms = 20000) {
+    let timer;
+    const late = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`The command did not end within ${ms} ms`)), ms);
+    });
+    try {
+      await Promise.race([running.catch(() => undefined), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // The errors of the transfers of `fileService`, or `null` for a success.
+  function transferErrors(fileService: FileService) {
+    const errors: (Error | null)[] = [];
+    fileService.afterTransfer(error => errors.push(error));
+    return errors;
+  }
+
+  const isCancellation = (error: any) => error && error.code === ERROR_MSG_STREAM_INTERRUPT;
+
+  // Cancels the transfers of `fileService` when `fileSystem` starts its next
+  // write, before it reads the source.
+  function cancelAtNextPut(fileSystem: any, fileService: FileService) {
+    const put = fileSystem.put;
+    fileSystem.put = function (...args) {
+      fileSystem.put = put;
+      fileService.cancelTransferTasks();
+      return put.apply(this, args);
+    };
+  }
+
+  test('an upload cancelled as it starts to write ends, and the next upload is whole', async () => {
+    writeLocal('next.bin', crypto.randomBytes(MIB));
+    const errors = transferErrors(service);
+    cancelAtNextPut(await service.getRemoteFileSystem(service.getConfig()), service);
+
+    await ends(upload(ctx('index.html')));
+
+    expect(errors).toHaveLength(1);
+    expect(isCancellation(errors[0])).toBe(true);
+    await upload(ctx('next.bin'));
+    expect(remoteSha256('next.bin')).toBe(localSha256('next.bin'));
+  });
+
+  test('a download cancelled as it starts to write ends, and the next download is whole', async () => {
+    makeRemote('r.txt', 'remote');
+    makeRemote('next.bin', MIB);
+    const errors = transferErrors(service);
+    cancelAtNextPut(service.getLocalFileSystem(), service);
+
+    await ends(download(ctx('r.txt')));
+
+    expect(errors).toHaveLength(1);
+    expect(isCancellation(errors[0])).toBe(true);
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  test('folder transfers cancelled while they run end, and the next transfer is whole', async () => {
+    for (let i = 0; i < 40; i++) {
+      writeLocal(`up/f${i}.txt`, `content ${i} `.repeat(200));
+    }
+    sh(`mkdir -p ${remote('down')} && for i in $(seq 0 39); do head -c 4000 /dev/urandom > ${remote('down')}/f$i.bin; done`);
+    writeLocal('next.bin', crypto.randomBytes(MIB));
+
+    for (const transfer of [upload, download]) {
+      const transferring = createService({ concurrency: 4 });
+      const errors = transferErrors(transferring);
+      transferring.afterTransfer(() => {
+        if (errors.length === 3) {
+          transferring.cancelTransferTasks();
+        }
+      });
+      await ends(transfer(ctx(transfer === upload ? 'up' : 'down', transferring)));
+      expect(errors.every(error => error === null || isCancellation(error))).toBe(true);
+      expect(errors.length).toBeLessThan(40);
+    }
+
+    await upload(ctx('next.bin'));
+    expect(remoteSha256('next.bin')).toBe(localSha256('next.bin'));
   });
 
   test('a failed download leaves the connection usable', async () => {
