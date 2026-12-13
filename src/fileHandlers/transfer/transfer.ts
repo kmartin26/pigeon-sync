@@ -12,6 +12,7 @@ import { FileHandleOption } from '../option';
 import logger from '../../logger';
 import { getOpenTextDocuments } from '../../host';
 import { isConfigTransfer, realLocalPath } from '../../core/configFile';
+import { isSafeName, isWindowsName, unsafeNameError } from '../../core/fileName';
 
 interface InternalTransferOption extends FileHandleOption, TransferTaskTransferOption {}
 
@@ -86,6 +87,25 @@ export function isFileModified(
   return Math.floor(a.mtime / 1000) !== Math.floor(b.mtime / 1000) || a.size !== b.size;
 }
 
+// The types that `transferWithType` transfers; it only warns about the others.
+const TRANSFERRED_TYPES = [FileType.Directory, FileType.File, FileType.SymbolicLink];
+
+// Whether a download leaves an entry out: its type is not transferred, the
+// ignore setting excludes it, or it is a config file under its computed path.
+function isLeftOut(
+  config: TransferHandleConfig<TransferOption>,
+  file: FileEntry,
+  targetFsPath: string
+): boolean {
+  const { ignore } = config.transferOption;
+  const localFsPath = config.targetFs.pathResolver.join(targetFsPath, file.name);
+  return (
+    !TRANSFERRED_TYPES.includes(file.type) ||
+    (!!ignore && ignore(file.fspath, srcSideOf(config), file.type === FileType.Directory)) ||
+    isConfigTransfer(localFsPath, file.fspath)
+  );
+}
+
 async function transferFolder(
   config: TransferHandleConfig<TransferOption>,
   collect: (t: TransferTask) => void
@@ -116,6 +136,19 @@ async function transferFolder(
   }
 
   const fileEntries = await srcFs.list(srcFsPath);
+  // Before any entry of the folder is transferred: a name that is not a file
+  // name would lead outside the folder, and Windows writes some names under
+  // another name. Only the entries that are written count for Windows.
+  const toWindows =
+    process.platform === 'win32' && config.transferDirection === TransferDirection.REMOTE_TO_LOCAL;
+  fileEntries.forEach(file => {
+    if (!isSafeName(file.name)) {
+      throw unsafeNameError(srcFsPath, file.name);
+    }
+    if (toWindows && !isWindowsName(file.name) && !isLeftOut(config, file, targetFsPath)) {
+      throw new Error(`${file.fspath} cannot be written on Windows under this name`);
+    }
+  });
   await Promise.all(
     fileEntries.map(file =>
       transferWithType(
