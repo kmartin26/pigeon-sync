@@ -333,11 +333,33 @@ describe('the FTP upload', () => {
 
     FileSystem.abortReadableStream(stream);
     await turns(2);
-    expect(client.aborts).toBe(0);
+    // The STOR of this upload is the current request: ABOR stops it.
+    expect(client.aborts).toBe(1);
     // The data connection ends with what was sent.
     expect(store.sink.writableFinished).toBe(true);
     expect(store.sink.content().toString()).toBe('part');
     store.finish();
+    await turns(2);
+
+    expect(state().code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+  });
+
+  test('stops a server that no longer reads what it sends', async () => {
+    const client = createClient();
+    const ftpFs = createFs(FTPFileSystem, client);
+    const stream = FileSystem.watchSource(source(Buffer.alloc(1024 * 1024, 7)));
+    const state = follow(ftpFs.put(stream, '/remote/file'));
+    await turns(2);
+    const [store] = client.stores;
+    // The data connection takes the first chunk and no more.
+    store.input.pipe(new Writable({ highWaterMark: 1, write() {} }));
+    await turns(2);
+    expect(store.input.isPaused()).toBe(true);
+
+    FileSystem.abortReadableStream(stream);
+    await turns(2);
+    expect(client.aborts).toBe(1);
+    store.finish(new Error('426 Transfer aborted'));
     await turns(2);
 
     expect(state().code).toBe(ERROR_MSG_STREAM_INTERRUPT);

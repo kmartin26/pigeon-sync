@@ -305,11 +305,21 @@ export default class FTPFileSystem extends RemoteFileSystem {
         }
         return;
       }
-      // The end of the relay ends the STOR with what was sent. No ABOR: the
-      // server may answer it while no request waits for the answer, or while
-      // another transfer still holds the connection.
+      // The end of the relay ends the STOR with what was sent.
+      const isStoring = relay.listenerCount('data') > 0;
       input.unpipe(relay);
       relay.end();
+      // The library reads the relay once the server accepted the STOR. Only
+      // then does an ABOR answer this upload: before, the server may answer it
+      // while no request waits for the answer, or while another transfer still
+      // holds the connection. It stops a server that no longer reads the data.
+      if (isStoring) {
+        this.ftp.abort(abortErr => {
+          if (abortErr) {
+            logger.error(abortErr, 'fail to abort');
+          }
+        });
+      }
     };
     const onEnd = () => {
       isEnded = true;

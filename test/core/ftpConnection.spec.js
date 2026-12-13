@@ -24,6 +24,9 @@ const mockServer = {
     this.data = undefined;
     this.transfer = undefined;
     this.port = 1024;
+    // The bytes of the uploads, and whether the server stops reading them.
+    this.received = 0;
+    this.isReadingStopped = false;
   },
 };
 
@@ -35,6 +38,12 @@ jest.mock('net', () => {
     _read() {}
 
     _write(chunk, encoding, cb) {
+      if (this !== mockServer.control) {
+        if (mockServer.isReadingStopped) {
+          return;
+        }
+        mockServer.received += chunk.length;
+      }
       mockServer.receive(this, chunk.toString('binary'));
       cb();
     }
@@ -59,7 +68,12 @@ jest.mock('net', () => {
   return { ...actual, Socket };
 });
 
+// `src/core` must be loaded first: the modules import each other.
+require('../../src/core');
 const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
+const { FTPFileSystem } = require('../../src/core/fs');
+const { default: FileSystem, ERROR_MSG_STREAM_INTERRUPT } = require('../../src/core/fs/fileSystem');
+const { default: upath } = require('../../src/core/upath');
 
 const LISTING = '-rw-r--r-- 1 ftp ftp 1 Jan 01 00:00 a.txt\r\n';
 
@@ -163,9 +177,14 @@ mockServer.store = function () {
     return;
   }
   this.reply('150 Ok to send data');
+  this.transfer = 'STOR';
   data.on('finish', () => {
+    if (this.transfer !== 'STOR') {
+      return;
+    }
+    this.transfer = undefined;
     data.destroy();
-    this.reply('226 Stored');
+    this.later(() => this.reply('226 Stored'));
   });
 };
 
@@ -195,6 +214,10 @@ async function until(condition, ms = 2000) {
 const clients = [];
 
 async function connect(option = {}) {
+  return (await open(option)).getFsClient();
+}
+
+async function open(option = {}) {
   const client = new FTPClient({});
   clients.push(client);
   await settles(
@@ -203,7 +226,7 @@ async function connect(option = {}) {
       { askForPasswd: async () => undefined }
     )
   );
-  return client.getFsClient();
+  return client;
 }
 
 // The result of a command of the library: its error or its value.
@@ -406,6 +429,80 @@ describe('an FTP connection', () => {
     expect((await settles(aborted)).error).toBeUndefined();
     expect(mockServer.commands).not.toContain('STOR');
     mockServer.pasvReply = undefined;
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+  });
+});
+
+describe('a cancelled FTP upload', () => {
+  // The upload of an open source, with the file system of the extension.
+  async function upload(option = {}) {
+    const client = await open({ passive: true, ...option });
+    const ftpFs = new FTPFileSystem(upath, { client });
+    const source = FileSystem.watchSource(new Readable({ read() {} }));
+    const uploading = ftpFs.put(source, '/remote/file').then(
+      () => 'done',
+      error => error
+    );
+    return { ftp: client.getFsClient(), source, uploading };
+  }
+
+  const aborts = () => mockServer.commands.filter(command => command === 'ABOR').length;
+
+  test('before the server accepts it, sends no ABOR, and the next command runs', async () => {
+    mockServer.isHolding = true;
+    const { ftp, source, uploading } = await upload();
+    await until(() => mockServer.commands.includes('PASV'));
+
+    FileSystem.abortReadableStream(source);
+    mockServer.release();
+
+    expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+    expect(aborts()).toBe(0);
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+  });
+
+  test('while it sends, is stopped by an ABOR answered after the upload, and the next command runs', async () => {
+    const { ftp, source, uploading } = await upload();
+    source.push(Buffer.alloc(64 * 1024, 7));
+    await until(() => mockServer.received > 0);
+
+    FileSystem.abortReadableStream(source);
+
+    expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+    expect(mockServer.commands.slice(-2)).toEqual(['STOR', 'ABOR']);
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+    expect(aborts()).toBe(1);
+  });
+
+  test('while the server no longer reads it, is stopped by an ABOR, and the next command runs', async () => {
+    const { ftp, source, uploading } = await upload();
+    mockServer.isReadingStopped = true;
+    source.push(Buffer.alloc(1024 * 1024, 7));
+    await until(() => mockServer.transfer === 'STOR');
+    await turn();
+
+    FileSystem.abortReadableStream(source);
+
+    expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+    mockServer.isReadingStopped = false;
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+    expect(aborts()).toBe(1);
+  });
+
+  test('once its content is sent, sends no ABOR that could reach the next command', async () => {
+    const { ftp, source, uploading } = await upload();
+    mockServer.isHolding = true;
+    source.push('whole');
+    source.push(null);
+    await until(() => mockServer.held.length > 0);
+
+    // The server has the whole file and has not answered yet.
+    FileSystem.abortReadableStream(source);
+    mockServer.release();
+
+    await settles(uploading);
+    expect(aborts()).toBe(0);
+    expect(mockServer.received).toBe(5);
     expect(await names(ftp, '/b')).toEqual(['a.txt']);
   });
 });
