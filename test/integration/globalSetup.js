@@ -7,8 +7,10 @@ module.exports = async function globalSetup() {
   } catch (error) {
     throw new Error('The integration suite needs a running Docker engine.');
   }
-  compose('up', '--detach', '--force-recreate', '--renew-anon-volumes');
+  // Jest does not run the teardown when the setup fails: remove what a
+  // partial start left.
   try {
+    compose('up', '--detach', '--force-recreate', '--renew-anon-volumes');
     await waitForServers();
   } catch (error) {
     compose('down', '--volumes', '--remove-orphans');

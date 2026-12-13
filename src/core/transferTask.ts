@@ -58,7 +58,14 @@ function cancelledError(): Error {
   return err;
 }
 
+const abandoned = new WeakSet<Readable>();
+
+// Aborts a source that will not be read. Only once: each abort emits an error.
 function abandon(handle: Readable) {
+  if (abandoned.has(handle)) {
+    return;
+  }
+  abandoned.add(handle);
   handle.on('error', () => undefined);
   FileSystem.abortReadableStream(handle);
 }
@@ -367,7 +374,8 @@ export default class TransferTask implements Task {
 
     try {
       if (this._cancelled) {
-        FileSystem.abortReadableStream(this._handle);
+        // The cancellation can have aborted it already.
+        abandon(this._handle);
         throw cancelledError();
       }
       if (useTempFile) {

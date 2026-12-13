@@ -186,6 +186,42 @@ describe('FTP download', () => {
       expect(download.destroyed).toBe(true);
     });
 
+    test('once, when the local file opens after the cancel', async () => {
+      const download = new Readable({ read() {} });
+      download.push('part');
+      const fs = createFs(giveAndFlow(download));
+      let open;
+      const localFs = {
+        open: jest.fn(() => new Promise(resolve => (open = resolve))),
+        close: jest.fn(() => Promise.resolve()),
+      };
+      const task = new TransferTask(
+        { fsPath: '/remote/file', fileSystem: fs },
+        { fsPath: '/local/file', fileSystem: localFs },
+        {
+          fileType: FileType.File,
+          transferDirection: TransferDirection.REMOTE_TO_LOCAL,
+          transferOption: { perserveTargetMode: false },
+        }
+      );
+      const aborted = jest.spyOn(FileSystem, 'abortReadableStream');
+
+      try {
+        const running = task.run();
+        await turns(2);
+        task.cancel();
+        open(7);
+        await expect(running).rejects.toThrow('Transfer Aborted');
+        await turns(2);
+
+        expect(aborted.mock.calls.filter(([stream]) => stream !== download)).toHaveLength(1);
+        expect(download.destroyed).toBe(true);
+        expect(localFs.close.mock.calls).toEqual([[7]]);
+      } finally {
+        aborted.mockRestore();
+      }
+    });
+
     test('before the download starts', async () => {
       const download = new Readable({ read() {} });
       download.push('part');
