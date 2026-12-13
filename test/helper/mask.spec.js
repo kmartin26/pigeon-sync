@@ -55,7 +55,7 @@ describe('maskConfig', () => {
         key: '-----BEGIN PRIVATE KEY-----',
         pfx: 'base64',
         passphrase: 'tls secret',
-        rejectUnauthorized: false,
+        rejectUnauthorized: true,
         servername: 'ftp.example.com',
       },
     };
@@ -64,7 +64,7 @@ describe('maskConfig', () => {
       key: MASK,
       pfx: MASK,
       passphrase: MASK,
-      rejectUnauthorized: false,
+      rejectUnauthorized: true,
       servername: 'ftp.example.com',
     });
   });
