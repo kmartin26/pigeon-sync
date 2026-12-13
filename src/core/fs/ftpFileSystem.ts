@@ -292,6 +292,26 @@ export default class FTPFileSystem extends RemoteFileSystem {
     let relay: PassThrough | undefined;
     let leaveQueue: ((error: Error) => void) | undefined;
     let isEnded = false;
+    // The server accepted the STOR of this upload (150) and has not answered
+    // it yet: the STOR is the current request.
+    let isAccepted = false;
+    let isAborted = false;
+    // An ABOR stops this upload only while the request that the client sends
+    // or waits for is its own: its data connection is prepared (the ABOR then
+    // keeps its STOR from being sent), or its STOR is accepted (the ABOR stops
+    // a server that no longer reads the data, or that does not answer).
+    // Before, another transfer can still hold the connection.
+    const abort = () => {
+      if (isAborted) {
+        return;
+      }
+      isAborted = true;
+      this.ftp.abort(abortErr => {
+        if (abortErr) {
+          logger.error(abortErr, 'fail to abort');
+        }
+      });
+    };
     const onFailure = (error: Error) => {
       if (failure) {
         return;
@@ -306,19 +326,10 @@ export default class FTPFileSystem extends RemoteFileSystem {
         return;
       }
       // The end of the relay ends the STOR with what was sent.
-      const isStoring = relay.listenerCount('data') > 0;
       input.unpipe(relay);
       relay.end();
-      // The library reads the relay once the server accepted the STOR. Only
-      // then does an ABOR answer this upload: before, the server may answer it
-      // while no request waits for the answer, or while another transfer still
-      // holds the connection. It stops a server that no longer reads the data.
-      if (isStoring) {
-        this.ftp.abort(abortErr => {
-          if (abortErr) {
-            logger.error(abortErr, 'fail to abort');
-          }
-        });
+      if (isAccepted || this.ftp.isPreparingData()) {
+        abort();
       }
     };
     const onEnd = () => {
@@ -338,6 +349,13 @@ export default class FTPFileSystem extends RemoteFileSystem {
         throw failure;
       }
       relay = new PassThrough();
+      // The library reads the relay once the server accepted the STOR.
+      relay.once('resume', () => {
+        isAccepted = true;
+        if (failure) {
+          abort();
+        }
+      });
       input.pipe(relay);
       return relay;
     }, path);

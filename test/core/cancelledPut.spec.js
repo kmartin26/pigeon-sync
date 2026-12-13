@@ -273,6 +273,8 @@ describe('the FTP upload', () => {
         client.aborts += 1;
         cb();
       }),
+      // Whether the request sent or awaited is the PASV of the upload.
+      isPreparingData: jest.fn(() => false),
       list: jest.fn(),
     };
     return client;
@@ -307,13 +309,15 @@ describe('the FTP upload', () => {
     await turns(2);
     const [store] = client.stores;
 
-    // Before the server answers 150. An ABOR could stop another transfer.
+    // Before the server answers 150, while another transfer can still hold
+    // the connection: no ABOR yet.
     FileSystem.abortReadableStream(stream);
     expect(client.aborts).toBe(0);
     store.send();
     await turns(2);
-    // The data connection ends: the server can answer.
+    // The data connection ends, and the accepted STOR is stopped.
     expect(store.sink.writableFinished).toBe(true);
+    expect(client.aborts).toBe(1);
     store.finish();
     await turns(2);
 

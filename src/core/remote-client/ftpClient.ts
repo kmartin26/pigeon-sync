@@ -72,6 +72,13 @@ Client.prototype._pasvConnect = function(ip: string, port: number, cb: (err?: Er
   });
 };
 
+// The client prepares a data connection: its PASV waits for the answer, or
+// the data socket connects. An ABOR sent now keeps the command that waits for
+// this connection from being sent.
+Client.prototype.isPreparingData = function(): boolean {
+  return Boolean(this._isPreparingData || (this._curReq && this._curReq.cmd === 'PASV'));
+};
+
 Client.prototype.setLastMod = function(path: string, date: Date, cb) {
   const dateStr =
     date.getUTCFullYear() +
