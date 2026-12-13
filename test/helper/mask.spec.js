@@ -55,7 +55,6 @@ describe('maskConfig', () => {
         key: '-----BEGIN PRIVATE KEY-----',
         pfx: 'base64',
         passphrase: 'tls secret',
-        minVersion: 'TLSv1.2',
         servername: 'ftp.example.com',
       },
     };
@@ -64,7 +63,6 @@ describe('maskConfig', () => {
       key: MASK,
       pfx: MASK,
       passphrase: MASK,
-      minVersion: 'TLSv1.2',
       servername: 'ftp.example.com',
     });
   });
