@@ -1,4 +1,5 @@
 const { EventEmitter } = require('events');
+const { inspect } = require('util');
 const { Readable } = require('stream');
 const { utils } = require('ssh2');
 // `src/core` must be loaded first: the modules import each other.
@@ -6,6 +7,8 @@ require('../../src/core');
 const { default: FileService } = require('../../src/core/fileService');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const { default: localFs } = require('../../src/core/localFs');
+const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
+const { default: logger } = require('../../src/logger');
 const {
   createRemoteIfNoneExist,
   releaseRemoteFs,
@@ -340,5 +343,46 @@ describe('FileService hop', () => {
     expect(createService({ hop: {} }).getConfig().hop).toEqual({});
     expect(createService({ hop: [] }).getConfig().hop).toEqual([]);
     expect(createService({}).getConfig().hop).toBeUndefined();
+  });
+});
+
+describe('FTP debug log', () => {
+  test('masks the arguments of the login commands', async () => {
+    let debug;
+    jest.spyOn(FTPClient.prototype, '_initClient').mockImplementation(() => {
+      const client = new EventEmitter();
+      client.connect = jest.fn(option => {
+        debug = option.debug;
+        process.nextTick(() => client.emit('ready'));
+      });
+      client.end = jest.fn();
+      return client;
+    });
+    const log = jest.spyOn(logger, 'debug').mockImplementation(() => {});
+
+    // A short timeout: its timer would keep Jest running.
+    await open({
+      protocol: 'ftp',
+      port: 21,
+      username: 'ftp-user',
+      password: 'ftp-secret',
+      connectTimeout: 10,
+    });
+    // `ftpClient.ts` logs the commands as they are, the ftp library quotes them.
+    debug('[connection] > USER ftp-user');
+    debug('[connection] > PASS ftp-secret');
+    debug(`[connection] > ${inspect('PASS ftp-secret')}`);
+    debug('[connection] > CWD /remote');
+    // A piece of a reply that starts like a command.
+    debug(`[connection] < ${inspect('PASS is unavailable')}`);
+
+    const lines = log.mock.calls.map(args => args.join(' '));
+    expect(lines).toEqual([
+      '> USER ******',
+      '> PASS ******',
+      "> 'PASS ******'",
+      '> CWD /remote',
+      "< 'PASS is unavailable'",
+    ]);
   });
 });

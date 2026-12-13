@@ -11,6 +11,7 @@ import {
   FTPFileSystem,
 } from './fs';
 import localFs from './localFs';
+import { maskFtpCommand } from '../helper/mask';
 
 // The identity of a connection is a keyed digest: the options contain secrets,
 // so neither their values nor a digest that could be checked against a guess may
@@ -108,9 +109,9 @@ class RemoteConnection {
 
         if (log[2].match(/200 NOOP/)) return;
 
-        if (log[2].match(/^PASS /)) log[2] = 'PASS ******';
-
-        logger.debug(`${log[1]} ${log[2]}`);
+        // Only the commands: a reply can come in pieces, one of which can start
+        // like a command.
+        logger.debug(`${log[1]} ${log[1] === '>' ? maskFtpCommand(log[2]) : log[2]}`);
       };
       FsConstructor = FTPFileSystem;
     } else {
