@@ -112,10 +112,24 @@ Client.prototype.put = function(input: any, path: string, zcomp: any, cb?: (err?
     isAbortSent: false,
     onAbort: undefined,
   };
-  // The library pauses the source first: a listener of this pause runs
-  // before the PASV of the upload is tagged.
-  if (input && typeof input.pause === 'function' && !Buffer.isBuffer(input)) input.pause();
   const before = this._tag;
+  // The library pauses the source first: a listener of this pause runs
+  // without the tag, so a command it starts never gets the owner.
+  const pausable = input && typeof input.pause === 'function' && !Buffer.isBuffer(input);
+  const hasOwnPause = pausable && Object.prototype.hasOwnProperty.call(input, 'pause');
+  const pause = pausable ? input.pause : undefined;
+  const client = this;
+  if (pausable) {
+    input.pause = function(...args: any[]) {
+      const tag = client._tag;
+      client._tag = undefined;
+      try {
+        return pause.apply(this, args);
+      } finally {
+        client._tag = tag;
+      }
+    };
+  }
   this._tag = { owner: transfer, cmd: 'PASV' };
   try {
     put.call(this, input, path, zcomp, (err?: Error) => {
@@ -124,6 +138,8 @@ Client.prototype.put = function(input: any, path: string, zcomp: any, cb?: (err?
     });
   } finally {
     this._tag = before;
+    if (hasOwnPause) input.pause = pause;
+    else if (pausable) delete input.pause;
   }
   return transfer;
 };

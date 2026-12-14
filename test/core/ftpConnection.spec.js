@@ -646,19 +646,31 @@ describe('a cancelled FTP upload', () => {
     expect(ftp._pasvOwner).toBeUndefined();
   });
 
-  test('gives its owner to no command started while the source pauses', async () => {
+  test.each([
+    ['', false],
+    [', even when it resumes the source', true],
+  ])('gives its owner to no command started while the source pauses%s', async (name, isResumed) => {
     const ftp = await connect({ passive: true });
     const input = new Readable({ read() {} });
+    const listings = [];
+    input.on('pause', () => {
+      listings.push(call(cb => ftp.list('/b', cb)));
+      if (isResumed && listings.length === 1) {
+        input.resume();
+      }
+    });
     mockServer.isHolding = true;
-    const listing = call(cb => input.once('pause', () => ftp.list('/b', cb)));
     const storing = call(cb => {
       const transfer = ftp.put(input, '/remote/file', cb);
       ftp.abortTransfer(transfer, () => undefined);
-      input.push(null);
     });
+    // The source pauses once, as without the tag.
+    expect(listings).toHaveLength(1);
+    expect(Object.prototype.hasOwnProperty.call(input, 'pause')).toBe(false);
+    input.push(null);
     mockServer.release();
 
-    const { error, value } = await settles(listing);
+    const { error, value } = await settles(listings[0]);
     expect(error).toBeUndefined();
     expect(value.map(entry => entry.name)).toEqual(['a.txt']);
     expect((await settles(storing)).error).toBeUndefined();
