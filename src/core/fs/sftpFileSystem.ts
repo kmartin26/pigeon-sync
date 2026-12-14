@@ -7,6 +7,8 @@ import FileSystem, {
 } from './fileSystem';
 import RemoteFileSystem from './remoteFileSystem';
 import { SSHClient } from '../remote-client';
+import { OnEnd } from '../endEvent';
+import { openGuarded, OpenGuard } from '../remote-client/openHandleLimit';
 
 type FileHandle = Buffer;
 
@@ -54,6 +56,19 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     return new SSHClient(option);
   }
 
+  // With `limitOpenFilesOnRemote`, an opening can wait for a free handle. It is
+  // checked again when it is sent, and given up while it waits.
+  private _openGuard?: OpenGuard;
+
+  guardedBy(check: () => void, onInactive?: OnEnd): this {
+    const view = super.guardedBy(check);
+    view._openGuard = {
+      beforeSend: this.refusingWhenClosed(check),
+      onInactive,
+    };
+    return view;
+  }
+
   lstat(path: string): Promise<FileStats> {
     return new Promise((resolve, reject) => {
       this.sftp.lstat(path, (err, stat) => {
@@ -73,16 +88,21 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     mode?: number
   ): Promise<SFTPFileDescriptor> {
     return new Promise((resolve, reject) => {
-      this.sftp.open(path, flags, mode, (err, handle) => {
-        if (err) {
-          return reject(err);
-        }
+      openGuarded(
+        this.sftp,
+        [path, flags, mode],
+        (err, handle) => {
+          if (err) {
+            return reject(err);
+          }
 
-        resolve({
-          path,
-          handle,
-        });
-      });
+          resolve({
+            path,
+            handle,
+          });
+        },
+        this._openGuard
+      );
     });
   }
 
