@@ -32,7 +32,10 @@ describe('SSHClient private key of an intermediate hop', () => {
           Object.assign(new EventEmitter(), {
             createReadStream: keyPath => {
               remoteReads.push(keyPath);
-              return Readable.from([Buffer.from(remoteKey)]);
+              // The read stream of ssh2 tells when the remote file is open.
+              const stream = Readable.from([Buffer.from(remoteKey)]);
+              process.nextTick(() => stream.emit('open', Buffer.from('h')));
+              return stream;
             },
           })
         )

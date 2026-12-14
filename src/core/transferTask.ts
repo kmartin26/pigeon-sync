@@ -58,6 +58,17 @@ function cancelledError(): Error {
   return err;
 }
 
+// Follows the failures of a source from now on. Gives its first one: one that
+// it had already, or the first error it emits, which can be the abort of a
+// cancellation. A failure that comes before a cancellation comes first.
+function followFailure(handle: Readable): () => Error | undefined {
+  let failure = FileSystem.sourceFailure(handle);
+  handle.on('error', error => {
+    failure = failure || error;
+  });
+  return () => failure;
+}
+
 const abandoned = new WeakSet<Readable>();
 
 // Aborts a source that will not be read. Only once: each abort emits an error.
@@ -181,16 +192,14 @@ export default class TransferTask implements Task {
     const handle = await this._srcFs.get(this._srcFsPath);
     this._handle = handle;
     // The source can fail before its content is read: keep the error for later.
-    let readError: Error | undefined;
-    handle.on('error', error => {
-      readError = readError || error;
-    });
+    const failureOfSource = followFailure(handle);
     const assertGoesOn = () => {
+      const failure = failureOfSource();
+      if (failure) {
+        throw failure;
+      }
       if (this._cancelled) {
         throw cancelledError();
-      }
-      if (readError) {
-        throw readError;
       }
     };
 
@@ -203,8 +212,9 @@ export default class TransferTask implements Task {
       // A file that replaces another stays private until it gets its mode.
       fd = await targetFs.open(tempFsPath, 'wx', mode === undefined ? 0o666 : 0o600);
     } catch (error) {
-      FileSystem.abortReadableStream(handle);
-      throw error;
+      const failure = failureOfSource() || error;
+      abandon(handle);
+      throw failure;
     }
 
     let isReplaced = false;
@@ -286,27 +296,26 @@ export default class TransferTask implements Task {
       const handle = await srcFs.get(src);
       this._handle = handle;
       // The source can fail during the checks: its error comes first.
-      let readError: Error | undefined;
-      handle.on('error', error => {
-        readError = readError || error;
-      });
+      const failureOfSource = followFailure(handle);
       let fd;
       try {
         if (beforeWrite) {
           await beforeWrite();
         }
+        const known = failureOfSource();
+        if (known) {
+          throw known;
+        }
         if (this._cancelled) {
           throw cancelledError();
         }
-        if (readError) {
-          throw readError;
-        }
         fd = await this._getGuardedTargetFs().open(uploadTarget, exclusive ? 'wx' : 'w');
-        if (readError) {
-          throw readError;
+        const failed = failureOfSource();
+        if (failed) {
+          throw failed;
         }
       } catch (error) {
-        const failure = readError || error;
+        const failure = failureOfSource() || error;
         // A file that the opening created or emptied stays: it may not be the
         // one of this transfer.
         if (fd !== undefined) {
@@ -321,54 +330,72 @@ export default class TransferTask implements Task {
       }
       uploadFd = fd;
 
-    // Use mode first.
-    // Then check perserveTargetMode and fallback to fallbackMode if fail to get mode of target
-    } else if (mode === undefined && perserveTargetMode) {
-      if (useTempFile) {
-        [targetFd, uploadFd] = await Promise.all([
-          targetFs.open(target, 'r')  // Get handle for reading the target mode
-            .catch(() => null), // Return null if target file doesn't exist
-          targetFs.open(uploadTarget, 'w')  // Get handle for the file upload
-        ]);
-      } else {
-        targetFd = uploadFd = await targetFs.open(uploadTarget, 'w');
-      }
-
-      if (targetFd) {
-        [this._handle, mode] = await Promise.all([
-          srcFs.get(src),
-          targetFs
-            .fstat(targetFd)
-            .then(stat => stat.mode)
-            .catch(() => fallbackMode),
-        ]);
-
-        if (useTempFile) {
-          targetFs.close(targetFd);
-        }
-
-      } else {
-        this._handle = await srcFs.get(src);
-        mode = fallbackMode;
-      }
-
     } else {
-      // The cancellation can abort the source as soon as it comes, even when
-      // the target is not open yet.
-      const getting = srcFs.get(src).then(handle => {
-        this._handle = handle;
-        if (this._cancelled) {
-          abandon(handle);
+      // The target is opened only once the source is: a source that cannot be
+      // opened, or a transfer cancelled meanwhile, leaves the target as it is.
+      const handle = await srcFs.get(src);
+      this._handle = handle;
+      const failureOfSource = followFailure(handle);
+      // Use mode first.
+      // Then check perserveTargetMode and fallback to fallbackMode if fail to get mode of target
+      const readsTargetMode = mode === undefined && perserveTargetMode;
+      const assertGoesOn = () => {
+        const known = failureOfSource();
+        if (known) {
+          throw known;
         }
-        return handle;
-      });
+        if (this._cancelled) {
+          throw cancelledError();
+        }
+      };
+      // Not waited for: the channel may no longer answer.
+      const closeReadTarget = fd => {
+        targetFs.close(fd).catch(closeError => {
+          logger.warn(`Can't close ${target}: ${closeError.message}`);
+        });
+      };
       try {
-        [this._handle, uploadFd] = await Promise.all([getting, targetFs.open(uploadTarget, 'w')]);
+        if (readsTargetMode && useTempFile) {
+          assertGoesOn();
+          // Get handle for reading the target mode. Null if target file doesn't exist.
+          // The guarded file system opens nothing on a channel that was closed
+          // meanwhile, which would never answer, or for an ended service: the
+          // opening below then refuses with that error.
+          targetFd = await this._getGuardedTargetFs()
+            .open(target, 'r')
+            .catch(() => null);
+        }
+        // Nothing waits between these checks and the opening, which empties the
+        // target. The guarded file system checks that the service is active.
+        assertGoesOn();
+        uploadFd = await this._getGuardedTargetFs().open(uploadTarget, 'w');
       } catch (error) {
+        // The first failure of the source comes first.
+        const failure = failureOfSource() || error;
         // A source that is not read can hold its connection: an FTP download
         // waits until its content is read.
-        getting.then(abandon, () => undefined);
-        throw error;
+        abandon(handle);
+        if (targetFd) {
+          closeReadTarget(targetFd);
+        }
+        throw failure;
+      }
+
+      if (readsTargetMode) {
+        if (!useTempFile) {
+          targetFd = uploadFd;
+        }
+        if (targetFd) {
+          mode = await targetFs
+            .fstat(targetFd)
+            .then(stat => stat.mode)
+            .catch(() => fallbackMode);
+          if (useTempFile) {
+            closeReadTarget(targetFd);
+          }
+        } else {
+          mode = fallbackMode;
+        }
       }
     }
 

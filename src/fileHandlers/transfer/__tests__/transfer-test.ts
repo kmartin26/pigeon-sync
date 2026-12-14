@@ -1495,22 +1495,70 @@ describe('transfer algorithm', () => {
           );
         }
 
+        // Holds the opening of the source until `release()`.
+        function holdSource() {
+          const get = localFs.get.bind(localFs);
+          let release!: () => void;
+          const held = new Promise<void>(resolve => (release = resolve));
+          jest.spyOn(localFs, 'get').mockImplementation(async (...args: [string, any?]) => {
+            await held;
+            return get(...args);
+          });
+          return () => release();
+        }
+
         test.each([false, true])(
-          'opens its target in the same turn as the check that lets it start (perserveTargetMode: %s)',
+          'opens its target once its source is open, in the same turn as the last check that lets it start (perserveTargetMode: %s)',
           async perserveTargetMode => {
             fillFs({ local: { a: file('new') }, remote: { a: file('old') } });
-            const open = jest.spyOn(localFs, 'open');
-            const assertActive = jest.fn();
+            const release = holdSource();
+            // Tells whether a check ran in the current turn.
+            let isJustChecked = false;
+            const assertActive = jest.fn(() => {
+              isJustChecked = true;
+              queueMicrotask(() => {
+                isJustChecked = false;
+              });
+            });
+            const open = localFs.open.bind(localFs);
+            const openings: [string, string, boolean][] = [];
+            jest.spyOn(localFs, 'open').mockImplementation((fsPath: string, flags: string, mode?: number) => {
+              openings.push([fsPath, flags, isJustChecked]);
+              return open(fsPath, flags, mode);
+            });
 
             const running = uploadTask(assertActive, perserveTargetMode).run();
-            // Nothing can disable the service between the check and the opening.
-            const openedAtOnce = open.mock.calls.map(([fsPath, flags]) => [fsPath, flags]);
+            await new Promise(resolve => setImmediate(resolve));
+            // Nothing is opened while the source is not open.
+            expect(openings).toEqual([]);
+            release();
             await running;
-            expect(assertActive).toHaveBeenCalledTimes(1);
-            expect(openedAtOnce).toEqual([['/remote/a', 'w']]);
+            // Nothing can disable the service between the last check and the opening.
+            expect(assertActive).toHaveBeenCalledTimes(2);
+            expect(openings).toEqual([['/remote/a', 'w', true]]);
             expect(read('/remote/a')).toEqual('new');
           }
         );
+
+        test('does not open its target when the service is disabled while its source opens', async () => {
+          fillFs({ local: { a: file('new') }, remote: { a: file('old') } });
+          const release = holdSource();
+          const open = jest.spyOn(localFs, 'open');
+          let isActive = true;
+          const assertActive = () => {
+            if (!isActive) {
+              throw new Error('The service is not active');
+            }
+          };
+
+          const running = uploadTask(assertActive, false).run();
+          await new Promise(resolve => setImmediate(resolve));
+          isActive = false;
+          release();
+          await expect(running).rejects.toThrow('The service is not active');
+          expect(open).not.toHaveBeenCalled();
+          expect(read('/remote/a')).toEqual('old');
+        });
 
         test('does not open its target once the service is disabled', async () => {
           fillFs({ local: { a: file('new') }, remote: { a: file('old') } });

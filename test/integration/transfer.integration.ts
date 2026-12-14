@@ -429,6 +429,9 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
   });
 
+  // The error code of the server for a file that does not exist.
+  const GONE_CODE = server.config.protocol === 'sftp' ? 2 : 550;
+
   // Removes `rel` on the server when `fileSystem` starts its next read, as a
   // file deleted after the command listed it.
   function removeAtNextGet(fileSystem: any, rel: string) {
@@ -465,15 +468,237 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
 
     await ends(sync2Local(ctx('', syncing)));
 
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toBeTruthy();
-    // Over SFTP, the sync opens the local file before the server tells that
-    // the remote one is gone, and empties it (as in 2.2.0).
-    if (server.config.protocol === 'ftp') {
-      expect(localRead('gone.txt')).toBe('local old');
-    }
+    expect(errors).toEqual([expect.objectContaining({ code: GONE_CODE })]);
+    // The local file is opened only once the remote one is.
+    expect(localRead('gone.txt')).toBe('local old');
     await download(ctx('next.bin'));
     expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  // Runs `action` when `fileSystem` starts its next read, before it opens the
+  // file: a file deleted after the command listed it, a cancellation or the
+  // end of the service.
+  function beforeNextGet(fileSystem: any, action: () => void) {
+    const get = fileSystem.get;
+    fileSystem.get = function (...args) {
+      fileSystem.get = get;
+      action();
+      return get.apply(this, args);
+    };
+  }
+
+  // Each test changes only its own files: an existing target must keep its
+  // content when the source cannot be opened.
+  test.each([
+    ['', {}],
+    [' with filePerm', { filePerm: 644 }],
+    [' with useTempFile', { useTempFile: true }],
+  ] as [string, any][])(
+    'an upload%s whose local file is gone fails, and leaves the remote file as it is',
+    async (_, extra) => {
+      makeRemote('index.html', 'remote content');
+      const uploading = createService(extra);
+      const errors = transferErrors(uploading);
+      beforeNextGet(uploading.getLocalFileSystem(), () => fs.rmSync(localPath('index.html')));
+
+      const running = upload(ctx('index.html', uploading));
+      await ends(running);
+
+      await expect(running).rejects.toThrow(TransferIncompleteError);
+      expect(errors).toEqual([expect.objectContaining({ code: 'ENOENT' })]);
+      expect(remoteRead('index.html')).toBe('remote content');
+      expect(remoteExists('index.html.new')).toBe(false);
+    }
+  );
+
+  test('a download whose remote file is gone fails, and leaves the local file as it is', async () => {
+    writeLocal('r.txt', 'local old');
+    makeRemote('r.txt', 'remote new');
+    const errors = transferErrors(service);
+    removeAtNextGet(await service.getRemoteFileSystem(service.getConfig()), 'r.txt');
+
+    const running = download(ctx('r.txt'));
+    await ends(running);
+
+    await expect(running).rejects.toThrow(TransferIncompleteError);
+    expect(errors).toEqual([expect.objectContaining({ code: GONE_CODE })]);
+    expect(localRead('r.txt')).toBe('local old');
+  });
+
+  test('a sync to the remote whose local file is gone leaves the remote file, and deletes nothing', async () => {
+    makeRemote('index.html', 'remote old');
+    makeRemote('only-remote.txt', 'o');
+    writeLocal('index.html', 'local new', new Date('2024-01-01T00:00:00Z'));
+    const syncing = createService({ ignore: ['.vscode', 'sub'], syncOption: { delete: true } });
+    const errors = transferErrors(syncing);
+    beforeNextGet(syncing.getLocalFileSystem(), () => fs.rmSync(localPath('index.html')));
+
+    await ends(sync2Remote(ctx('', syncing)));
+
+    expect(errors).toEqual([expect.objectContaining({ code: 'ENOENT' })]);
+    expect(remoteRead('index.html')).toBe('remote old');
+    // The failed copy stops the planned deletion.
+    expect(remoteExists('only-remote.txt')).toBe(true);
+  });
+
+  // The names of the files that the library client of `remoteFs` is asked to
+  // write or read from now on: the next transfer goes through the same client.
+  function requestsOf(remoteFs: any, direction: 'upload' | 'download') {
+    const client = remoteFs.getClient().getFsClient();
+    const ftp = server.config.protocol === 'ftp';
+    const method = direction === 'upload' ? (ftp ? 'put' : 'open') : ftp ? 'get' : 'createReadStream';
+    const names: string[] = [];
+    const original = client[method];
+    client[method] = function (...args) {
+      args.filter(arg => typeof arg === 'string').forEach(arg => names.push(path.posix.basename(arg)));
+      return original.apply(this, args);
+    };
+    return () => {
+      delete client[method];
+      return names;
+    };
+  }
+
+  test('an upload cancelled as its local file opens leaves the remote file, and the next upload is whole', async () => {
+    makeRemote('index.html', 'remote content');
+    writeLocal('next.bin', crypto.randomBytes(MIB));
+    const remoteFs = await service.getRemoteFileSystem(service.getConfig());
+    const errors = transferErrors(service);
+    beforeNextGet(service.getLocalFileSystem(), () => service.cancelTransferTasks());
+
+    const running = upload(ctx('index.html'));
+    await ends(running);
+
+    await expect(running).rejects.toThrow(TransferIncompleteError);
+    expect(errors).toHaveLength(1);
+    expect(isCancellation(errors[0])).toBe(true);
+    expect(remoteRead('index.html')).toBe('remote content');
+    const requests = requestsOf(remoteFs, 'upload');
+    await ends(upload(ctx('next.bin')));
+    expect(remoteSha256('next.bin')).toBe(localSha256('next.bin'));
+    expect(requests()).toContain('next.bin');
+  });
+
+  test('a download cancelled as its remote file opens leaves the local file, and the next download is whole', async () => {
+    writeLocal('large.bin', 'local old');
+    // Large enough to fill the buffers of an FTP download that nobody reads.
+    makeRemote('large.bin', 8 * MIB);
+    makeRemote('next.bin', MIB);
+    const remoteFs = await service.getRemoteFileSystem(service.getConfig());
+    const errors = transferErrors(service);
+    beforeNextGet(remoteFs, () => service.cancelTransferTasks());
+
+    const running = download(ctx('large.bin'));
+    await ends(running);
+
+    await expect(running).rejects.toThrow(TransferIncompleteError);
+    expect(errors).toHaveLength(1);
+    expect(isCancellation(errors[0])).toBe(true);
+    expect(localRead('large.bin')).toBe('local old');
+    const requests = requestsOf(remoteFs, 'download');
+    await ends(download(ctx('next.bin')));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+    expect(requests()).toContain('next.bin');
+  });
+
+  // Another service keeps the connection open: only the service of the
+  // transfer ends.
+  test.each([
+    ['an upload', 'local'],
+    ['a download', 'remote'],
+  ])('%s whose service ends as its source opens leaves its target', async (_, sourceSide) => {
+    writeLocal('f.txt', 'local content');
+    makeRemote('f.txt', 'remote content');
+    const keeper = createService();
+    const kept = await keeper.getRemoteFileSystem(keeper.getConfig());
+    const ending = createService();
+    const remoteFs = await ending.getRemoteFileSystem(ending.getConfig());
+    expect(remoteFs).toBe(kept);
+    const sourceFs = sourceSide === 'local' ? ending.getLocalFileSystem() : remoteFs;
+    beforeNextGet(sourceFs, () => ending.dispose());
+
+    const running = (sourceSide === 'local' ? upload : download)(ctx('f.txt', ending));
+    await ends(running);
+
+    await expect(running).rejects.toThrow(/not active/i);
+    expect(remoteRead('f.txt')).toBe('remote content');
+    expect(localRead('f.txt')).toBe('local content');
+  });
+
+  // The source fails once PASV is sent, before its answer: the abort then waits
+  // at the head of the queue, and the library ends the upload without sending
+  // STOR and without an error.
+  (name === 'ftp' ? describe.each : describe.skip.each)([
+    ['', {}],
+    [' with useTempFile', { useTempFile: true }],
+  ] as [string, any][])('an upload%s whose local file fails while the data connection opens', (_, extra) => {
+    test('fails with the error of the file, and leaves the remote file as it is', async () => {
+      makeRemote('index.html', 'remote content');
+      writeLocal('next.bin', crypto.randomBytes(MIB));
+      const uploading = createService(extra);
+      const remoteFs: any = await uploading.getRemoteFileSystem(uploading.getConfig());
+      const client = remoteFs.ftp;
+      const errors = transferErrors(uploading);
+      const injected = new Error('injected read failure');
+      // The order in which the commands are submitted to the client.
+      const submitted: string[] = [];
+      client._send = function (cmd, ...rest) {
+        if (cmd !== undefined) {
+          submitted.push(cmd);
+        }
+        return Object.getPrototypeOf(client)._send.call(this, cmd, ...rest);
+      };
+      // The library asks for the data connection of the upload at once.
+      client.put = function (source, ...putArgs) {
+        delete client.put;
+        client._pasv = function (...pasvArgs) {
+          delete client._pasv;
+          const sending = Object.getPrototypeOf(client)._pasv.apply(this, pasvArgs);
+          source.destroy(injected);
+          return sending;
+        };
+        return Object.getPrototypeOf(client).put.call(this, source, ...putArgs);
+      };
+
+      try {
+        const running = upload(ctx('index.html', uploading));
+        await ends(running);
+
+        await expect(running).rejects.toThrow(TransferIncompleteError);
+        expect(errors).toEqual([injected]);
+        expect(submitted).toContain('PASV');
+        expect(submitted.filter(cmd => cmd.startsWith('STOR'))).toEqual([]);
+        expect(remoteRead('index.html')).toBe('remote content');
+        expect(remoteExists('index.html.new')).toBe(false);
+      } finally {
+        delete client._send;
+        delete client._pasv;
+        delete client.put;
+      }
+      expect(await uploading.getRemoteFileSystem(uploading.getConfig())).toBe(remoteFs);
+      await ends(upload(ctx('next.bin', uploading)));
+      expect(remoteSha256('next.bin')).toBe(localSha256('next.bin'));
+    });
+  });
+
+  // An SFTP upload keeps the mode of the file that it replaces.
+  (name === 'sftp' ? test.each : test.skip.each)([
+    ['', {}],
+    [' with useTempFile', { useTempFile: true }],
+  ] as [string, any][])('an upload%s over a file of mode 0640 keeps its mode, and takes the local date', async (_, extra) => {
+    const date = new Date('2024-01-01T00:00:00Z');
+    makeRemote('index.html', 'remote content');
+    sh(`chmod 640 ${remote('index.html')}`);
+    writeLocal('index.html', 'local new', date);
+    const uploading = createService(extra);
+
+    const running = upload(ctx('index.html', uploading));
+    await ends(running);
+
+    await expect(running).resolves.toBeUndefined();
+    expect(remoteRead('index.html')).toBe('local new');
+    expect(sh(`stat -c '%a %Y' ${remote('index.html')}`).trim()).toBe(`640 ${date.getTime() / 1000}`);
+    expect(remoteExists('index.html.new')).toBe(false);
   });
 
   test('a failed download leaves the connection usable', async () => {
