@@ -54,11 +54,17 @@ function createContext(ignore?: (fsPath: string) => boolean) {
     fileService: {
       getRemoteFileSystem: async () => remoteFs,
       getLocalFileSystem: () => localFs,
-      createTransferScheduler: () => {
+      createTransferScheduler: (_concurrency, onTaskDone) => {
         const tasks: TransferTask[] = [];
         return {
           add: (task: TransferTask) => tasks.push(task),
-          run: () => Promise.all(tasks.map(task => task.run())),
+          run: () =>
+            Promise.all(
+              tasks.map(async task => {
+                await task.run();
+                onTaskDone(null, task);
+              })
+            ),
         };
       },
     },

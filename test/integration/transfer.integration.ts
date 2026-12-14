@@ -46,6 +46,7 @@ import { releaseRemoteFs } from '../../src/core/remoteFs';
 import upath from '../../src/core/upath';
 import { ERROR_MSG_STREAM_INTERRUPT } from '../../src/core/fs/fileSystem';
 import { upload, uploadFile, download, sync2Remote, sync2Local } from '../../src/fileHandlers/transfer';
+import { TransferIncompleteError } from '../../src/helper';
 
 const { PASSWORD, SERVERS, inServer } = require('./servers');
 
@@ -332,7 +333,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     makeRemote('next.bin', 1 * MIB);
     const cancelling = cancelOnceWriting(service, new Set(fs.readdirSync(local)));
 
-    await download(ctx('large.bin'));
+    await expect(download(ctx('large.bin'))).rejects.toThrow(TransferIncompleteError);
 
     expect(await cancelling).toBe(true);
     expect(fs.statSync(localPath('large.bin')).size).toBeLessThan(64 * MIB);
@@ -485,10 +486,45 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     service.afterTransfer(error => error && errors.push(error.message));
 
     await expect(download(ctx('missing.txt'))).rejects.toThrow();
-    await download(ctx('blocked.bin'));
+    await expect(download(ctx('blocked.bin'))).rejects.toThrow(TransferIncompleteError);
     expect(errors).toEqual([expect.stringMatching(/EISDIR/)]);
     expect(localRead('blocked.bin/keep.txt')).toBe('keep');
 
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  test('an upload whose remote target cannot be written fails, and the connection uploads the next file', async () => {
+    sh(`mkdir -p ${remote('index.html')} && printf keep > ${remote('index.html/keep')}`);
+    writeLocal('next.bin', crypto.randomBytes(MIB));
+    const remoteFs = await service.getRemoteFileSystem(service.getConfig());
+    const errors = transferErrors(service);
+
+    const failing = upload(ctx('index.html'));
+    await expect(failing).rejects.toThrow(TransferIncompleteError);
+    await expect(failing).rejects.toThrow('1 of 1 file(s) not transferred');
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(Error);
+    expect(remoteRead('index.html/keep')).toBe('keep');
+    expect(await service.getRemoteFileSystem(service.getConfig())).toBe(remoteFs);
+    await upload(ctx('next.bin'));
+    expect(remoteSha256('next.bin')).toBe(localSha256('next.bin'));
+  });
+
+  test('a download whose local target cannot be written fails, and the connection downloads the next file', async () => {
+    makeRemote('blocked.bin', MIB);
+    makeRemote('next.bin', MIB);
+    fs.mkdirSync(localPath('blocked.bin'));
+    const remoteFs = await service.getRemoteFileSystem(service.getConfig());
+    const errors = transferErrors(service);
+
+    const failing = download(ctx('blocked.bin'));
+    await expect(failing).rejects.toThrow(TransferIncompleteError);
+    await expect(failing).rejects.toThrow('1 of 1 file(s) not transferred');
+
+    expect(errors).toEqual([expect.objectContaining({ message: expect.stringMatching(/EISDIR/) })]);
+    expect(await service.getRemoteFileSystem(service.getConfig())).toBe(remoteFs);
     await download(ctx('next.bin'));
     expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
   });

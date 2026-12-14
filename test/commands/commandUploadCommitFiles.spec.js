@@ -360,6 +360,30 @@ describe('Upload Commit Files', () => {
     );
   });
 
+  test('lists the failed files apart from the uploaded ones', async () => {
+    repo.changes += rawRecord('000000', '100644', 'A', 'missing.js');
+    uploadFile.mockImplementation(async target => {
+      if (target.fsPath === inRoot('src/a.js')) {
+        throw new Error('Permission denied');
+      }
+    });
+
+    await command.handleCommand(HASH);
+
+    const logged = logger.log.mock.calls.map(([line]) => line);
+    expect(logged).toEqual([
+      '',
+      '------ Upload Commit Files Result (aaaaaaa Fix the header) ------',
+      'UPLOAD:',
+      inRoot('b.js'),
+      '',
+      'FAILED:',
+      [`read from commit ${inRoot('missing.js')}`, `upload ${inRoot('src/a.js')}`].join('\n'),
+      '',
+    ]);
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+  });
+
   test('reports a git error', async () => {
     execFile.mockImplementation((gitPath, args, options, callback) => {
       callback(new Error('Command failed'), Buffer.from(''), Buffer.from('fatal: bad revision\n'));

@@ -3,6 +3,7 @@ import { FileService, FileStats, FileSystem, RemoteFileSystem } from '../../core
 import { InactiveServiceError } from '../../core/fileService';
 import { assertNotConfigFile } from '../../core/configFile';
 import logger from '../../logger';
+import { TransferIncompleteError } from '../../helper';
 import { refreshRemoteExplorer } from '../shared';
 import createFileHandler, { FileHandlerContext, handleCtxFromUri } from '../createFileHandler';
 import { transfer, isFileModified, TransferOption, TransferDirection } from './transfer';
@@ -50,7 +51,18 @@ function createTransferHandle(direction: TransferDirection) {
     const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
     const localFs = this.fileService.getLocalFileSystem();
     const { localFsPath, remoteFsPath } = this.target;
-    const scheduler = this.fileService.createTransferScheduler(this.config.concurrency);
+    // A task that fails, is cancelled or never runs (the queue is emptied when
+    // the user cancels) is not transferred.
+    let total = 0;
+    let succeeded = 0;
+    const scheduler = this.fileService.createTransferScheduler(
+      this.config.concurrency,
+      (err, task) => {
+        if (!err && !task.isCancelled()) {
+          succeeded += 1;
+        }
+      }
+    );
     const changes = createChangeTracker(
       this.fileService,
       direction === TransferDirection.REMOTE_TO_LOCAL ? localFs : remoteFs
@@ -93,9 +105,15 @@ function createTransferHandle(direction: TransferDirection) {
       };
     }
     // todo: abort at here. we should stop collect task
-    await transfer(transferConfig, t => scheduler.add(t));
+    await transfer(transferConfig, t => {
+      total += 1;
+      scheduler.add(t);
+    });
     await scheduler.run();
     await changes.finish();
+    if (succeeded < total) {
+      throw new TransferIncompleteError(total - succeeded, total);
+    }
   };
 }
 

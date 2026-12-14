@@ -8,6 +8,7 @@ import {
   configFileError,
 } from '../core/configFile';
 import logger from '../logger';
+import { TransferIncompleteError } from '../helper';
 import { getFileService } from '../modules/serviceManager';
 
 interface FileHandlerConfig {
@@ -126,8 +127,17 @@ export default function createFileHandler<T>(
     logger.trace(`handle ${handlerOption.name} for`, target.localFsPath);
 
     app.sftpBarItem.startSpinner();
+    // The other files of an incomplete transfer may have been transferred.
+    let incomplete: TransferIncompleteError | undefined;
     try {
-      await handlerOption.handle.call(handleCtx, invokeOption);
+      try {
+        await handlerOption.handle.call(handleCtx, invokeOption);
+      } catch (error) {
+        if (!(error instanceof TransferIncompleteError)) {
+          throw error;
+        }
+        incomplete = error;
+      }
     // } catch (error) {
     //   reportError(error, `when ${handlerOption.name} ${target.localFsPath}`);
     //   Object.defineProperty(error, 'reported', {
@@ -141,6 +151,9 @@ export default function createFileHandler<T>(
     }
     if (handlerOption.afterHandle) {
       handlerOption.afterHandle.call(handleCtx);
+    }
+    if (incomplete) {
+      throw incomplete;
     }
   }
 
