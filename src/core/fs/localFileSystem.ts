@@ -89,6 +89,10 @@ export default class LocalFileSystem extends FileSystem {
       if (option && option.fd && typeof option.fd !== 'number') {
         return reject(new Error('fd is not a number'));
       }
+      const failure = FileSystem.refuseFailedSource(input);
+      if (failure) {
+        return reject(failure);
+      }
 
       const writer = fs.createWriteStream(path, option as any);
       writer.once('error', reject).once('finish', resolve); // transffered

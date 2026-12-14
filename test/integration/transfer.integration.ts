@@ -44,6 +44,7 @@ import { Readable } from 'stream';
 import { FileService } from '../../src/core';
 import { releaseRemoteFs } from '../../src/core/remoteFs';
 import upath from '../../src/core/upath';
+import { ERROR_MSG_STREAM_INTERRUPT } from '../../src/core/fs/fileSystem';
 import { upload, uploadFile, download, sync2Remote, sync2Local } from '../../src/fileHandlers/transfer';
 
 const { PASSWORD, SERVERS, inServer } = require('./servers');
@@ -358,6 +359,120 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     expect(fs.readdirSync(local).sort()).toEqual([...known].sort());
     await sync2Remote(ctx('', syncing), { bothDiretions: true });
     expect(localSha256('large.bin')).toBe(remoteSha256('large.bin'));
+  });
+
+  // Fails when `running` does not end in time, instead of waiting for the
+  // timeout of the test.
+  async function ends(running: Promise<unknown>, ms = 20000) {
+    let timer;
+    const late = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`The command did not end within ${ms} ms`)), ms); // DevSkim: ignore DS172411
+    });
+    try {
+      await Promise.race([running.catch(() => undefined), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // The errors of the transfers of `fileService`, or `null` for a success.
+  function transferErrors(fileService: FileService) {
+    const errors: (Error | null)[] = [];
+    fileService.afterTransfer(error => errors.push(error));
+    return errors;
+  }
+
+  const isCancellation = (error: any) => error && error.code === ERROR_MSG_STREAM_INTERRUPT;
+
+  // Cancels the transfers of `fileService` when `fileSystem` starts its next
+  // write, before it reads the source.
+  function cancelAtNextPut(fileSystem: any, fileService: FileService) {
+    const put = fileSystem.put;
+    fileSystem.put = function (...args) {
+      fileSystem.put = put;
+      fileService.cancelTransferTasks();
+      return put.apply(this, args);
+    };
+  }
+
+  test('an upload cancelled as it starts to write ends, and the next upload is whole', async () => {
+    // Over FTP, the writer is the first to change the remote file.
+    makeRemote('index.html', 'remote content');
+    const before = remoteSha256('index.html');
+    writeLocal('next.bin', crypto.randomBytes(MIB));
+    const errors = transferErrors(service);
+    cancelAtNextPut(await service.getRemoteFileSystem(service.getConfig()), service);
+
+    await ends(upload(ctx('index.html')));
+
+    expect(errors).toHaveLength(1);
+    expect(isCancellation(errors[0])).toBe(true);
+    if (server.config.protocol === 'ftp') {
+      expect(remoteSha256('index.html')).toBe(before);
+    }
+    await upload(ctx('next.bin'));
+    expect(remoteSha256('next.bin')).toBe(localSha256('next.bin'));
+  });
+
+  test('a download cancelled as it starts to write ends, and the next download is whole', async () => {
+    makeRemote('r.txt', 'remote');
+    makeRemote('next.bin', MIB);
+    const errors = transferErrors(service);
+    cancelAtNextPut(service.getLocalFileSystem(), service);
+
+    await ends(download(ctx('r.txt')));
+
+    expect(errors).toHaveLength(1);
+    expect(isCancellation(errors[0])).toBe(true);
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  // Removes `rel` on the server when `fileSystem` starts its next read, as a
+  // file deleted after the command listed it.
+  function removeAtNextGet(fileSystem: any, rel: string) {
+    const get = fileSystem.get;
+    fileSystem.get = function (...args) {
+      fileSystem.get = get;
+      sh(`rm -f ${remote(rel)}`);
+      return get.apply(this, args);
+    };
+  }
+
+  test('a download whose remote file is gone ends with its error, and the next download is whole', async () => {
+    makeRemote('gone.txt', 'remote');
+    makeRemote('next.bin', MIB);
+    const errors = transferErrors(service);
+    removeAtNextGet(await service.getRemoteFileSystem(service.getConfig()), 'gone.txt');
+
+    await ends(download(ctx('gone.txt')));
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeTruthy();
+    expect(isCancellation(errors[0])).toBeFalsy();
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  test('a sync whose remote file is gone ends with its error, and the next download is whole', async () => {
+    writeLocal('gone.txt', 'local old', new Date('2019-01-01T00:00:00Z'));
+    makeRemote('gone.txt', 'remote new');
+    makeRemote('next.bin', MIB);
+    const syncing = createService({ ignore: ['.vscode', 'index.html', 'sub', 'next.bin'] });
+    const errors = transferErrors(syncing);
+    removeAtNextGet(await syncing.getRemoteFileSystem(syncing.getConfig()), 'gone.txt');
+
+    await ends(sync2Local(ctx('', syncing)));
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeTruthy();
+    // Over SFTP, the sync opens the local file before the server tells that
+    // the remote one is gone, and empties it (as in 2.2.0).
+    if (server.config.protocol === 'ftp') {
+      expect(localRead('gone.txt')).toBe('local old');
+    }
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
   });
 
   test('a failed download leaves the connection usable', async () => {
