@@ -292,21 +292,12 @@ export default class FTPFileSystem extends RemoteFileSystem {
     let relay: PassThrough | undefined;
     let leaveQueue: ((error: Error) => void) | undefined;
     let isEnded = false;
-    // The server accepted the STOR of this upload (150) and has not answered
-    // it yet: the STOR is the current request.
-    let isAccepted = false;
-    let isAborted = false;
-    // An ABOR stops this upload only while the request that the client sends
-    // or waits for is its own: its data connection is prepared (the ABOR then
-    // keeps its STOR from being sent), or its STOR is accepted (the ABOR stops
-    // a server that no longer reads the data, or that does not answer).
-    // Before, another transfer can still hold the connection.
+    // The upload in the client: an ABOR stops it, and only it.
+    let transfer: unknown;
+    // The ABOR stops a server that no longer reads the data, or that does not
+    // answer.
     const abort = () => {
-      if (isAborted) {
-        return;
-      }
-      isAborted = true;
-      this.ftp.abort(abortErr => {
+      this.ftp.abortTransfer(transfer, abortErr => {
         if (abortErr) {
           logger.error(abortErr, 'fail to abort');
         }
@@ -328,7 +319,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
       // The end of the relay ends the STOR with what was sent.
       input.unpipe(relay);
       relay.end();
-      if (isAccepted || this.ftp.isPreparingData()) {
+      if (transfer) {
         abort();
       }
     };
@@ -349,16 +340,14 @@ export default class FTPFileSystem extends RemoteFileSystem {
         throw failure;
       }
       relay = new PassThrough();
-      // The library reads the relay once the server accepted the STOR.
-      relay.once('resume', () => {
-        isAccepted = true;
-        if (failure) {
-          abort();
-        }
-      });
       input.pipe(relay);
       return relay;
-    }, path);
+    }, path, started => {
+      transfer = started;
+      if (failure) {
+        abort();
+      }
+    });
     // A failed upload does not wait for the connection.
     storing.catch(() => undefined);
 
@@ -557,17 +546,23 @@ export default class FTPFileSystem extends RemoteFileSystem {
     return this.queue.add(task);
   }
 
-  // `source` gives the content once the connection is free.
-  private async atomicPut(source: () => Readable, path: string): Promise<void> {
+  // `source` gives the content once the connection is free. `started` gets
+  // the upload in the client.
+  private async atomicPut(
+    source: () => Readable,
+    path: string,
+    started: (transfer: unknown) => void
+  ): Promise<void> {
     const task = () =>
       new Promise<void>((resolve, reject) => {
-        this.ftp.put(source(), path, err => {
+        const transfer = this.ftp.put(source(), path, err => {
           if (err) {
             return reject(err);
           }
 
           resolve();
         });
+        started(transfer);
       });
 
     return this.queue.add(task);

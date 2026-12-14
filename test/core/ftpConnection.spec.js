@@ -15,6 +15,9 @@ const mockServer = {
     this.isListingLong = false;
     // Whether the answer to a STOR whose data arrived waits for the test.
     this.isStoreAnswerHeld = false;
+    // Whether the server accepts a STOR (150) only when the test releases it.
+    // The commands sent meanwhile wait behind it, as on a real server.
+    this.isStoreAcceptHeld = false;
     // An answer to PASV, instead of the address of a data connection.
     this.pasvReply = undefined;
     // A refusal of STOR, which leaves its data connection open.
@@ -147,14 +150,21 @@ mockServer.receive = function (socket, text) {
     } else if (command === 'RETR') {
       this.retrieve();
     } else if (command === 'ABOR') {
-      if (this.transfer) {
-        this.transfer = undefined;
-        this.data.destroy();
-        this.reply('426 Transfer aborted');
-        this.reply('226 ABOR done');
+      const abort = () => {
+        if (this.transfer) {
+          this.transfer = undefined;
+          this.data.destroy();
+          this.reply('426 Transfer aborted');
+          this.reply('226 ABOR done');
+        } else {
+          const reply = this.idleAbortReply;
+          this.later(() => this.reply(reply));
+        }
+      };
+      if (this.isStoreAcceptHeld && this.held.length) {
+        this.held.push(abort);
       } else {
-        const reply = this.idleAbortReply;
-        this.later(() => this.reply(reply));
+        abort();
       }
     }
   }
@@ -199,6 +209,14 @@ mockServer.store = function () {
     this.reply(this.storRefusal);
     return;
   }
+  if (this.isStoreAcceptHeld) {
+    this.held.push(() => this.accept150(data));
+    return;
+  }
+  this.accept150(data);
+};
+
+mockServer.accept150 = function (data) {
   this.reply('150 Ok to send data');
   this.transfer = 'STOR';
   data.on('finish', () => {
@@ -491,7 +509,63 @@ describe('a cancelled FTP upload', () => {
     expect(await names(ftp, '/b')).toEqual(['a.txt']);
   });
 
-  test('while a download still holds the connection, does not stop it, and is stopped once accepted', async () => {
+  test('while its data socket connects, sends no STOR, and the next command runs', async () => {
+    mockServer.isHolding = true;
+    const { ftp, source, uploading } = await upload();
+    await until(() => mockServer.held.length > 0);
+    // The server answers the PASV; the data connection waits.
+    mockServer.held.shift()();
+    await until(() => mockServer.held.length > 0);
+
+    FileSystem.abortReadableStream(source);
+    mockServer.release();
+
+    expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+    expect(mockServer.commands).not.toContain('STOR');
+    expect(aborts()).toBe(1);
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+  });
+
+  test('whose data connection failed, sends no ABOR besides the one of the library', async () => {
+    mockServer.isHolding = true;
+    mockServer.canConnectData = false;
+    const { ftp, source, uploading } = await upload();
+    await until(() => mockServer.held.length > 0);
+    mockServer.held.shift()();
+    await until(() => mockServer.held.length > 0);
+    // The data connection fails: the library sends an ABOR, whose answer
+    // waits.
+    mockServer.held.shift()();
+    await until(() => mockServer.commands.includes('ABOR'));
+
+    FileSystem.abortReadableStream(source);
+    mockServer.release();
+
+    expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+    expect(aborts()).toBe(1);
+    mockServer.canConnectData = true;
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+  });
+
+  test('cancelled when its STOR is answered, sends no ABOR', async () => {
+    const ftp = await connect({ passive: true });
+    mockServer.storRefusal = '451 Refused';
+    let transfer;
+    const storing = call(cb => {
+      transfer = ftp.put(new Readable({ read() {} }), '/remote/file', err => {
+        // The STOR is still the current request.
+        ftp.abortTransfer(transfer, () => undefined);
+        cb(err);
+      });
+    });
+
+    expect((await settles(storing)).error.message).toBe('Refused');
+    mockServer.storRefusal = undefined;
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+    expect(aborts()).toBe(0);
+  });
+
+  test('while a download still holds the connection, does not stop it, and sends no STOR', async () => {
     const client = await open({ passive: true });
     const ftpFs = new FTPFileSystem(upath, { client });
     const downloaded = (await settles(ftpFs.get('/remote/download'))).toArray();
@@ -510,8 +584,48 @@ describe('a cancelled FTP upload', () => {
 
     expect(Buffer.concat(await settles(downloaded)).toString()).toBe('first last');
     expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
-    expect(mockServer.commands.slice(-2)).toEqual(['STOR', 'ABOR']);
+    // The ABOR waits for the PASV of the upload, then keeps its STOR from
+    // being sent.
+    expect(mockServer.commands.slice(-2)).toEqual(['PASV', 'ABOR']);
+    expect(mockServer.commands).not.toContain('STOR');
     expect(await names(client.getFsClient(), '/b')).toEqual(['a.txt']);
+  });
+
+  test('while its STOR waits for the answer of the server, is stopped by an ABOR, and the next command runs', async () => {
+    mockServer.isStoreAcceptHeld = true;
+    const { ftp, source, uploading } = await upload();
+    await until(() => mockServer.commands.includes('STOR'));
+
+    FileSystem.abortReadableStream(source);
+    await until(() => mockServer.commands.includes('ABOR'));
+    mockServer.release();
+
+    expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+    expect(aborts()).toBe(1);
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+  });
+
+  test('once its STOR is answered, sends no ABOR that would stop the next command', async () => {
+    const ftp = await connect({ passive: true });
+    mockServer.storRefusal = '451 Refused';
+    let transfer;
+    const storing = call(cb => {
+      transfer = ftp.put(new Readable({ read() {} }), '/remote/file', cb);
+    });
+    expect((await settles(storing)).error.message).toBe('Refused');
+    mockServer.storRefusal = undefined;
+    mockServer.isHolding = true;
+    const listing = call(cb => ftp.list('/b', cb));
+    await until(() => mockServer.commands.filter(command => command === 'PASV').length === 2);
+
+    // A late cancellation, while the PASV of the listing waits.
+    ftp.abortTransfer(transfer, () => undefined);
+    mockServer.release();
+
+    const { error, value } = await settles(listing);
+    expect(error).toBeUndefined();
+    expect(value.map(entry => entry.name)).toEqual(['a.txt']);
+    expect(aborts()).toBe(0);
   });
 
   test('while it sends, is stopped by an ABOR answered after the upload, and the next command runs', async () => {

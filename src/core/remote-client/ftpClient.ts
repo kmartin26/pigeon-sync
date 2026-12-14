@@ -4,7 +4,8 @@ import RemoteClient, { ConnectOption } from './remoteClient';
 Client.prototype._send = function(cmd: string, cb: (err: Error) => void, promote: boolean) {
   clearTimeout(this._keepalive);
   if (cmd !== undefined) {
-    const request = { cmd: cmd, cb: cb, isSent: false };
+    // `owner` is the upload that sends this request, if any.
+    const request = { cmd: cmd, cb: cb, isSent: false, owner: this._owner };
     if (promote) this._queue.unshift(request);
     else this._queue.push(request);
 
@@ -32,12 +33,17 @@ Client.prototype._send = function(cmd: string, cb: (err: Error) => void, promote
   // until the connection is made, even when another answer frees the queue.
   var isAbortWaiting = this._isPreparingData && queueLen && this._queue[0].cmd === 'ABOR';
   if (!this._curReq && queueLen && !isAbortWaiting && this._socket && this._socket.readable) {
-    this._curReq = this._queue.shift();
-    if (!this._curReq.isSent) {
-      if (this._curReq.cmd === 'ABOR' && this._pasvSocket) this._pasvSocket.aborting = true;
-      this._debug && this._debug('[connection] > ' + this._curReq.cmd);
-      this._socket.write(this._curReq.cmd + '\r\n');
+    const current = (this._curReq = this._queue.shift());
+    if (current.cmd === 'PASV') this._pasvOwner = current.owner;
+    if (!current.isSent) {
+      if (current.cmd === 'ABOR' && this._pasvSocket) this._pasvSocket.aborting = true;
+      this._debug && this._debug('[connection] > ' + current.cmd);
+      this._socket.write(current.cmd + '\r\n');
     }
+    // An upload cancelled while it waited is stopped once its own request is
+    // sent. The answer may already have come while the request was written.
+    const owner = current.owner;
+    if (owner && owner.isAbortWanted && !owner.isDone && this._owns(owner)) this._abortOwned(owner);
   } else if (!this._curReq && !queueLen && this._ending) this._reset();
 };
 
@@ -61,10 +67,18 @@ Client.prototype._pasv = function(cb: (err?: Error, sock?: any) => void) {
 const pasvConnect = Client.prototype._pasvConnect;
 Client.prototype._pasvConnect = function(ip: string, port: number, cb: (err?: Error, sock?: any) => void) {
   this._isPreparingData = true;
+  const owner = this._pasvOwner;
   return pasvConnect.call(this, ip, port, (err?: Error, sock?: any) => {
     this._isPreparingData = false;
     const current = this._curReq;
-    cb(err, sock);
+    // The STOR that follows belongs to the upload of this PASV.
+    const before = this._owner;
+    this._owner = owner;
+    try {
+      cb(err, sock);
+    } finally {
+      this._owner = before;
+    }
     // After a failure, the library may try another address: it then forgets
     // the current request (a keepalive NOOP or a command sent meanwhile),
     // whose answer would reach the next one.
@@ -72,11 +86,52 @@ Client.prototype._pasvConnect = function(ip: string, port: number, cb: (err?: Er
   });
 };
 
-// The client prepares a data connection: its PASV waits for the answer, or
-// the data socket connects. An ABOR sent now keeps the command that waits for
-// this connection from being sent.
-Client.prototype.isPreparingData = function(): boolean {
-  return Boolean(this._isPreparingData || (this._curReq && this._curReq.cmd === 'PASV'));
+// Each upload tags the requests it sends (its PASV, then its STOR), so that
+// `abortTransfer` stops this upload and never another command.
+const put = Client.prototype.put;
+Client.prototype.put = function(input: any, path: string, zcomp: any, cb?: (err?: Error) => void) {
+  if (typeof zcomp === 'function') {
+    cb = zcomp;
+    zcomp = false;
+  }
+  const transfer = { isDone: false, isAbortWanted: false, isAbortSent: false, onAbort: undefined };
+  const before = this._owner;
+  this._owner = transfer;
+  try {
+    put.call(this, input, path, zcomp, (err?: Error) => {
+      transfer.isDone = true;
+      if (cb) cb(err);
+    });
+  } finally {
+    this._owner = before;
+  }
+  return transfer;
+};
+
+// The request that the client sends or waits for is one of this upload: its
+// PASV, its data connection, or its STOR.
+Client.prototype._owns = function(transfer: any): boolean {
+  if (this._isPreparingData) return this._pasvOwner === transfer;
+  const current = this._curReq;
+  return Boolean(current && current.owner === transfer && current.cmd !== 'ABOR');
+};
+
+Client.prototype._abortOwned = function(transfer: any) {
+  transfer.isAbortWanted = false;
+  transfer.isAbortSent = true;
+  this.abort(transfer.onAbort || (() => undefined));
+};
+
+// Stops an upload with an ABOR only while the client sends or waits for one
+// of its requests: while its data connection is prepared, the ABOR keeps its
+// STOR from being sent; once its STOR is sent, the ABOR stops it. Before, the
+// ABOR waits until the PASV of the upload is sent. After the upload ends, no
+// ABOR is sent: it would reach another command.
+Client.prototype.abortTransfer = function(transfer: any, cb: (err?: Error) => void) {
+  if (transfer.isDone || transfer.isAbortSent || transfer.isAbortWanted) return;
+  transfer.onAbort = cb;
+  if (this._owns(transfer)) this._abortOwned(transfer);
+  else transfer.isAbortWanted = true;
 };
 
 Client.prototype.setLastMod = function(path: string, date: Date, cb) {
