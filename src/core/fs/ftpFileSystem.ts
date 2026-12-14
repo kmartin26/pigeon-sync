@@ -287,6 +287,11 @@ export default class FTPFileSystem extends RemoteFileSystem {
       input.destroy();
       throw inputError || error;
     }
+    // The library ends without an error a command that the abort stopped before
+    // it sent anything: the file was not written.
+    if (inputError) {
+      throw inputError;
+    }
   }
 
   readlink(path: string): Promise<string> {

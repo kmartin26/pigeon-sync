@@ -44,7 +44,10 @@ beforeEach(() => {
         Object.assign(new EventEmitter(), {
           createReadStream: keyPath => {
             remoteReads.push(keyPath);
-            return Readable.from([Buffer.from(privateKey)]);
+            // The read stream of ssh2 tells when the remote file is open.
+            const stream = Readable.from([Buffer.from(privateKey)]);
+            process.nextTick(() => stream.emit('open', Buffer.from('h')));
+            return stream;
           },
         })
       )

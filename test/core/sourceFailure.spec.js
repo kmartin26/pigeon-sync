@@ -69,6 +69,17 @@ function sftpFsWithout(missing) {
   return createFs(SFTPFileSystem, sftp);
 }
 
+// An SFTP file system whose server opens `/remote/file` but fails to read it,
+// after the caller got the stream: the read streams are those of ssh2.
+function sftpFsFailingRead() {
+  const sftp = Object.create(SFTP.prototype);
+  sftp.server = false;
+  sftp.open = (path, flags, mode, cb) => setImmediate(() => cb(null, Buffer.from('h')));
+  sftp.read = (handle, buffer, offset, length, position, cb) => setImmediate(() => cb(new Error('Failure')));
+  sftp.close = (handle, cb) => setImmediate(() => cb(null));
+  return createFs(SFTPFileSystem, sftp);
+}
+
 // The content of an FTP download, as the extension gets it.
 async function ftpDownload() {
   const download = new PassThrough();
@@ -170,14 +181,14 @@ describe('the local put', () => {
     expect(download.destroyed).toBe(true);
   });
 
-  test('refuses an SFTP download whose file is gone, with the error of the server', async () => {
-    const stream = await sftpFsWithout('/remote/file').get('/remote/file');
+  test('refuses an SFTP download whose read failed before the writer starts, with the error of the server', async () => {
+    const stream = await sftpFsFailingRead().get('/remote/file');
     // The server answers before the writer starts.
     await turns(2);
     expect(stream.destroyed).toBe(true);
 
     const localFs = new LocalFileSystem(upath);
-    await expect(localFs.put(stream, '/local/file')).rejects.toThrow('No such file');
+    await expect(localFs.put(stream, '/local/file')).rejects.toThrow('Failure');
     expect(fs.existsSync('/local/file')).toBe(false);
     // A later error still reaches the listeners of the stream.
     const later = jest.fn();
@@ -186,11 +197,15 @@ describe('the local put', () => {
     expect(later).toHaveBeenCalledWith(new Error('later'));
   });
 
-  test('gets an SFTP download whose error reaches the writer that listens', async () => {
-    const stream = await sftpFsWithout('/remote/file').get('/remote/file');
+  test('does not get an SFTP download whose file is gone, with the error of the server', async () => {
+    await expect(sftpFsWithout('/remote/file').get('/remote/file')).rejects.toThrow('No such file');
+  });
+
+  test('gets an SFTP download whose read error reaches the writer that listens', async () => {
+    const stream = await sftpFsFailingRead().get('/remote/file');
     const localFs = new LocalFileSystem(upath);
     // The writer listens before the server answers.
-    await expect(localFs.put(stream, '/local/file')).rejects.toThrow('No such file');
+    await expect(localFs.put(stream, '/local/file')).rejects.toThrow('Failure');
   });
 
   test('writes a healthy source as before', async () => {

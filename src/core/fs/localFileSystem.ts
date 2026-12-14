@@ -60,12 +60,24 @@ export default class LocalFileSystem extends FileSystem {
     return fse.futimes(fd, atime, mtime);
   }
 
+  // Resolves once the file is open: a file that cannot be opened rejects, so a
+  // transfer does not touch its target.
   get(path, option?): Promise<fs.ReadStream> {
     return new Promise((resolve, reject) => {
       try {
         const stream = fs.createReadStream(path, option);
-        stream.once('error', reject);
-        resolve(stream);
+        // Keeps the first error for the writer, and takes the next ones when
+        // nothing reads the stream.
+        stream.on('error', error => {
+          FileSystem.recordSourceFailure(stream, error);
+          reject(error);
+        });
+        // A file that is already open emits no `open`.
+        if (option && option.fd !== undefined && option.fd !== null) {
+          resolve(stream);
+          return;
+        }
+        stream.once('open', () => resolve(stream));
       } catch (err) {
         reject(err);
       }

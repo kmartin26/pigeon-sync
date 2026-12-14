@@ -180,18 +180,29 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     })
   }
 
-  get(path, option?: FileOption): Promise<Readable> {
+  // Resolves once the remote file is open: a file that cannot be opened
+  // rejects, so a transfer does not touch its target.
+  get(path, option?: FileOption & { handle?: Buffer }): Promise<Readable> {
     return new Promise((resolve, reject) => {
       // const opt = { ...option, autoDestroy: false };
       try {
         // const stream = this.sftp.createReadStream(path, opt);
         const stream = this.sftp.createReadStream(path, option);
         // ssh2 emits an error before it closes the stream: when it comes
-        // before a reader listens (a file that is gone), it would be thrown
-        // and the stream left open. Keep it for the writer. A later error
-        // reaches the reader as before.
-        stream.once('error', error => FileSystem.recordSourceFailure(stream, error));
-        resolve(stream);
+        // before a reader listens (a file that is gone, or a read that fails
+        // just after the opening), it would be thrown and the stream left
+        // open. Keep the first one for the writer, and take the next ones,
+        // such as a failed close. The readers still get them.
+        stream.on('error', error => {
+          FileSystem.recordSourceFailure(stream, error);
+          reject(error);
+        });
+        // A file that is already open emits no `open`.
+        if (option && Buffer.isBuffer(option.handle)) {
+          resolve(stream);
+          return;
+        }
+        stream.once('open', () => resolve(stream));
       } catch (err) {
         reject(err);
       }

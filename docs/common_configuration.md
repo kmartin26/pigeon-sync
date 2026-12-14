@@ -152,6 +152,8 @@ Upload temp file on every save operation of VSCode to avoid breaking a webpage w
 
 Outside a sync, an existing `<name>.new` file is replaced. A sync stops without changes when it finds `<name>.new` next to a file that it uploads. When an upload is cancelled after `<name>.new` is created but before the target file is replaced, `<name>.new` is kept on the server and the target file is not changed. Without [openSsh](#openssh), the target file is removed before `<name>.new` takes its name: once that removal is done, a cancellation no longer stops the upload.
 
+Without `useTempFile`, the remote file is written in place: an upload that fails or is cancelled once it starts to write can leave it incomplete. With or without `useTempFile`, an upload whose local file cannot be opened fails before it writes: the remote file is not changed and no `<name>.new` is created.
+
 | Key | Value | Default |
 | --- | --- | --- |
 | *useTempFile* | *boolean* | `false` |
