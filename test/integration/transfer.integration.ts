@@ -428,6 +428,53 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
   });
 
+  // Removes `rel` on the server when `fileSystem` starts its next read, as a
+  // file deleted after the command listed it.
+  function removeAtNextGet(fileSystem: any, rel: string) {
+    const get = fileSystem.get;
+    fileSystem.get = function (...args) {
+      fileSystem.get = get;
+      sh(`rm -f ${remote(rel)}`);
+      return get.apply(this, args);
+    };
+  }
+
+  test('a download whose remote file is gone ends with its error, and the next download is whole', async () => {
+    makeRemote('gone.txt', 'remote');
+    makeRemote('next.bin', MIB);
+    const errors = transferErrors(service);
+    removeAtNextGet(await service.getRemoteFileSystem(service.getConfig()), 'gone.txt');
+
+    await ends(download(ctx('gone.txt')));
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeTruthy();
+    expect(isCancellation(errors[0])).toBeFalsy();
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
+  test('a sync whose remote file is gone ends with its error, and the next download is whole', async () => {
+    writeLocal('gone.txt', 'local old', new Date('2019-01-01T00:00:00Z'));
+    makeRemote('gone.txt', 'remote new');
+    makeRemote('next.bin', MIB);
+    const syncing = createService({ ignore: ['.vscode', 'index.html', 'sub', 'next.bin'] });
+    const errors = transferErrors(syncing);
+    removeAtNextGet(await syncing.getRemoteFileSystem(syncing.getConfig()), 'gone.txt');
+
+    await ends(sync2Local(ctx('', syncing)));
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeTruthy();
+    // Over SFTP, the sync opens the local file before the server tells that
+    // the remote one is gone, and empties it (as in 2.2.0).
+    if (server.config.protocol === 'ftp') {
+      expect(localRead('gone.txt')).toBe('local old');
+    }
+    await download(ctx('next.bin'));
+    expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
+  });
+
   test('a failed download leaves the connection usable', async () => {
     makeRemote('next.bin', 1 * MIB);
     // The local target of this file is a folder: it cannot be opened.
