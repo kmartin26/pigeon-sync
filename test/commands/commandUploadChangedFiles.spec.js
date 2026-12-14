@@ -131,4 +131,29 @@ describe('Upload Changed Files', () => {
     expect(app.sftpBarItem.updateStatus).toHaveBeenCalledWith('error');
     expect(renameRemote).toHaveBeenCalled();
   });
+
+  test('lists the failed changes apart from the transferred ones', async () => {
+    const error = new Error('Permission denied');
+    uploadFile.mockImplementation(target =>
+      target.fsPath === '/proj/a.js' ? Promise.reject(error) : Promise.resolve()
+    );
+    removeRemote.mockRejectedValue(error);
+
+    await command.handleCommand();
+
+    const logged = logger.log.mock.calls.map(([line]) => line);
+    expect(logged).toEqual([
+      '',
+      '------ Upload Changed Files Result ------',
+      'CREATE:',
+      '/proj/b.js',
+      '',
+      'RENAMED:',
+      '/proj/old.js ➞ /proj/new.js',
+      '',
+      'FAILED:',
+      'upload /proj/a.js\ndelete /proj/c.js',
+      '',
+    ]);
+  });
 });

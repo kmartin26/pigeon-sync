@@ -106,9 +106,10 @@ async function uploadCommitFiles(commitHash?: string) {
     }
   }
 
-  let failures = 0;
+  // The changes whose operation failed, with that operation.
+  const failures = new Map<CommitChange, string>();
   const logFailure = (action: string, change: CommitChange) => (error: Error) => {
-    failures += 1;
+    failures.set(change, `${action} ${simplifyPath(change.uri.fsPath)}`);
     logger.error(error, `${action} ${simplifyPath(change.uri.fsPath)}`);
     app.sftpBarItem.updateStatus(StatusBarItem.Status.error);
   };
@@ -143,11 +144,11 @@ async function uploadCommitFiles(commitHash?: string) {
     deletes.map(change => removeRemote(change.uri).catch(logFailure('delete', change)))
   );
 
-  outputResult(commit, uploads, deletes, skipped);
+  outputResult(commit, uploads, deletes, skipped, failures);
 
-  if (failures > 0) {
+  if (failures.size > 0) {
     vscode.window.showErrorMessage(
-      `Commit ${commit.shortHash}: ${failures} file(s) failed. See the SFTP output for details.`
+      `Commit ${commit.shortHash}: ${failures.size} file(s) failed. See the SFTP output for details.`
     );
   } else {
     vscode.window.showInformationMessage(
@@ -355,23 +356,26 @@ function outputResult(
   commit: CommitInfo,
   uploads: CommitChange[],
   deletes: CommitChange[],
-  skipped: CommitChange[]
+  skipped: CommitChange[],
+  failures: Map<CommitChange, string> = new Map()
 ) {
+  const isDone = (change: CommitChange) => !failures.has(change);
   logger.log('');
   logger.log(`------ Upload Commit Files Result (${commit.shortHash} ${commit.subject}) ------`);
-  outputGroup('upload', uploads, change => simplifyPath(change.uri.fsPath));
-  outputGroup('deleted', deletes, change => simplifyPath(change.uri.fsPath));
+  outputGroup('upload', uploads.filter(isDone), change => simplifyPath(change.uri.fsPath));
+  outputGroup('deleted', deletes.filter(isDone), change => simplifyPath(change.uri.fsPath));
   outputGroup(
     'skipped',
     skipped,
     change => `${simplifyPath(change.uri.fsPath)} (${change.skipReason})`
   );
+  outputGroup('failed', Array.from(failures.values()), failure => failure);
 }
 
-function outputGroup(
+function outputGroup<T>(
   label: string,
-  items: CommitChange[],
-  formatItem: (change: CommitChange) => string
+  items: T[],
+  formatItem: (item: T) => string
 ) {
   if (items.length <= 0) {
     return;

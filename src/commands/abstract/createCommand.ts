@@ -97,7 +97,12 @@ export function createFileMultiCommand(commandOption: FileCommandOption & { name
       const targetList: Uri[] = Array.isArray(target) ? target : [target];
       const pendingTasks = targetList.map(async uri => {
         try {
-          await Promise.all(allHandleCtxFromUri(uri).map(commandOption.handleFile));
+          // Each profile reports its own error, and the command waits for all of them.
+          await Promise.all(
+            allHandleCtxFromUri(uri).map(ctx =>
+              commandOption.handleFile(ctx).catch(error => reportError(error))
+            )
+          );
         } catch (error) {
           reportError(error);
         }

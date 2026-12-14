@@ -97,39 +97,44 @@ async function handleCommand(hint: any) {
     }
   }
 
+  // The changes whose operation failed, with that operation.
+  const failures = new Map<Change, string>();
+  const logFailure = (action: string, change: Change, fsPath: string) => (error: Error) => {
+    failures.set(change, `${action} ${simplifyPath(fsPath)}`);
+    logger.error(error, `${action} ${simplifyPath(fsPath)}`);
+    app.sftpBarItem.updateStatus(StatusBarItem.Status.error);
+  };
+  const isDone = (change: Change) => !failures.has(change);
+
   await Promise.all(
     creates
       .concat(uploads)
-      .map(change => uploadFile(change.uri).catch(logFailure('upload', change.uri.fsPath)))
+      .map(change => uploadFile(change.uri).catch(logFailure('upload', change, change.uri.fsPath)))
   );
   await Promise.all(
     renames.map(change =>
       renameRemote(change.originalUri, { originPath: change.renameUri!.fsPath }).catch(
-        logFailure('rename', change.originalUri.fsPath)
+        logFailure('rename', change, change.originalUri.fsPath)
       )
     )
   );
   await Promise.all(
-    deletes.map(change => removeRemote(change.uri).catch(logFailure('delete', change.uri.fsPath)))
+    deletes.map(change =>
+      removeRemote(change.uri).catch(logFailure('delete', change, change.uri.fsPath))
+    )
   );
 
   logger.log('');
   logger.log('------ Upload Changed Files Result ------');
-  outputGroup('create', creates, c => simplifyPath(c.uri.fsPath));
-  outputGroup('upload', uploads, c => simplifyPath(c.uri.fsPath));
+  outputGroup('create', creates.filter(isDone), c => simplifyPath(c.uri.fsPath));
+  outputGroup('upload', uploads.filter(isDone), c => simplifyPath(c.uri.fsPath));
   outputGroup(
     'renamed',
-    renames,
+    renames.filter(isDone),
     c => `${simplifyPath(c.originalUri.fsPath)} ➞ ${simplifyPath(c.renameUri!.fsPath)}`
   );
-  outputGroup('deleted', deletes, c => simplifyPath(c.uri.fsPath));
-}
-
-function logFailure(action: string, fsPath: string) {
-  return (error: Error) => {
-    logger.error(error, `${action} ${simplifyPath(fsPath)}`);
-    app.sftpBarItem.updateStatus(StatusBarItem.Status.error);
-  };
+  outputGroup('deleted', deletes.filter(isDone), c => simplifyPath(c.uri.fsPath));
+  outputGroup('failed', Array.from(failures.values()), failure => failure);
 }
 
 function outputGroup<T>(label: string, items: T[], formatItem: (x: T) => string) {

@@ -8,7 +8,7 @@ import { downloadFile, downloadFolder } from '../fileHandlers';
 import { checkCommand } from './abstract/createCommand';
 import { getActiveFolder } from './shared';
 import { handleCtxFromUri } from '../fileHandlers';
-import { listFiles, toLocalPath } from '../helper';
+import { listFiles, toLocalPath, reportError } from '../helper';
 
 export default checkCommand({
   id: COMMAND_LIST_ACTIVEFOLDER,
@@ -46,15 +46,22 @@ export default checkCommand({
     const localUri = Uri.file(
       toLocalPath(selected.fsPath, config.remotePath, ctx.fileService.baseDir)
     );
-    if (selected.type !== FileType.Directory) {
-      await downloadFile(localUri);
-      try {
-        await showTextDocument(localUri);
-      } catch (error) {
-        // ignore
+    // This command does not pass its errors on to the command runner.
+    try {
+      if (selected.type === FileType.Directory) {
+        await downloadFolder(localUri);
+        return;
       }
-    } else {
-      await downloadFolder(localUri);
+      await downloadFile(localUri);
+    } catch (error) {
+      reportError(error);
+      return;
+    }
+
+    try {
+      await showTextDocument(localUri);
+    } catch (error) {
+      // ignore
     }
   },
 });
