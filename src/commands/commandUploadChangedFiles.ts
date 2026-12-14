@@ -72,6 +72,14 @@ async function handleCommand(hint: any) {
   const renames: Change[] = [];
   const deletes: Change[] = [];
   for (const change of changes) {
+    // A rename whose names do not have the same configuration fails: it is
+    // listed as failed.
+    if (change.status === Status.INDEX_RENAMED) {
+      if (getFileService(change.originalUri) || (change.renameUri && getFileService(change.renameUri))) {
+        renames.push(change);
+      }
+      continue;
+    }
     if (!getFileService(change.uri)) {
       continue;
     }
@@ -84,9 +92,6 @@ async function handleCommand(hint: any) {
       case Status.INDEX_ADDED:
       case Status.UNTRACKED:
         creates.push(change);
-        break;
-      case Status.INDEX_RENAMED:
-        renames.push(change);
         break;
       case Status.INDEX_DELETED:
       case Status.DELETED:
@@ -106,22 +111,43 @@ async function handleCommand(hint: any) {
   };
   const isDone = (change: Change) => !failures.has(change);
 
+  // The renames come first, one after the other: a file renamed then changed is
+  // uploaded under its new name, and a file created under the old name is not
+  // moved. The paths of a rename that fails are not uploaded nor deleted: that
+  // would replace the files that the rename kept.
+  const blocked = new Set<string>();
+  for (const change of renames) {
+    try {
+      await renameChange(change);
+    } catch (error) {
+      blocked.add(change.originalUri.fsPath);
+      if (change.renameUri) {
+        blocked.add(change.renameUri.fsPath);
+      }
+      logFailure('rename', change, change.originalUri.fsPath)(error);
+      if (error && error.isOutcomeUnknown) {
+        failures.set(
+          change,
+          `rename ${simplifyPath(change.originalUri.fsPath)} (outcome unknown: check the remote)`
+        );
+      }
+    }
+  }
+  const unlessBlocked = (action: string, change: Change, run: () => Promise<void>) => {
+    if (blocked.has(change.uri.fsPath)) {
+      failures.set(change, `${action} ${simplifyPath(change.uri.fsPath)} skipped: rename failed`);
+      return Promise.resolve();
+    }
+    return run().catch(logFailure(action, change, change.uri.fsPath));
+  };
+
   await Promise.all(
     creates
       .concat(uploads)
-      .map(change => uploadFile(change.uri).catch(logFailure('upload', change, change.uri.fsPath)))
+      .map(change => unlessBlocked('upload', change, () => uploadFile(change.uri)))
   );
   await Promise.all(
-    renames.map(change =>
-      renameRemote(change.originalUri, { originPath: change.renameUri!.fsPath }).catch(
-        logFailure('rename', change, change.originalUri.fsPath)
-      )
-    )
-  );
-  await Promise.all(
-    deletes.map(change =>
-      removeRemote(change.uri).catch(logFailure('delete', change, change.uri.fsPath))
-    )
+    deletes.map(change => unlessBlocked('delete', change, () => removeRemote(change.uri)))
   );
 
   logger.log('');
@@ -135,6 +161,21 @@ async function handleCommand(hint: any) {
   );
   outputGroup('deleted', deletes.filter(isDone), c => simplifyPath(c.uri.fsPath));
   outputGroup('failed', Array.from(failures.values()), failure => failure);
+}
+
+async function renameChange(change: Change) {
+  const { originalUri, renameUri } = change;
+  if (!renameUri) {
+    throw new Error(`The new name of ${simplifyPath(originalUri.fsPath)} is not known`);
+  }
+  const service = getFileService(renameUri);
+  if (!service || getFileService(originalUri) !== service) {
+    throw new Error(
+      `${simplifyPath(originalUri.fsPath)} and ${simplifyPath(renameUri.fsPath)} do not have ` +
+        'the same configuration: the file is not renamed on the remote'
+    );
+  }
+  await renameRemote(renameUri, { originPath: originalUri.fsPath });
 }
 
 function outputGroup<T>(label: string, items: T[], formatItem: (x: T) => string) {

@@ -1,4 +1,5 @@
-import FileSystem, { FileOption } from './fileSystem';
+import FileSystem, { FileEntry, FileOption } from './fileSystem';
+import { assertRenameAllowed } from './renameCheck';
 import { OnEnd } from '../endEvent';
 import { RemoteClient, ConnectOption, RemoteClientConfig } from '../remote-client';
 
@@ -74,7 +75,16 @@ export default abstract class RemoteFileSystem extends FileSystem {
   }
 
   guardedBy(check: () => void, _onInactive?: OnEnd): this {
-    return super.guardedBy(this.refusingWhenClosed(check));
+    const guard = this.refusingWhenClosed(check);
+    const view = super.guardedBy(guard);
+    Object.defineProperty(view, 'assertCanContinue', { value: guard });
+    return view;
+  }
+
+  // Throw when the view may not start anything more: its service is not active,
+  // or its connection is closed. Nothing is checked outside a guarded view.
+  protected assertCanContinue(): void {
+    return;
   }
 
   // Refuse also the changes that would not be answered.
@@ -85,6 +95,72 @@ export default abstract class RemoteFileSystem extends FileSystem {
         throw new Error('The connection was closed');
       }
     };
+  }
+
+  // Whether the listings can hide or alter some names (FTP).
+  protected get listingCanHideNames(): boolean {
+    return false;
+  }
+
+  // The entries of a folder for the checks of a rename. A folder that does not
+  // exist has none; any other failure is thrown.
+  protected async listForRename(dir: string): Promise<FileEntry[]> {
+    try {
+      return await this.list(dir, { strict: true });
+    } catch (error) {
+      // `2` is the status of SFTP for a file that does not exist.
+      if (error && (error.code === 'ENOENT' || error.code === 2)) {
+        return [];
+      }
+      throw error;
+    }
+  }
+
+  protected assertRenameAllowed(
+    src: string,
+    dest: string,
+    srcEntries: FileEntry[],
+    destEntries: FileEntry[]
+  ) {
+    const resolver = this.pathResolver;
+    assertRenameAllowed({
+      src,
+      dest,
+      srcName: resolver.basename(src),
+      destName: resolver.basename(dest),
+      srcEntries,
+      destEntries,
+      isFtp: this.listingCanHideNames,
+      isSameFolder: resolver.dirname(src) === resolver.dirname(dest),
+    });
+  }
+
+  /**
+   * Throw when `src` is not a file of the server, or when `dest` exists or may
+   * exist. Nothing is changed.
+   */
+  async checkRename(src: string, dest: string): Promise<void> {
+    const resolver = this.pathResolver;
+    this.assertCanContinue();
+    const srcEntries = await this.listForRename(resolver.dirname(src));
+    this.assertCanContinue();
+    const destEntries = await this.listForRename(resolver.dirname(dest));
+    this.assertRenameAllowed(src, dest, srcEntries, destEntries);
+  }
+
+  /**
+   * Rename `src` to `dest`, checked again just before: a rename never replaces
+   * an entry of the server that the check can see. `onSend` is called when the
+   * rename is sent: after it, a lost answer leaves the outcome unknown.
+   */
+  async renameNoReplace(src: string, dest: string, onSend?: () => void): Promise<void> {
+    await this.checkRename(src, dest);
+    // The guarded `rename` checks again, in the same turn.
+    this.assertCanContinue();
+    if (onSend) {
+      onSend();
+    }
+    await this.rename(src, dest);
   }
 
   toLocalTime(remoteTimeMilliseconds: number): number {

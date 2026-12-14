@@ -232,7 +232,10 @@ describe('connection that is not delivered yet', () => {
     ['new folder', () => createRemoteFolder(createContext('dir/new'))],
     [
       'rename',
-      () => renameRemote(createContext('dir/new'), { originPath: '/remote/dir/only-remote' }),
+      () =>
+        renameRemote(createContext('dir/new', { remotePath: '/remote' }), {
+          originPath: '/local/dir/only-remote',
+        }),
     ],
   ])('%s', async (_, run) => {
     const before = vol.toJSON();
@@ -405,7 +408,9 @@ describe('change in progress', () => {
     const ftp = { list: jest.fn((fsPath, cb) => listed.push(cb)), rename: jest.fn() };
     remoteFs = createFs(FTPFileSystem, ftp);
     const other = remoteFs.list('/other');
-    const running = renameRemote(createContext('dir/new'), { originPath: '/remote/dir/a' });
+    const running = renameRemote(createContext('dir/new', { protocol: 'ftp', remotePath: '/remote' }), {
+      originPath: '/local/dir/a',
+    });
     running.catch(() => undefined);
     await settle();
     service.dispose();

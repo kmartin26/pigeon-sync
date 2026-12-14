@@ -407,6 +407,19 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     });
   }
 
+  // OpenSSH refuses itself to rename onto an existing file.
+  protected async listForRename(dir: string): Promise<FileEntry[]> {
+    try {
+      return await this.listToDelete(dir);
+    } catch (error) {
+      // `2` is the status of SFTP for a file that does not exist.
+      if (error && error.code === 2) {
+        return [];
+      }
+      throw error;
+    }
+  }
+
   rmdir(path: string, recursive: boolean): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (!recursive) {
