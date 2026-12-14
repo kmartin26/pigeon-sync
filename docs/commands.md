@@ -34,6 +34,8 @@ Upload the entire folder the current file is located in.
 ### SFTP: Download Active File
 Download the remote version of the current file and overwrite the local copy.
 
+Over SFTP, if the remote file is deleted after the download starts and before it is read, the local copy is left empty and the download fails with the error of the server.
+
 ### SFTP: Download Active Folder
 Download the entire folder the current file is located in.
 
@@ -48,7 +50,7 @@ You can change the default behavior by [syncOption](configuration.md#syncoption)
 ### SFTP: Sync Remote -> Local
 Same as `Sync Local -> Remote`, but in the opposite direction.
 
-A new local file is created only if nothing appeared at its path since the comparison, and a local file is replaced only if it did not change since then. Otherwise the local file is kept and its transfer fails. A file that a failed download leaves is not removed: the command cannot be sure that it is its own.
+A new local file is created only if nothing appeared at its path since the comparison, and a local file is replaced only if it did not change since then. Otherwise the local file is kept and its transfer fails. A file that a failed download leaves is not removed: the command cannot be sure that it is its own. Over SFTP, if a remote file is deleted after the comparison and before it is read, the local file it replaces is left empty and its transfer fails with the error of the server.
 
 ### SFTP: Sync Both Directions
 Compare file modification times, and will always perform the action that causes the newest file to be present in both locations.
