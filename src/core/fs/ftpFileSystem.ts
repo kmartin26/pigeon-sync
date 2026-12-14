@@ -53,6 +53,8 @@ function readAtOnce(download: Readable): Readable {
   };
   download.on('error', error => {
     failure = failure || error;
+    // A writer that does not listen yet must know it.
+    FileSystem.recordSourceFailure(content, error);
     if (isListened) {
       fail();
     }
@@ -264,6 +266,10 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   async put(input: Readable, path, _option?: FileOption): Promise<void> {
+    const failure = FileSystem.refuseFailedSource(input);
+    if (failure) {
+      throw failure;
+    }
     let inputError: Error | undefined;
     input.once('error', err => {
       inputError = err;
@@ -456,6 +462,12 @@ export default class FTPFileSystem extends RemoteFileSystem {
   private async atomicPut(input: Readable, path: string): Promise<void> {
     const task = () =>
       new Promise<void>((resolve, reject) => {
+        // The source can fail while the upload waits for the connection: the
+        // library would then wait for it forever.
+        const failure = FileSystem.refuseFailedSource(input);
+        if (failure) {
+          return reject(failure);
+        }
         this.ftp.put(input, path, err => {
           if (err) {
             return reject(err);

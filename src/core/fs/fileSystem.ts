@@ -8,6 +8,10 @@ interface FileSystemError extends Error {
 
 export const ERROR_MSG_STREAM_INTERRUPT = 'sftp.stream.interrupt';
 
+// The first failure of a source that a writer cannot see on the source
+// itself: its abort, or an error held until a reader listens.
+const sourceFailures = new WeakMap<Readable, Error>();
+
 export type FileHandle = unknown;
 
 export enum FileType {
@@ -122,9 +126,43 @@ export default abstract class FileSystem {
     return view;
   }
 
+  static recordSourceFailure(stream: Readable, error: Error) {
+    if (!sourceFailures.has(stream)) {
+      sourceFailures.set(stream, error);
+    }
+  }
+
+  // Why a source can no longer be read whole: its abort, its error, or its
+  // destruction before its end.
+  static sourceFailure(stream: Readable): Error | undefined {
+    const failure = sourceFailures.get(stream) || stream.errored || undefined;
+    if (failure) {
+      return failure;
+    }
+    if (stream.destroyed && !stream.readableEnded) {
+      const err = new Error('Premature close') as FileSystemError;
+      err.code = 'ERR_STREAM_PREMATURE_CLOSE';
+      return err;
+    }
+    return undefined;
+  }
+
+  // A writer calls it before it changes its destination: a source that
+  // failed or was cancelled before the writer listens would never end the
+  // write. An error that the refused source has still to emit does not
+  // throw; an FTP download that holds its error closes once it is listened.
+  static refuseFailedSource(stream: Readable): Error | undefined {
+    const failure = FileSystem.sourceFailure(stream);
+    if (failure) {
+      stream.once('error', () => undefined);
+    }
+    return failure;
+  }
+
   static abortReadableStream(stream: Readable) {
     const err = new Error('Transfer Aborted') as FileSystemError;
     err.code = ERROR_MSG_STREAM_INTERRUPT;
+    FileSystem.recordSourceFailure(stream, err);
 
     // don't do `stream.destroy(err)`! `sftp.ReadaStream` do not support `err` parameter in `destory` method.
     stream.emit('error', err);

@@ -140,10 +140,15 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     });
   }
 
-  fchmod(fd: SFTPFileDescriptor, mode: number): Promise<void> {
+  // `canFallBack` tells whether chmod may still be tried when fchmod fails.
+  fchmod(fd: SFTPFileDescriptor, mode: number, canFallBack: () => boolean = () => true): Promise<void> {
     return new Promise((resolve, reject) => {
       this.sftp.fchmod(fd.handle, mode, err => {
         if (err) {
+          if (!canFallBack()) {
+            reject(err);
+            return;
+          }
           // Try chmod() for sftp servers that may not support fchmod() for
           // whatever reason
           // see WriteStream.prototype.open in ssh2-streams.
@@ -214,6 +219,10 @@ export default class SFTPFileSystem extends RemoteFileSystem {
   }
 
   async put(input: Readable, path, option?: FileOption): Promise<void> {
+    const failure = FileSystem.refuseFailedSource(input);
+    if (failure) {
+      throw failure;
+    }
     if (option && option.fd) {
       const fd = option.fd as SFTPFileDescriptor;
       // const opt = { ...option, handle: fd.handle, autoDestroy: false };
@@ -224,7 +233,8 @@ export default class SFTPFileSystem extends RemoteFileSystem {
         // mode will get ignored if handle passed in.
         // call chmod manunally.
         try {
-          await this.fchmod(fd, opt.mode);
+          // The source can fail meanwhile: the mode is then left alone.
+          await this.fchmod(fd, opt.mode, () => !FileSystem.sourceFailure(input));
         } catch {
           // ignore error
         }
@@ -416,6 +426,10 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     }
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      const failure = FileSystem.refuseFailedSource(input);
+      if (failure) {
+        return reject(failure);
+      }
       const writer: WriteStream = this.sftp.createWriteStream(path, option);
       writer.once('error', reject).once('finish', resolve); // transffered
 
