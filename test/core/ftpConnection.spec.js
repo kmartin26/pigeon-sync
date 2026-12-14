@@ -591,6 +591,80 @@ describe('a cancelled FTP upload', () => {
     expect(await names(client.getFsClient(), '/b')).toEqual(['a.txt']);
   });
 
+  test('while a download ends late, keeps its ABOR ahead of the download cleanup, and sends no STOR', async () => {
+    const client = await open({ passive: true });
+    const ftp = client.getFsClient();
+    const ftpFs = new FTPFileSystem(upath, { client });
+    const downloaded = (await settles(ftpFs.get('/remote/download'))).toArray();
+    const downloadData = mockServer.data;
+    const source = FileSystem.watchSource(new Readable({ read() {} }));
+    const uploading = ftpFs.put(source, '/remote/file').then(
+      () => 'done',
+      error => error
+    );
+    await turn();
+    FileSystem.abortReadableStream(source);
+    expect(mockServer.commands.slice(-1)).toEqual(['RETR']);
+
+    // The download is answered, its PASV for the upload waits, and only then
+    // does its data connection end: the library sends MODE S first.
+    mockServer.isHolding = true;
+    mockServer.isReadingStopped = true;
+    mockServer.transfer = undefined;
+    mockServer.reply('226 Sent');
+    await until(() => mockServer.held.length === 1);
+    downloadData.push('last');
+    downloadData.push(null);
+    await until(() => ftp._queue.some(request => request.cmd === 'MODE S'));
+    mockServer.release();
+
+    expect((await settles(uploading)).code).toBe(ERROR_MSG_STREAM_INTERRUPT);
+    expect(Buffer.concat(await settles(downloaded)).toString()).toBe('first last');
+    expect(mockServer.commands).not.toContain('STOR');
+    mockServer.isReadingStopped = false;
+    expect(await names(ftp, '/b')).toEqual(['a.txt']);
+  });
+
+  test('gives its owner to no command started from its callback', async () => {
+    const ftp = await connect({ passive: true });
+    mockServer.isHolding = true;
+    let listing;
+    const storing = call(cb => {
+      const transfer = ftp.put(new Readable({ read() {} }), '/remote/file', err => {
+        // Called while its data connection is made: the ABOR skips its STOR.
+        listing = call(done => ftp.list('/b', done));
+        cb(err);
+      });
+      ftp.abortTransfer(transfer, () => undefined);
+    });
+    mockServer.release();
+
+    expect((await settles(storing)).error).toBeUndefined();
+    expect((await settles(listing)).value.map(entry => entry.name)).toEqual(['a.txt']);
+    expect(mockServer.commands).not.toContain('STOR');
+    // The last PASV, the one of the listing, has no owner.
+    expect(ftp._pasvOwner).toBeUndefined();
+  });
+
+  test('gives its owner to no command started while the source pauses', async () => {
+    const ftp = await connect({ passive: true });
+    const input = new Readable({ read() {} });
+    mockServer.isHolding = true;
+    const listing = call(cb => input.once('pause', () => ftp.list('/b', cb)));
+    const storing = call(cb => {
+      const transfer = ftp.put(input, '/remote/file', cb);
+      ftp.abortTransfer(transfer, () => undefined);
+      input.push(null);
+    });
+    mockServer.release();
+
+    const { error, value } = await settles(listing);
+    expect(error).toBeUndefined();
+    expect(value.map(entry => entry.name)).toEqual(['a.txt']);
+    expect((await settles(storing)).error).toBeUndefined();
+    expect(mockServer.commands.slice(-4)).toEqual(['PASV', 'LIST', 'PASV', 'ABOR']);
+  });
+
   test('while its STOR waits for the answer of the server, is stopped by an ABOR, and the next command runs', async () => {
     mockServer.isStoreAcceptHeld = true;
     const { ftp, source, uploading } = await upload();

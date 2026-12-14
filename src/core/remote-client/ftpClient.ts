@@ -4,9 +4,20 @@ import RemoteClient, { ConnectOption } from './remoteClient';
 Client.prototype._send = function(cmd: string, cb: (err: Error) => void, promote: boolean) {
   clearTimeout(this._keepalive);
   if (cmd !== undefined) {
-    // `owner` is the upload that sends this request, if any.
-    const request = { cmd: cmd, cb: cb, isSent: false, owner: this._owner };
-    if (promote) this._queue.unshift(request);
+    // `owner` is the upload that sends this request, if any: only the request
+    // that the upload expects gets it, once.
+    let owner;
+    if (this._tag && this._tag.cmd === cmd) {
+      owner = this._tag.owner;
+      this._tag = undefined;
+    }
+    const request = { cmd: cmd, cb: cb, isSent: false, owner: owner };
+    const head = this._queue[0];
+    if (promote && head && head.cmd === 'ABOR' && !head.isSent && cmd !== 'ABOR') {
+      // An ABOR that waits for a data connection stays at the head of the
+      // queue: the command that waits for this connection must see it.
+      this._queue.splice(1, 0, request);
+    } else if (promote) this._queue.unshift(request);
     else this._queue.push(request);
 
     if (cmd === 'ABOR') {
@@ -72,12 +83,12 @@ Client.prototype._pasvConnect = function(ip: string, port: number, cb: (err?: Er
     this._isPreparingData = false;
     const current = this._curReq;
     // The STOR that follows belongs to the upload of this PASV.
-    const before = this._owner;
-    this._owner = owner;
+    const before = this._tag;
+    this._tag = owner && !err ? { owner, cmd: owner.storCmd } : undefined;
     try {
       cb(err, sock);
     } finally {
-      this._owner = before;
+      this._tag = before;
     }
     // After a failure, the library may try another address: it then forgets
     // the current request (a keepalive NOOP or a command sent meanwhile),
@@ -94,16 +105,25 @@ Client.prototype.put = function(input: any, path: string, zcomp: any, cb?: (err?
     cb = zcomp;
     zcomp = false;
   }
-  const transfer = { isDone: false, isAbortWanted: false, isAbortSent: false, onAbort: undefined };
-  const before = this._owner;
-  this._owner = transfer;
+  const transfer = {
+    storCmd: 'STOR ' + path,
+    isDone: false,
+    isAbortWanted: false,
+    isAbortSent: false,
+    onAbort: undefined,
+  };
+  // The library pauses the source first: a listener of this pause runs
+  // before the PASV of the upload is tagged.
+  if (input && typeof input.pause === 'function' && !Buffer.isBuffer(input)) input.pause();
+  const before = this._tag;
+  this._tag = { owner: transfer, cmd: 'PASV' };
   try {
     put.call(this, input, path, zcomp, (err?: Error) => {
       transfer.isDone = true;
       if (cb) cb(err);
     });
   } finally {
-    this._owner = before;
+    this._tag = before;
   }
   return transfer;
 };
@@ -113,7 +133,7 @@ Client.prototype.put = function(input: any, path: string, zcomp: any, cb?: (err?
 Client.prototype._owns = function(transfer: any): boolean {
   if (this._isPreparingData) return this._pasvOwner === transfer;
   const current = this._curReq;
-  return Boolean(current && current.owner === transfer && current.cmd !== 'ABOR');
+  return Boolean(current && current.owner === transfer);
 };
 
 Client.prototype._abortOwned = function(transfer: any) {
