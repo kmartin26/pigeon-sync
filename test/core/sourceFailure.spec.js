@@ -59,6 +59,16 @@ function follow(running) {
   return () => state;
 }
 
+// An SFTP file system whose server cannot open `missing`: the read streams
+// are those of ssh2.
+function sftpFsWithout(missing) {
+  const sftp = Object.create(SFTP.prototype);
+  sftp.server = false;
+  sftp.open = (path, flags, mode, cb) =>
+    setImmediate(() => (path === missing ? cb(new Error('No such file')) : cb(null, Buffer.from('h'))));
+  return createFs(SFTPFileSystem, sftp);
+}
+
 // The content of an FTP download, as the extension gets it.
 async function ftpDownload() {
   const download = new PassThrough();
@@ -160,20 +170,27 @@ describe('the local put', () => {
     expect(download.destroyed).toBe(true);
   });
 
-  test('refuses an SFTP download whose opening failed', async () => {
-    // The read stream of ssh2, with a server that refuses the file.
-    const sftp = Object.create(SFTP.prototype);
-    sftp.server = false;
-    sftp.open = (path, flags, mode, cb) => setImmediate(() => cb(new Error('No such file')));
-    const stream = sftp.createReadStream('/remote/file');
-    stream.on('error', () => undefined);
+  test('refuses an SFTP download whose file is gone, with the error of the server', async () => {
+    const stream = await sftpFsWithout('/remote/file').get('/remote/file');
+    // The server answers before the writer starts.
     await turns(2);
+    expect(stream.destroyed).toBe(true);
 
     const localFs = new LocalFileSystem(upath);
-    await expect(localFs.put(stream, '/local/file')).rejects.toMatchObject({
-      code: 'ERR_STREAM_PREMATURE_CLOSE',
-    });
+    await expect(localFs.put(stream, '/local/file')).rejects.toThrow('No such file');
     expect(fs.existsSync('/local/file')).toBe(false);
+    // A later error still reaches the listeners of the stream.
+    const later = jest.fn();
+    stream.on('error', later);
+    stream.emit('error', new Error('later'));
+    expect(later).toHaveBeenCalledWith(new Error('later'));
+  });
+
+  test('gets an SFTP download whose error reaches the writer that listens', async () => {
+    const stream = await sftpFsWithout('/remote/file').get('/remote/file');
+    const localFs = new LocalFileSystem(upath);
+    // The writer listens before the server answers.
+    await expect(localFs.put(stream, '/local/file')).rejects.toThrow('No such file');
   });
 
   test('writes a healthy source as before', async () => {
@@ -328,6 +345,29 @@ describe('a transfer cancelled as its writer starts', () => {
 
     await expect(task.run()).rejects.toMatchObject({ code: ERROR_MSG_STREAM_INTERRUPT });
     expect(task.isCancelled()).toBe(true);
+  });
+
+  test('ends a download whose remote file is gone with the error of the server', async () => {
+    const localFs = new LocalFileSystem(upath);
+    // The server answers while the local file opens, before the write starts.
+    const open = localFs.open.bind(localFs);
+    localFs.open = (...args) => turns(3).then(() => open(...args));
+    const remoteFs = sftpFsWithout('/remote/file');
+    const task = transfer(remoteFs, '/remote/file', localFs, '/local/file', TransferDirection.REMOTE_TO_LOCAL);
+
+    await expect(task.run()).rejects.toThrow('No such file');
+  });
+
+  test('keeps the local file of a checked download whose remote file is gone', async () => {
+    fs.writeFileSync('/local/file', 'old');
+    const localFs = new LocalFileSystem(upath);
+    const remoteFs = sftpFsWithout('/remote/file');
+    const task = transfer(remoteFs, '/remote/file', localFs, '/local/file', TransferDirection.REMOTE_TO_LOCAL, {
+      beforeWrite: () => turns(2),
+    });
+
+    await expect(task.run()).rejects.toThrow('No such file');
+    expect(fs.readFileSync('/local/file', 'utf8')).toBe('old');
   });
 
   test('ends an FTP upload with its cancellation, without sending it', async () => {

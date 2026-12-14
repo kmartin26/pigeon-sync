@@ -186,6 +186,11 @@ export default class SFTPFileSystem extends RemoteFileSystem {
       try {
         // const stream = this.sftp.createReadStream(path, opt);
         const stream = this.sftp.createReadStream(path, option);
+        // ssh2 emits an error before it closes the stream: when it comes
+        // before a reader listens (a file that is gone), it would be thrown
+        // and the stream left open. Keep it for the writer. A later error
+        // reaches the reader as before.
+        stream.once('error', error => FileSystem.recordSourceFailure(stream, error));
         resolve(stream);
       } catch (err) {
         reject(err);
