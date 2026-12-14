@@ -203,6 +203,7 @@ async function transferFile(
         transferDirection: config.transferDirection,
         transferOption: config.transferOption,
         assertActive: config.assertActive,
+        onInactive: config.onInactive,
       }
     )
   );

@@ -129,3 +129,101 @@ describe('SSHClient private key of an intermediate hop', () => {
     expect(tunnels.map(([srcHost, srcPort, dstHost, dstPort]) => dstPort)).toEqual(ports);
   });
 });
+
+describe('SSHClient limit of open files with hops', () => {
+  let channels;
+
+  beforeEach(() => {
+    channels = [];
+    jest.spyOn(SSHClient.prototype, '_initClient').mockImplementation(() => {
+      const client = new EventEmitter();
+      const channel = { host: undefined, sftp: undefined };
+      client.connect = jest.fn(option => {
+        channel.host = option.host;
+        process.nextTick(() => client.emit('ready'));
+      });
+      client.end = jest.fn();
+      client.forwardOut = jest.fn((srcHost, srcPort, dstHost, dstPort, cb) =>
+        cb(null, new EventEmitter())
+      );
+      client.sftp = jest.fn(cb => {
+        const sftp = Object.assign(new EventEmitter(), {
+          open: jest.fn(),
+          opendir: jest.fn(),
+          close: jest.fn(),
+        });
+        channel.sftp = sftp;
+        channel.original = sftp.open;
+        cb(null, sftp);
+      });
+      channels.push(channel);
+      return client;
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // The number of openings that each channel sends at once.
+  async function limitsOf(option) {
+    channels = [];
+    await new SSHClient(option).connect(option, {
+      askForPasswd: jest.fn().mockResolvedValue(undefined),
+    });
+    const limits = {};
+    channels
+      .filter(channel => channel.sftp)
+      .forEach(channel => {
+        for (let i = 0; i < 400; i++) {
+          channel.sftp.open(`f${i}`, 'r', undefined, () => undefined);
+        }
+        limits[channel.host] = channel.original.mock.calls.length;
+      });
+    return limits;
+  }
+
+  function createOption(root, last) {
+    return {
+      host: 'hopa',
+      port: 22,
+      username: 'user',
+      password: 'p',
+      ...root,
+      hop: [
+        { host: 'hopb', port: 22, username: 'user', password: 'p' },
+        { host: 'target', port: 22, username: 'user', password: 'p', ...last },
+      ],
+    };
+  }
+
+  test('limits only the connection to the target, with the value of the root entry', async () => {
+    expect(await limitsOf(createOption({ limitOpenFilesOnRemote: 300 }))).toEqual({
+      hopa: 400,
+      hopb: 400,
+      target: 300,
+    });
+    expect(await limitsOf(createOption({ limitOpenFilesOnRemote: true }))).toEqual({
+      hopa: 400,
+      hopb: 400,
+      target: 222,
+    });
+  });
+
+  test('takes the value of the last hop first', async () => {
+    expect(
+      await limitsOf(
+        createOption({ limitOpenFilesOnRemote: 300 }, { limitOpenFilesOnRemote: 150 })
+      )
+    ).toEqual({ hopa: 400, hopb: 400, target: 150 });
+    expect(
+      await limitsOf(
+        createOption({ limitOpenFilesOnRemote: 300 }, { limitOpenFilesOnRemote: false })
+      )
+    ).toEqual({ hopa: 400, hopb: 400, target: 400 });
+  });
+
+  test('limits nothing without the option', async () => {
+    expect(await limitsOf(createOption({}))).toEqual({ hopa: 400, hopb: 400, target: 400 });
+  });
+});

@@ -267,6 +267,7 @@ class Executor {
         transferDirection: transfer.direction,
         transferOption: option,
         assertActive: this.canChange,
+        onInactive: this.env.fileService.onInactive,
       }
     );
   }

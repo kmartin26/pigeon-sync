@@ -275,6 +275,55 @@ describe('SSHClient closed SFTP channel', () => {
   });
 });
 
+describe('SSHClient fatal error of a limited SFTP channel', () => {
+  let client;
+  let sftp;
+
+  beforeEach(() => {
+    // The channel keeps `readable` and never confirms its close, as when the
+    // server does not answer.
+    sftp = Object.assign(new EventEmitter(), {
+      readable: true,
+      incoming: { state: 'open' },
+      outgoing: { state: 'open' },
+      open: jest.fn(),
+      opendir: jest.fn(),
+      close: jest.fn(),
+    });
+    jest.spyOn(SSHClient.prototype, '_initClient').mockImplementation(() => {
+      client = createFakeClient();
+      client.sftp = jest.fn(cb => cb(null, sftp));
+      return client;
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('ends the connection, as ssh2 does without a listener', async () => {
+    const option = {
+      host: 'example.com',
+      port: 22,
+      username: 'user',
+      password: 'secret',
+      limitOpenFilesOnRemote: true,
+    };
+    const sshClient = new SSHClient(option);
+    const onDisconnected = jest.fn();
+    sshClient.onDisconnected(onDisconnected);
+    await sshClient.connect(option, { askForPasswd: jest.fn() });
+
+    expect(() => sftp.emit('error', new Error('Packet length exceeds max length'))).not.toThrow();
+    sftp.outgoing.state = 'closing';
+    await new Promise(resolve => process.nextTick(resolve));
+
+    expect(onDisconnected).toHaveBeenCalledWith('error');
+    expect(sshClient.isClosed).toBe(true);
+    expect(client.end).toHaveBeenCalled();
+  });
+});
+
 describe('SSHClient end', () => {
   test('does not connect after it', async () => {
     const option = { host: 'example.com', port: 22, username: 'user', password: 'secret' };

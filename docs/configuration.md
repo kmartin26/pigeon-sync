@@ -477,7 +477,8 @@ The maximum connection time.
 
 ### limitOpenFilesOnRemote
 Limit open file descriptors to the specific number in a remote server. <br>
-Set to true for using default `limit(222)`.
+Set to true for using default `limit(222)`. <br>
+With `hop`, only the connection to the last host is limited, with the value of the last hop if it sets one, otherwise the value of the root entry.
 
 | 💡 Important |
 | :--- |

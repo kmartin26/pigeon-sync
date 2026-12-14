@@ -3,6 +3,7 @@ import * as fileOperations from './fileBaseOperations';
 import { FileSystem, FileType } from './fs';
 import { ERROR_MSG_STREAM_INTERRUPT } from './fs/fileSystem';
 import { Task } from './scheduler';
+import EndEvent, { OnEnd } from './endEvent';
 import logger from '../logger';
 
 let hasWarnedModifedTimePermission = false;
@@ -90,6 +91,8 @@ export default class TransferTask implements Task {
   private readonly _transferDirection: TransferDirection;
   private readonly _TransferOption: TransferOption;
   private readonly _assertActive?: () => void;
+  private readonly _onInactive?: OnEnd;
+  private readonly _cancellation = new EndEvent();
   private _handle: Readable;
   private _cancelled: boolean;
   // private _fileStatus: FileStatus;
@@ -103,6 +106,8 @@ export default class TransferTask implements Task {
       transferOption: TransferOption;
       // Throws when the transfer must not start any more.
       assertActive?: () => void;
+      // Gives up the openings of the target that wait for their turn.
+      onInactive?: OnEnd;
     }
   ) {
     this._srcFsPath = src.fsPath;
@@ -112,6 +117,7 @@ export default class TransferTask implements Task {
     this._TransferOption = option.transferOption;
     this._transferDirection = option.transferDirection;
     this._assertActive = option.assertActive;
+    this._onInactive = option.onInactive;
     this.fileType = option.fileType;
   }
 
@@ -175,6 +181,7 @@ export default class TransferTask implements Task {
     }
 
     this._cancelled = true;
+    this._cancellation.emit(cancelledError());
     if (this._handle) {
       abandon(this._handle);
     }
@@ -210,7 +217,11 @@ export default class TransferTask implements Task {
       }
       assertGoesOn();
       // A file that replaces another stays private until it gets its mode.
-      fd = await targetFs.open(tempFsPath, 'wx', mode === undefined ? 0o666 : 0o600);
+      fd = await this._getOpeningTargetFs(assertGoesOn).open(
+        tempFsPath,
+        'wx',
+        mode === undefined ? 0o666 : 0o600
+      );
     } catch (error) {
       const failure = failureOfSource() || error;
       abandon(handle);
@@ -267,6 +278,29 @@ export default class TransferTask implements Task {
     return this._assertActive ? this._targetFs.guardedBy(this._assertActive) : this._targetFs;
   }
 
+  // For the openings of the target. One that waits for a free handle is checked
+  // again when it is sent, and given up on a cancellation or the end of the
+  // service.
+  private _getOpeningTargetFs(assertGoesOn: () => void): FileSystem {
+    if (!this._assertActive && !this._onInactive) {
+      return this._targetFs;
+    }
+    const check = () => {
+      if (this._assertActive) {
+        this._assertActive();
+      }
+      assertGoesOn();
+    };
+    const onInactive: OnEnd = listener => {
+      const leaves = [this._cancellation.on(listener)];
+      if (this._onInactive) {
+        leaves.push(this._onInactive(listener));
+      }
+      return () => leaves.forEach(leave => leave());
+    };
+    return this._targetFs.guardedBy(check, onInactive);
+  }
+
   private async _transferFile() {
     const src = this._srcFsPath;
     const target = this._targetFsPath;
@@ -297,11 +331,7 @@ export default class TransferTask implements Task {
       this._handle = handle;
       // The source can fail during the checks: its error comes first.
       const failureOfSource = followFailure(handle);
-      let fd;
-      try {
-        if (beforeWrite) {
-          await beforeWrite();
-        }
+      const assertGoesOn = () => {
         const known = failureOfSource();
         if (known) {
           throw known;
@@ -309,7 +339,17 @@ export default class TransferTask implements Task {
         if (this._cancelled) {
           throw cancelledError();
         }
-        fd = await this._getGuardedTargetFs().open(uploadTarget, exclusive ? 'wx' : 'w');
+      };
+      let fd;
+      try {
+        if (beforeWrite) {
+          await beforeWrite();
+        }
+        assertGoesOn();
+        fd = await this._getOpeningTargetFs(assertGoesOn).open(
+          uploadTarget,
+          exclusive ? 'wx' : 'w'
+        );
         const failed = failureOfSource();
         if (failed) {
           throw failed;
@@ -354,6 +394,7 @@ export default class TransferTask implements Task {
           logger.warn(`Can't close ${target}: ${closeError.message}`);
         });
       };
+      const openingFs = this._getOpeningTargetFs(assertGoesOn);
       try {
         if (readsTargetMode && useTempFile) {
           assertGoesOn();
@@ -361,14 +402,26 @@ export default class TransferTask implements Task {
           // The guarded file system opens nothing on a channel that was closed
           // meanwhile, which would never answer, or for an ended service: the
           // opening below then refuses with that error.
-          targetFd = await this._getGuardedTargetFs()
-            .open(target, 'r')
-            .catch(() => null);
+          targetFd = await openingFs.open(target, 'r').catch(() => null);
+          // The handle is closed before the temporary file is opened: with a
+          // limit of open files, all the transfers could otherwise hold the
+          // target and wait for a handle.
+          if (targetFd) {
+            mode = await targetFs
+              .fstat(targetFd)
+              .then(stat => stat.mode)
+              .catch(() => fallbackMode);
+            const readTarget = targetFd;
+            targetFd = undefined;
+            closeReadTarget(readTarget);
+          } else {
+            mode = fallbackMode;
+          }
         }
         // Nothing waits between these checks and the opening, which empties the
         // target. The guarded file system checks that the service is active.
         assertGoesOn();
-        uploadFd = await this._getGuardedTargetFs().open(uploadTarget, 'w');
+        uploadFd = await openingFs.open(uploadTarget, 'w');
       } catch (error) {
         // The first failure of the source comes first.
         const failure = failureOfSource() || error;
@@ -381,21 +434,11 @@ export default class TransferTask implements Task {
         throw failure;
       }
 
-      if (readsTargetMode) {
-        if (!useTempFile) {
-          targetFd = uploadFd;
-        }
-        if (targetFd) {
-          mode = await targetFs
-            .fstat(targetFd)
-            .then(stat => stat.mode)
-            .catch(() => fallbackMode);
-          if (useTempFile) {
-            closeReadTarget(targetFd);
-          }
-        } else {
-          mode = fallbackMode;
-        }
+      if (readsTargetMode && !useTempFile) {
+        mode = await targetFs
+          .fstat(uploadFd)
+          .then(stat => stat.mode)
+          .catch(() => fallbackMode);
       }
     }
 

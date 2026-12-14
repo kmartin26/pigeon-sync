@@ -5,8 +5,7 @@ import localFs from '../localFs';
 import { FileSystem, RemoteFileSystem, SFTPFileSystem } from '../fs';
 import logger from '../../logger';
 import CustomError from '../customError';
-
-let MAX_OPEN_FD_NUM = 222;
+import { limitOpenHandles, normalizeLimit } from './openHandleLimit';
 
 // ssh2 refuses an encrypted key without a passphrase
 // ("Encrypted ... key detected, but no passphrase given").
@@ -18,8 +17,6 @@ export function isEncryptedKeyWithoutPassphrase(privateKey: string): boolean {
 export default class SSHClient extends RemoteClient {
   private sftp: any;
   private hoppingClients: SSHClient[];
-  private _opendFdNum: number = 0;
-  private _queuedFdRequireCall: Array<(...args: any[]) => any> = [];
 
   _initClient() {
     return new Client();
@@ -97,9 +94,11 @@ export default class SSHClient extends RemoteClient {
         await this._loadPrivateKey(curOpt, fs);
         this._throwIfEnded();
 
-        const client = new SSHClient(curOpt);
+        // Only the connection that serves the files keeps a limit.
+        const { limitOpenFilesOnRemote, ...hopOption } = curOpt;
+        const client = new SSHClient(hopOption);
         this.hoppingClients.push(client);
-        await client.connect({ ...curOpt, sock }, config);
+        await client.connect({ ...hopOption, sock }, config);
         // Without this hop, the next ones cannot be reached.
         client.onDisconnected(() => this.end());
         if (client._isEnded) {
@@ -128,11 +127,20 @@ export default class SSHClient extends RemoteClient {
     // its `close` event invalidates the cached file system.
     this.sftp.on('close', () => this._client.end());
 
-    if (lastOption.limitOpenFilesOnRemote) {
-      if (typeof lastOption.limitOpenFilesOnRemote !== 'boolean') {
-        MAX_OPEN_FD_NUM = Math.max(127, lastOption.limitOpenFilesOnRemote);
-      }
-      this._limitSftpFileDescriptor();
+    // The last hop gives its own value, or keeps the one of the root entry.
+    const limit = normalizeLimit(
+      lastOption.limitOpenFilesOnRemote !== undefined
+        ? lastOption.limitOpenFilesOnRemote
+        : option.limitOpenFilesOnRemote
+    );
+    if (limit !== undefined) {
+      limitOpenHandles(this.sftp, limit);
+      // The limit listens to the fatal errors of the channel, which ssh2 would
+      // otherwise throw to the connection. End the connection as it would,
+      // once ssh2 has failed the pending requests.
+      this.sftp.on('error', error => {
+        process.nextTick(() => this._client.emit('error', error));
+      });
     }
   }
 
@@ -205,68 +213,6 @@ export default class SSHClient extends RemoteClient {
   //     });
   //   });
   // }
-
-  private _limitSftpFileDescriptor() {
-    if (!this.sftp) {
-      return;
-    }
-
-    const sftp = this.sftp;
-    sftp._stream.open = this._hookCallForRequestFileDescriptor(
-      sftp._stream.open
-    );
-    sftp._stream.opendir = this._hookCallForRequestFileDescriptor(
-      sftp._stream.opendir
-    );
-    sftp._stream.close = this._hookCallForReleaseFileDescriptor(
-      sftp._stream.close
-    );
-  }
-
-  private _hookCallForReleaseFileDescriptor(fn) {
-    const self = this;
-    return function releaseFileDescriptor() {
-      const last = arguments.length - 1;
-      const args = Array.prototype.slice.call(arguments, 0, last);
-      const cb = arguments[last];
-      function wrapped() {
-        // 队列到下一周期执行, 确保 cb 先执行.
-        Promise.resolve().then(() => {
-          if (self._queuedFdRequireCall.length > 0) {
-            const queuedCall = self._queuedFdRequireCall.pop()!;
-            queuedCall();
-          }
-        });
-        self._opendFdNum -= 1;
-        cb.apply(this, arguments);
-      }
-      args.push(wrapped);
-      return fn.apply(this, args);
-    };
-  }
-
-  private _hookCallForRequestFileDescriptor(fn) {
-    const self = this;
-    return function requestFileDescriptor() {
-      const last = arguments.length - 1;
-      const args = Array.prototype.slice.call(arguments, 0, last);
-      const cb = arguments[last];
-      function wrapped() {
-        self._opendFdNum += 1;
-        cb.apply(this, arguments);
-      }
-      args.push(wrapped);
-
-      if (self._opendFdNum >= MAX_OPEN_FD_NUM) {
-        self._queuedFdRequireCall.push(() => {
-          fn.apply(this, args);
-        });
-        return;
-      }
-
-      return fn.apply(this, args);
-    };
-  }
 
   private async _connectSSHClient(
     client,
