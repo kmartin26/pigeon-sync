@@ -411,11 +411,12 @@ describeWithSsh('the user and the host in the commands of ssh', () => {
   });
 
   test.each([
-    ['élise', 'target.invalid', ['élise', 'target.invalid']],
-    ['a.b-c_d@corp', 'host-a.b:c.invalid', ['a.b-c_d@corp', 'host-a.b:c.invalid']],
-    // A shell drops the backslash, and runs nothing.
-    ['DOMAIN\\user', 'target.invalid', ['DOMAINuser', 'target.invalid']],
-  ])('%s at %s', (username, host, expected) => {
+    ['élise', 'target.invalid', ['élise', 'target.invalid'], false],
+    ['a.b-c_d@corp', 'host-a.b:c.invalid', ['a.b-c_d@corp', 'host-a.b:c.invalid'], false],
+    // A shell drops the backslash, and runs nothing. OpenSSH 9.6 refuses the
+    // name before it runs ProxyCommand, OpenSSH 10 passes it.
+    ['DOMAIN\\user', 'target.invalid', ['DOMAINuser', 'target.invalid'], true],
+  ])('%s at %s', (username, host, expected, mayBeRefused) => {
     fs.rmSync(recordFile, { force: true });
     const options = [
       'IdentityFile=none',
@@ -438,6 +439,11 @@ describeWithSsh('the user and the host in the commands of ssh', () => {
       timeout: 10000,
     });
     expect(result.error).toBeUndefined();
+    if (mayBeRefused && !fs.existsSync(recordFile)) {
+      expect(result.stderr.toString()).toContain('remote username contains invalid characters');
+      expect(fs.readdirSync(work)).toEqual(['record.sh']);
+      return;
+    }
     expect(fs.readFileSync(recordFile, 'utf8').split('\0').slice(0, -1)).toEqual(expected);
     expect(fs.readdirSync(work).sort()).toEqual(['record', 'record.sh']);
   });
