@@ -144,7 +144,34 @@ describe('the core boundary check', () => {
     // Already contaminated through host.ts, which imports vscode.
     files['src/core/b.ts'] += "import 'vscode';\n";
 
-    expect(problemsOf(files, baseline)).toEqual(['New import of a forbidden target: src/core/b.ts > vscode']);
+    expect(problemsOf(files, baseline)).toEqual([
+      'New dependency: src/core/a.ts > src/core/b.ts > vscode',
+      'New dependency: src/core/b.ts > vscode',
+      'New import of a forbidden target: src/core/b.ts > vscode',
+    ]);
+  });
+
+  test('finds a recorded core file that reaches a new forbidden target through a recorded import', () => {
+    const files = cleanFiles({
+      'src/helper/select.ts': "import 'vscode';\n",
+      'src/core/a.ts': "import '../helper/select';\n",
+      'src/core/b.ts': "import '../host';\n",
+    });
+    const baseline = currentBaseline(analyze(memoryHost(files)));
+    files['src/core/b.ts'] += "import '../helper/select';\n";
+
+    expect(problemsOf(files, baseline)).toEqual(['New dependency: src/core/b.ts > src/helper/select.ts > vscode']);
+  });
+
+  test('follows a declaration file that a core file imports', () => {
+    const problems = problemsOf(
+      cleanFiles({
+        'src/core/b.ts': "export type EditorUri = import('./editor').EditorUri;\n",
+        'src/core/editor.d.ts': "export type EditorUri = import('vscode').Uri;\n",
+      })
+    );
+
+    expect(problems).toContain('New dependency: src/core/b.ts > src/core/editor.d.ts > vscode');
   });
 
   test('finds a new import of a forbidden target outside the core', () => {
@@ -153,6 +180,8 @@ describe('the core boundary check', () => {
     files['src/logger.ts'] += "import './host';\n";
 
     expect(problemsOf(files, baseline)).toEqual([
+      'New dependency: src/core/a.ts > src/core/b.ts > src/logger.ts > src/host.ts',
+      'New dependency: src/core/b.ts > src/logger.ts > src/host.ts',
       'New import of a forbidden target: src/core/b.ts > src/logger.ts > src/host.ts',
     ]);
   });
@@ -195,12 +224,22 @@ describe('the core boundary check', () => {
     expect(problems).toEqual(["src/core/b.ts: cannot resolve './missing'."]);
   });
 
-  test('fails on a recorded file that no longer reaches a forbidden target', () => {
-    const baseline = { contaminated: ['src/core/b.ts', 'src/core/gone.ts'], edges: [] };
+  test('fails on a recorded core file that no longer reaches a forbidden target', () => {
+    const files = cleanFiles({ 'src/core/b.ts': "import '../host';\n" });
+    const baseline = {
+      contaminated: [
+        // a.ts imports b.ts.
+        ['src/core/a.ts', 'src/host.ts'],
+        ['src/core/b.ts', 'src/host.ts'],
+        ['src/core/b.ts', 'vscode'],
+        ['src/core/gone.ts', 'vscode'],
+      ],
+      edges: [['src/core/b.ts', 'src/host.ts']],
+    };
 
-    expect(problemsOf(cleanFiles(), baseline)).toEqual([
-      'Remove src/core/b.ts from "contaminated": it no longer reaches a forbidden target.',
-      'Remove src/core/gone.ts from "contaminated": it no longer reaches a forbidden target.',
+    expect(problemsOf(files, baseline)).toEqual([
+      'Remove [src/core/b.ts, vscode] from "contaminated": this core file no longer reaches this target.',
+      'Remove [src/core/gone.ts, vscode] from "contaminated": this core file no longer reaches this target.',
     ]);
   });
 
@@ -220,7 +259,11 @@ describe('the core boundary check', () => {
     });
 
     expect(currentBaseline(analyze(memoryHost(files)))).toEqual({
-      contaminated: ['src/core/a.ts', 'src/core/b.ts'],
+      contaminated: [
+        ['src/core/a.ts', 'src/ui/output.ts'],
+        ['src/core/b.ts', 'src/host.ts'],
+        ['src/core/b.ts', 'vscode'],
+      ],
       edges: [
         ['src/core/b.ts', 'src/host.ts'],
         ['src/core/b.ts', 'vscode'],

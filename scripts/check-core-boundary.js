@@ -215,11 +215,9 @@ function analyze(host) {
             chains.set(target, chainTo(file).concat(target));
           }
         } else if (!parents.has(target)) {
+          // A declaration file is followed too: its types can come from vscode.
           parents.set(target, file);
-          // Declaration files only describe types.
-          if (!target.endsWith('.d.ts')) {
-            queue.push(target);
-          }
+          queue.push(target);
         }
       });
     }
@@ -233,7 +231,9 @@ function analyze(host) {
 
 function currentBaseline(result) {
   return {
-    contaminated: Array.from(result.contaminated.keys()).sort(),
+    contaminated: Array.from(result.contaminated.entries())
+      .flatMap(([file, chains]) => Array.from(chains.keys()).map(target => [file, target]))
+      .sort((a, b) => (a.join('\n') < b.join('\n') ? -1 : 1)),
     edges: Array.from(result.edges.values())
       .map(({ from, to }) => [from, to])
       .sort((a, b) => (a.join('\n') < b.join('\n') ? -1 : 1)),
@@ -244,25 +244,28 @@ function currentBaseline(result) {
 function compare(result, baseline) {
   const problems = [];
   const show = chain => chain.join(' > ');
-  const listed = new Set(baseline.contaminated);
+  const listed = new Set(baseline.contaminated.map(([file, target]) => `${file} -> ${target}`));
   const listedEdges = new Set(baseline.edges.map(([from, to]) => `${from} -> ${to}`));
 
   result.unresolved.forEach(({ file, specifier }) => {
     problems.push(`${file}: cannot resolve '${specifier}'.`);
   });
   result.contaminated.forEach((chains, file) => {
-    if (!listed.has(file)) {
-      chains.forEach(chain => problems.push(`New dependency: ${show(chain)}`));
-    }
+    chains.forEach((chain, target) => {
+      if (!listed.has(`${file} -> ${target}`)) {
+        problems.push(`New dependency: ${show(chain)}`);
+      }
+    });
   });
   result.edges.forEach(({ chain }, edge) => {
     if (!listedEdges.has(edge)) {
       problems.push(`New import of a forbidden target: ${show(chain)}`);
     }
   });
-  baseline.contaminated.forEach(file => {
-    if (!result.contaminated.has(file)) {
-      problems.push(`Remove ${file} from "contaminated": it no longer reaches a forbidden target.`);
+  baseline.contaminated.forEach(([file, target]) => {
+    const chains = result.contaminated.get(file);
+    if (!chains || !chains.has(target)) {
+      problems.push(`Remove [${file}, ${target}] from "contaminated": this core file no longer reaches this target.`);
     }
   });
   baseline.edges.forEach(([from, to]) => {
