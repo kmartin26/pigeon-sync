@@ -141,6 +141,10 @@ Absolute path to your SSH configuration file.
 ### sshCustomParams
 Extra parameters appended to the SSH command used by "Open SSH in Terminal".
 
+The value is typed into the shell of the terminal as is, so it can run any command. Only use a configuration that you trust.
+
+`${remotePath}` in the value is replaced with `remotePath`. The command is then refused unless `remotePath` contains only letters (accents included), digits, `_`, `.`, `/`, `:`, `+` and `-`, and does not start with `-` or `+`. To use another remote path, write it in the value itself. The editor suggests `"cd "${remotePath}"; exec \$SHELL -l"`, which leaves `${remotePath}` unquoted.
+
 | Key | Value |
 | --- | --- |
 | *sshCustomParams* | *string* |

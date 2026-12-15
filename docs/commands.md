@@ -96,6 +96,16 @@ Stop the current transfers (upload and download).
 ### SFTP: Open SSH in Terminal
 Open a terminal in VSCode and auto login to a specific server.
 
+The command types an `ssh` command line into the terminal. It is refused, with an error, when a value could be interpreted by the shell of the terminal or by `ssh`:
+
+- `host`: only ASCII letters, digits, `.`, `_`, `:` and `-`, and not starting with `-`.
+- `username`: only letters (accents included), digits, `.`, `_`, `@`, `-` and a `\` that is neither doubled nor last (as in `DOMAIN\user`), and not starting with `-` or `\`.
+- `port`: an integer from 1 to 65535.
+- `privateKeyPath` or `localPrivateKeyPath`, when `agent` is not set: only letters (accents included), digits, spaces, `_ . / : = , @ # ~ ' ( ) [ ] { } & + -` and a `\` that is neither doubled nor last. The path is checked as it is sent: on macOS and Linux, its `\` are first changed to `/`.
+- `remotePath`, when `sshCustomParams` uses `${remotePath}`: see [sshCustomParams](sftp_configuration.md#sshcustomparams).
+
+The command does not support `hop`, and is refused for a configuration whose `hop` is not empty. Earlier versions opened the first host (the bastion) instead of the server of the configuration. To open a terminal on the bastion, use a configuration without `hop`, or run `ssh` yourself.
+
 
 ## Alt commands
 An alternative command can be found when pressing `Alt` while opening a menu.
