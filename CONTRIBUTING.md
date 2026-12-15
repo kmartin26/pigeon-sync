@@ -191,9 +191,11 @@ The check is static, with these limits:
 - An import used only for its types counts, although TypeScript removes it
   from the output. Today, `src/core/fs/remoteFileSystem.ts` is listed for this
   reason only.
-- A new import is not reported if it adds no recorded pair: the core file
-  already reaches every forbidden target that the imported module reaches, and
-  every import of a forbidden target behind it is already listed in `edges`.
+- A new import makes no difference with the recorded list if it adds no pair:
+  the core file already reaches every forbidden target that the imported module
+  reaches, and every import of a forbidden target behind it is already listed
+  in `edges`. The check still fails if a relative import behind it cannot be
+  resolved.
 - Declaration files (`.d.ts`) are followed when a file imports them, but they
   are not checked on their own. Files other than `.ts`, such as `.js`, are
   followed when a file imports them, but are not checked on their own.
