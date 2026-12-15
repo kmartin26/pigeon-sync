@@ -1,7 +1,57 @@
 import * as Client from 'ftp';
 import RemoteClient, { ConnectOption } from './remoteClient';
 
+// A command is a line ended by CRLF: a line break in an argument would make the
+// server run the rest as another command, and some servers cut it at a NUL.
+export function hasLineBreakOrNul(text: string): boolean {
+  return /[\r\n\0]/.test(text);
+}
+
+// The error tells only the verb: the arguments can hold a password.
+function refuseCommand(cmd: string, cb: (err: Error) => void) {
+  const verb = cmd.split(/[\s\0]/, 1)[0];
+  const error = new Error(`FTP command ${verb} not sent: it contains a line break or NUL`);
+  process.nextTick(() => cb(error));
+}
+
+// The callback of `list`, `get` and `_store`, found as the library finds it: the
+// argument after the path, or after `zcomp`.
+function callbackOf(args: any[], index: number) {
+  return typeof args[index] === 'function' ? args[index] : args[index + 1];
+}
+
+// The library opens a data connection before it sends LIST, RETR or STOR: a
+// command that cannot be sent is refused before.
+const list = Client.prototype.list;
+Client.prototype.list = function(...args: any[]) {
+  if (typeof args[0] === 'string' && hasLineBreakOrNul(args[0])) {
+    return refuseCommand('LIST', callbackOf(args, 1));
+  }
+  return list.apply(this, args);
+};
+
+const get = Client.prototype.get;
+Client.prototype.get = function(...args: any[]) {
+  if (typeof args[0] === 'string' && hasLineBreakOrNul(args[0])) {
+    return refuseCommand('RETR', callbackOf(args, 1));
+  }
+  return get.apply(this, args);
+};
+
+const store = Client.prototype._store;
+Client.prototype._store = function(...args: any[]) {
+  if (typeof args[0] === 'string' && hasLineBreakOrNul(args[0])) {
+    return refuseCommand(args[0], callbackOf(args, 2));
+  }
+  return store.apply(this, args);
+};
+
 Client.prototype._send = function(cmd: string, cb: (err: Error) => void, promote: boolean) {
+  // Nothing is sent nor queued, and the keepalive goes on.
+  if (cmd !== undefined && hasLineBreakOrNul(cmd)) {
+    refuseCommand(cmd, cb);
+    return;
+  }
   clearTimeout(this._keepalive);
   if (cmd !== undefined) {
     const request = { cmd: cmd, cb: cb, isSent: false };
