@@ -160,8 +160,10 @@ also run alone:
 node scripts/check-core-boundary.js
 ```
 
-The script lists the imports of every file in `src/core` with the TypeScript
-package, follows the relative ones, and stops at a forbidden target: the
+The script parses every file in `src/core` with the TypeScript compiler and
+lists its imports, re-exports, `import()` and `require()` calls and
+`import('...')` types. It follows the relative ones, compares paths with the
+case that is on disk, and stops at a forbidden target: the
 `vscode` package, `src/host.ts`, `src/app.ts`, `src/extension.ts`,
 `src/initCommands.ts`, or a file under `src/ui/`, `src/modules/`,
 `src/commands/` or `src/fileHandlers/`. Other packages are not followed.
@@ -190,7 +192,7 @@ The check is static, with these limits:
 - A listed file that imports another listed module adds no entry, so it is not
   reported.
 - `require()` and `import()` are followed only with a literal argument.
-  `require.context` and JSON imports are not followed.
+  `require.context` and JSON files are not followed.
 
 ### Run the extension manually
 

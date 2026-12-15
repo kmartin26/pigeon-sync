@@ -11,6 +11,7 @@ jest.mock('fs');
 
 const fs = require('fs');
 const os = require('os');
+const path = require('path');
 const { vol } = require('memfs');
 // `src/core` must be loaded first: the modules import each other.
 require('../../src/core');
@@ -31,6 +32,11 @@ const BASE = {
   username: 'user',
   remotePath: '/var/www/app',
 };
+
+// Local paths resolved by the extension use the native path module: a key path
+// is resolved with path.resolve, a context with path.join and path.normalize.
+const resolved = fsPath => path.resolve(fsPath);
+const normalized = fsPath => path.normalize(fsPath);
 
 const ENV_NAMES = ['PIGEON_TEST_AGENT', 'PIGEON_TEST_EMPTY', 'PIGEON_TEST_MISSING'];
 
@@ -179,7 +185,9 @@ describe('C3 contexts', () => {
       { ...BASE, name: 'root entry' },
     ]);
 
-    expect(list.map(service => service.baseDir)).toEqual(['/ws/public', '/srv/other', '/outside', '/ws']);
+    expect(list.map(service => service.baseDir)).toEqual(
+      ['/ws/public', '/srv/other', '/outside', '/ws'].map(normalized)
+    );
     expect(list.map(service => service.workspace)).toEqual(['/ws', '/ws', '/ws', '/ws']);
     expect(list[3].name).toBe('root entry');
     list.forEach(service => {
@@ -300,7 +308,7 @@ describe('C5 hops', () => {
 
     // The host of the root is the first connection: the bastion.
     expect(config.host).toBe('bastion.example.test');
-    expect(config.privateKeyPath).toBe('/ws/keys/root');
+    expect(config.privateKeyPath).toBe(resolved('/ws/keys/root'));
     // A hop key is read on the preceding host: its path is not resolved.
     expect(config.hop).toEqual({
       host: 'target.example.test',
@@ -321,10 +329,10 @@ describe('C5 hops', () => {
       ],
     });
 
-    expect(config.localPrivateKeyPath).toBe(`${HOME}/.ssh/id_root`);
+    expect(config.localPrivateKeyPath).toBe(resolved(`${HOME}/.ssh/id_root`));
     expect(config.hop).toEqual([
-      { host: 'a.example.test', port: 2222, localPrivateKeyPath: '/ws/keys/a' },
-      { host: 'b.example.test', port: 22, localPrivateKeyPath: `${HOME}/keys/b` },
+      { host: 'a.example.test', port: 2222, localPrivateKeyPath: resolved('/ws/keys/a') },
+      { host: 'b.example.test', port: 22, localPrivateKeyPath: resolved(`${HOME}/keys/b`) },
     ]);
     expect(homedir).toHaveBeenCalled();
   });
@@ -339,15 +347,17 @@ describe('C5 hops', () => {
     const config = await resolve({ ...BASE, privateKeyPath: 'keys/remote', localPrivateKeyPath: 'keys/local' });
 
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"privateKeyPath" and "localPrivateKeyPath"'));
-    expect(config.privateKeyPath).toBe('/ws/keys/remote');
-    expect(config.localPrivateKeyPath).toBe('/ws/keys/local');
+    expect(config.privateKeyPath).toBe(resolved('/ws/keys/remote'));
+    expect(config.localPrivateKeyPath).toBe(resolved('/ws/keys/local'));
   });
 });
 
 describe('C6 SSH config', () => {
   const SSH_CONFIG_TEXT = [
     'Host *',
-    '  User star',
+    '  HostName wildcard.example.test',
+    'Host *.example.test',
+    '  HostName pattern.example.test',
     'host lower',
     '  HostName lower.example.test',
     'Host alias',
@@ -379,7 +389,7 @@ describe('C6 SSH config', () => {
       host: 'real.example.test',
       port: 2200,
       username: 'sshuser',
-      privateKeyPath: `${HOME}/.ssh/id_alias`,
+      privateKeyPath: resolved(`${HOME}/.ssh/id_alias`),
       // current behavior: kept as strings, under these names.
       keepalive: '30',
       connTimeout: '5',
@@ -396,14 +406,14 @@ describe('C6 SSH config', () => {
       host: 'real.example.test',
       port: 22,
       username: 'mine',
-      privateKeyPath: '/ws/keys/mine',
+      privateKeyPath: resolved('/ws/keys/mine'),
     });
   });
 
   test('resolves a relative IdentityFile from the workspace folder', async () => {
     const config = await resolve({ ...BASE, host: 'relative' }, sshFiles);
 
-    expect(config.privateKeyPath).toBe('/ws/keys/id_relative');
+    expect(config.privateKeyPath).toBe(resolved('/ws/keys/id_relative'));
   });
 
   test('keeps the value as the SSH config parser gives it', async () => {
@@ -417,6 +427,7 @@ describe('C6 SSH config', () => {
     ['a lower-case keyword', 'lower'],
     ['a section with several names', 'multi'],
     ['a wildcard section', 'unknown'],
+    ['a section with a pattern', 'web.example.test'],
   ])('ignores %s', async (_, hostName) => {
     const config = await resolve({ ...BASE, host: hostName }, sshFiles);
 
@@ -431,9 +442,9 @@ describe('C6 SSH config', () => {
   });
 
   test.each([
-    ['a path under the home folder', '~/custom/ssh_config', `${HOME}/custom/ssh_config`],
-    ['an absolute path', '/etc/pigeon/ssh_config', '/etc/pigeon/ssh_config'],
-  ])('reads sshConfigPath given as %s', async (_, sshConfigPath, file) => {
+    ['a path under the home folder', '~/custom/ssh_config', `${HOME}/custom/ssh_config`, true],
+    ['an absolute path', '/etc/pigeon/ssh_config', '/etc/pigeon/ssh_config', false],
+  ])('reads sshConfigPath given as %s', async (_, sshConfigPath, file, usesHome) => {
     const config = await resolve(
       { ...BASE, host: 'alias', sshConfigPath },
       { [file]: 'Host alias\n  HostName custom.example.test\n' }
@@ -441,6 +452,7 @@ describe('C6 SSH config', () => {
 
     expect(config.host).toBe('custom.example.test');
     expect(warn).not.toHaveBeenCalled();
+    expect(homedir.mock.calls.length > 0).toBe(usesHome);
   });
 
   test('reads a relative sshConfigPath as it is', async () => {
@@ -487,9 +499,13 @@ describe('C7 remote setting', () => {
   let getUserSetting;
 
   beforeEach(() => {
-    getUserSetting = jest.spyOn(host, 'getUserSetting').mockImplementation(() => ({
-      get: name => REMOTES[name],
-    }));
+    const original = host.getUserSetting;
+    // Only the setting of the remotes is replaced.
+    getUserSetting = jest
+      .spyOn(host, 'getUserSetting')
+      .mockImplementation((section, ...rest) =>
+        section === 'remotefs.remote' ? { get: name => REMOTES[name] } : original(section, ...rest)
+      );
   });
 
   test('fills the values that sftp.json does not set', async () => {
@@ -511,6 +527,7 @@ describe('C7 remote setting', () => {
   test('keeps the values of sftp.json', async () => {
     const config = await resolve({ remote: 'box', host: 'mine.example.test', username: 'me', remotePath: '/r' });
 
+    expect(getUserSetting).toHaveBeenCalledWith('remotefs.remote');
     expect(config).toMatchObject({ host: 'mine.example.test', username: 'me', port: 2121 });
   });
 
@@ -518,6 +535,7 @@ describe('C7 remote setting', () => {
     const [service] = await load({ ...BASE, remote: 'nope' });
 
     expect(() => service.getConfig()).toThrow(new Error('Can\'t not find remote "nope"'));
+    expect(getUserSetting).toHaveBeenCalledWith('remotefs.remote');
   });
 });
 
@@ -546,7 +564,7 @@ describe('C8 agent', () => {
 
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"agent" and "privateKey"'));
     expect(config.agent).toBe('/tmp/agent.sock');
-    expect(config.privateKeyPath).toBe('/ws/keys/id');
+    expect(config.privateKeyPath).toBe(resolved('/ws/keys/id'));
   });
 });
 
@@ -557,7 +575,7 @@ describe('C9 ignoreFile', () => {
       { [`${WORKSPACE}/.pigeonignore`]: '*.bak\ncache/\n' }
     );
 
-    expect(config.ignoreFile).toBe('/ws/.pigeonignore');
+    expect(config.ignoreFile).toBe(resolved('/ws/.pigeonignore'));
     expect(config.ignore('/ws/public/a.bak', 'local')).toBe(true);
     expect(config.ignore('/ws/public/cache', 'local', true)).toBe(true);
     expect(config.ignore('/ws/public/a.txt', 'local')).toBe(false);
@@ -567,7 +585,7 @@ describe('C9 ignoreFile', () => {
     const [service] = await load({ ...BASE, ignoreFile: '.missing' });
 
     expect(() => service.getConfig()).toThrow(
-      new Error('File /ws/.missing not found. Check your config of "ignoreFile"')
+      new Error(`File ${resolved('/ws/.missing')} not found. Check your config of "ignoreFile"`)
     );
   });
 });

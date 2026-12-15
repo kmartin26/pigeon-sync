@@ -79,6 +79,8 @@ describe('the core boundary check', () => {
     ['an import without binding', "import 'vscode';\n"],
     ['a named re-export', "export { Uri } from 'vscode';\n"],
     ['a re-export of everything', "export * from 'vscode';\n"],
+    ['a namespace re-export', "export * as vs from 'vscode';\n"],
+    ['an import type', "export type U = typeof import('vscode');\n"],
     ['an import assignment', "import vscode = require('vscode');\n"],
     ['a dynamic import', "export const load = () => import('vscode');\n"],
     ['a require call', "const vscode = require('vscode');\n"],
@@ -100,6 +102,7 @@ describe('the core boundary check', () => {
     ['src/ui/output.ts', "import { print } from '../ui/output';\n"],
     ['src/modules/config.ts', "const config = require('../modules/config');\n"],
     ['src/commands/shared.ts', "export * from '../commands/shared';\n"],
+    ['src/host.ts', "export * as host from '../host';\n"],
     ['src/fileHandlers/index.ts', "import '../fileHandlers';\n"],
   ])('finds a new dependency on %s', (target, source) => {
     const files = cleanFiles({ 'src/core/b.ts': source, [target]: 'export const x = 1;\n' });
@@ -152,6 +155,32 @@ describe('the core boundary check', () => {
     expect(problemsOf(files, baseline)).toEqual([
       'New import of a forbidden target: src/core/b.ts > src/logger.ts > src/host.ts',
     ]);
+  });
+
+  test('finds a forbidden target imported with another case on a case-insensitive file system', () => {
+    const files = cleanFiles({
+      'src/core/b.ts': "import { state } from '../MODULES/appState';\n",
+      'src/modules/appState.ts': 'export const state = 1;\n',
+    });
+    const host = memoryHost(files);
+    const byCase = new Map(Object.keys(files).map(file => [file.toLowerCase(), file]));
+    const caseInsensitive = {
+      ...host,
+      fileExists: file => byCase.has(file.toLowerCase()),
+      readFile: file => host.readFile(byCase.get(file.toLowerCase())),
+      canonical: file => byCase.get(file.toLowerCase()),
+    };
+
+    expect(check(caseInsensitive, EMPTY).problems).toContain('New dependency: src/core/b.ts > src/modules/appState.ts');
+  });
+
+  test('does not follow a JSON file', () => {
+    const files = cleanFiles({
+      'src/core/b.ts': "const settings = require('./settings.json');\nimport data from '../data.json';\n",
+      'src/core/settings.json': '{}\n',
+    });
+
+    expect(problemsOf(files)).toEqual([]);
   });
 
   test('ignores the packages other than vscode', () => {

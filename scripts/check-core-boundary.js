@@ -2,10 +2,10 @@
 // layers of the extension, beyond the dependencies recorded in
 // core-boundary-baseline.json. See "Check the core boundary" in CONTRIBUTING.md.
 //
-// The check is static. It lists the imports of each file with the TypeScript
-// package, resolves the relative ones, and follows them. It does not prove that
-// a module loads without VS Code: an import used only for its types counts as a
-// dependency, although TypeScript removes it from the output.
+// The check is static. It lists the imports of each file with the parser of the
+// TypeScript package, resolves the relative ones, and follows them. It does not
+// prove that a module loads without VS Code: an import used only for its types
+// counts as a dependency, although TypeScript removes it from the output.
 //
 //   node scripts/check-core-boundary.js           check, exit 1 on a difference
 //   node scripts/check-core-boundary.js --print   print the current dependencies
@@ -51,6 +51,41 @@ function isRelative(specifier) {
   return specifier.startsWith('./') || specifier.startsWith('../') || specifier === '.' || specifier === '..';
 }
 
+// A JSON file has no imports: it is not followed.
+function isJson(specifier) {
+  return specifier.endsWith('.json');
+}
+
+// The module specifiers of a file: `import` (types included), `export ... from`
+// (`export * as x from` included), `import x = require()`, `import()` and
+// `require()` with a literal argument, and `import('x')` types.
+function specifiersOf(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  const specifiers = [];
+  const add = node => {
+    if (node && ts.isStringLiteralLike(node)) {
+      specifiers.push(node.text);
+    }
+  };
+  const visit = node => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      add(node.moduleSpecifier);
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      add(node.moduleReference.expression);
+    } else if (ts.isCallExpression(node) && node.arguments.length > 0) {
+      const callee = node.expression;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) {
+        add(node.arguments[0]);
+      }
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      add(node.argument.literal);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return specifiers;
+}
+
 function isCoreSource(file) {
   return (
     file.startsWith(`${CORE_DIR}/`) &&
@@ -62,7 +97,14 @@ function isCoreSource(file) {
 
 // Access to the files of the repository, with paths relative to its root.
 function createFileHost(root) {
+  const realRoot = fs.realpathSync.native(root);
   return {
+    // The path with the case of the file system: on a case-insensitive one,
+    // `../MODULES/x` resolves to `src/modules/x.ts`.
+    canonical(file) {
+      const real = fs.realpathSync.native(path.join(root, file));
+      return path.relative(realRoot, real).split(path.sep).join('/');
+    },
     readFile: file => fs.readFileSync(path.join(root, file), 'utf8'),
     fileExists(file) {
       try {
@@ -102,7 +144,11 @@ function createResolver(host) {
       COMPILER_OPTIONS,
       resolutionHost
     );
-    return resolvedModule ? toRelative(resolvedModule.resolvedFileName) : null;
+    if (!resolvedModule) {
+      return null;
+    }
+    const target = toRelative(resolvedModule.resolvedFileName);
+    return host.canonical ? host.canonical(target) : target;
   };
 }
 
@@ -114,13 +160,13 @@ function analyze(host) {
   const importsByFile = new Map();
   const unresolved = [];
 
-  // `import`, `import type`, `export ... from`, `import x = require()`, and
-  // `import()` and `require()` with a literal argument.
   function importsOf(file) {
     if (!importsByFile.has(file)) {
-      const { importedFiles } = ts.preProcessFile(host.readFile(file), true, true);
       const targets = [];
-      importedFiles.forEach(({ fileName: specifier }) => {
+      specifiersOf(file, host.readFile(file)).forEach(specifier => {
+        if (isJson(specifier)) {
+          return;
+        }
         if (isRelative(specifier)) {
           const target = resolve(specifier, file);
           if (target === null) {
