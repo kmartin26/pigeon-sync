@@ -7,6 +7,8 @@ const mockServer = {
   reset() {
     this.sockets = [];
     this.commands = [];
+    // Everything written on the control connection.
+    this.written = '';
     // Whether a passive data connection can be made.
     this.canConnectData = true;
     // The answer to an ABOR while no transfer runs.
@@ -102,6 +104,7 @@ mockServer.receive = function (socket, text) {
   if (socket !== this.control) {
     return;
   }
+  this.written += text;
   for (const line of text.split('\r\n').filter(Boolean)) {
     const [command] = line.split(' ');
     this.commands.push(command);
@@ -120,6 +123,8 @@ mockServer.receive = function (socket, text) {
       const port = this.port;
       const reply = this.pasvReply || `227 Entering Passive Mode (127,0,0,1,${port >> 8},${port & 255})`;
       this.later(() => this.reply(reply));
+    } else if (command === 'DELE' || command === 'RMD') {
+      this.reply('250 Done');
     } else if (command === 'NOOP') {
       this.later(() => this.reply('200 NOOP ok'));
     } else if (command === 'LIST') {
@@ -407,5 +412,132 @@ describe('an FTP connection', () => {
     expect(mockServer.commands).not.toContain('STOR');
     mockServer.pasvReply = undefined;
     expect(await names(ftp, '/b')).toEqual(['a.txt']);
+  });
+
+  describe('with a line break or NUL in a command', () => {
+    const refusal = verb => `FTP command ${verb} not sent: it contains a line break or NUL`;
+
+    // Only the CRLF that ends each command.
+    function expectNoLineBreakInCommands() {
+      expect(mockServer.written.split('\r\n').join('')).not.toMatch(/[\r\n\0]/);
+    }
+
+    test.each([
+      ['CR', 'a\rb'],
+      ['LF', 'a\nDELE b'],
+      ['CRLF', 'a\r\nDELE b'],
+      ['NUL', 'a\0b'],
+    ])('does not send a command with %s, and runs the commands before and after it', async (name, path) => {
+      const ftp = await connect({ passive: true });
+      const before = call(cb => ftp.list('/before', cb));
+
+      const { error } = await settles(call(cb => ftp.delete(path, cb)));
+
+      expect(error.message).toBe(refusal('DELE'));
+      expect((await settles(before)).value.map(entry => entry.name)).toEqual(['a.txt']);
+      expect(await names(ftp, '/after')).toEqual(['a.txt']);
+      expect(mockServer.commands).not.toContain('DELE');
+      expectNoLineBreakInCommands();
+    });
+
+    test('answers a refused command once, on a later turn', async () => {
+      const ftp = await connect({ passive: true });
+      const cb = jest.fn();
+
+      ftp.delete('a\r\nb', cb);
+
+      expect(cb).not.toHaveBeenCalled();
+      await turn();
+      expect(cb).toHaveBeenCalledTimes(1);
+      await turn();
+      expect(cb).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      ['list(path, cb)', 'LIST', (ftp, path, cb) => ftp.list(path, cb)],
+      ['list(path, zcomp, cb)', 'LIST', (ftp, path, cb) => ftp.list(path, false, cb)],
+      ['list(path, cb, true)', 'LIST', (ftp, path, cb) => ftp.list(path, cb, true)],
+      ['get(path, cb)', 'RETR', (ftp, path, cb) => ftp.get(path, cb)],
+      ['get(path, zcomp, cb)', 'RETR', (ftp, path, cb) => ftp.get(path, false, cb)],
+      ['put(input, path, cb)', 'STOR', (ftp, path, cb) => ftp.put(new Readable({ read() {} }), path, cb)],
+      ['put(input, path, zcomp, cb)', 'STOR', (ftp, path, cb) => ftp.put(new Readable({ read() {} }), path, false, cb)],
+      ['append(input, path, cb)', 'APPE', (ftp, path, cb) => ftp.append(new Readable({ read() {} }), path, cb)],
+    ])('refuses %s before it opens a data connection', async (name, verb, send) => {
+      const ftp = await connect({ passive: true });
+
+      const { error } = await settles(call(cb => send(ftp, '/a\r\nDELE b', cb)));
+
+      expect(error.message).toBe(refusal(verb));
+      expect(mockServer.commands).not.toContain('PASV');
+      expect(mockServer.sockets).toHaveLength(1);
+      expect(await names(ftp, '/after')).toEqual(['a.txt']);
+      expectNoLineBreakInCommands();
+    });
+
+    test.each([
+      ['a refused command', ftp => call(cb => ftp.delete('a\r\nb', cb))],
+      ['a refused listing', ftp => call(cb => ftp.list('/a\r\nb', cb))],
+    ])('keeps the connection alive after %s', async (name, refuse) => {
+      const ftp = await connect({ passive: true, keepalive: 20 });
+
+      await settles(refuse(ftp));
+
+      await until(() => mockServer.commands.includes('NOOP'));
+    });
+
+    // The library deletes a folder with the names that its listing gives. The
+    // listing of the folder is simulated: the parser of the library gives no such
+    // name.
+    test.each([
+      ['a file', { name: 'f\ry', type: '-' }, 'DELE'],
+      ['a folder', { name: 'sub\rx', type: 'd' }, 'LIST'],
+    ])('refuses the deletion of %s whose listed name has a CR', async (name, entry, verb) => {
+      const ftp = await connect({ passive: true });
+      const view = Object.create(ftp);
+      view.list = (path, ...args) =>
+        path === '/del' ? args[args.length - 1](undefined, [entry]) : ftp.list(path, ...args);
+      const cb = jest.fn();
+
+      ftp.rmdir.call(view, '/del', true, cb);
+      await until(() => cb.mock.calls.length > 0);
+      await turn();
+
+      expect(cb).toHaveBeenCalledTimes(1);
+      expect(cb.mock.calls[0][0].message).toBe(refusal(verb));
+      expect(mockServer.commands).not.toContain('PASV');
+      expect(mockServer.commands).not.toContain('RMD');
+      expect(await names(ftp, '/after')).toEqual(['a.txt']);
+      expectNoLineBreakInCommands();
+    });
+
+    test('fails to log in with a password that has a line break, without telling it', async () => {
+      const client = new FTPClient({});
+      clients.push(client);
+
+      const error = await settles(
+        client
+          .connect(
+            { host: '127.0.0.1', port: 21, username: 'user', password: 'secret\r\nDELE b', connectTimeout: 1000 }, // DevSkim: ignore DS162092
+            { askForPasswd: async () => undefined }
+          )
+          .then(() => undefined, err => err)
+      );
+
+      expect(error.message).toBe(refusal('PASS'));
+      expect(error.message).not.toContain('secret');
+      expect(mockServer.commands).toEqual(['USER']);
+      expectNoLineBreakInCommands();
+    });
+
+    test('does not send a login command with a line break after TLS', async () => {
+      const ftp = await connect({ passive: true });
+      ftp._secstate = 'upgraded-tls';
+      const written = mockServer.written;
+
+      const { error } = await settles(call(cb => ftp._send('PASS secret\r\nDELE b', cb, true)));
+
+      expect(error.message).toBe(refusal('PASS'));
+      expect(mockServer.written).toBe(written);
+    });
   });
 });

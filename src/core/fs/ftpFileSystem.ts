@@ -4,6 +4,7 @@ import logger from '../../logger';
 import FileSystem, { FileEntry, FileType, FileStats, FileOption } from './fileSystem';
 import RemoteFileSystem from './remoteFileSystem';
 import { FTPClient } from '../remote-client';
+import { hasLineBreakOrNul } from '../remote-client/ftpClient';
 import { OnEnd } from '../endEvent';
 
 interface FtpFileHandle {
@@ -32,6 +33,17 @@ function toNumMode(rightObj) {
   }, '');
 
   return parseInt(modeStr, 8);
+}
+
+// FTP sends a path in a line of text: a path with a line break or a NUL would
+// send another command, or another path.
+function assertSendable(...paths: string[]) {
+  const path = paths.find(hasLineBreakOrNul);
+  if (path !== undefined) {
+    throw new Error(
+      `FTP cannot send the path ${JSON.stringify(path)}: it contains a line break or NUL`
+    );
+  }
 }
 
 // The library lets the content of a download flow as soon as it gives its
@@ -202,6 +214,8 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   async lstat(path: string): Promise<FileStats> {
+    // The listing of the parent would not tell why the name cannot be found.
+    assertSendable(path);
     if (path === '/') {
       return {
         type: FileType.Directory,
@@ -241,8 +255,10 @@ export default class FTPFileSystem extends RemoteFileSystem {
     return this.lstat(fd.path);
   }
 
-  futimes(fd: FtpFileHandle, _atime: number, mtime: number): Promise<void> {
-    if (!this._supportMFMT) return Promise.resolve();
+  async futimes(fd: FtpFileHandle, _atime: number, mtime: number): Promise<void> {
+    // A path that cannot be sent is not an MFMT that the server does not support.
+    assertSendable(fd.path);
+    if (!this._supportMFMT) return;
 
     return this.atomicSetLastMod(fd.path, new Date(mtime * 1000)).catch(_ => {
       logger.info('Don\'t Support MFMT');
@@ -261,11 +277,19 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   async chmod(path: string, mode: number): Promise<void> {
+    assertSendable(path);
     const command = `CHMOD ${mode.toString(8)} ${path}`;
     return await this.atomicSite(command);
   }
 
   async put(input: Readable, path, _option?: FileOption): Promise<void> {
+    try {
+      assertSendable(path);
+    } catch (error) {
+      // Nothing reads it when the command is refused.
+      input.destroy();
+      throw error;
+    }
     const failure = FileSystem.refuseFailedSource(input);
     if (failure) {
       throw failure;
@@ -317,6 +341,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   async ensureDir(dir: string): Promise<void> {
+    assertSendable(dir);
     return await this._ensureDir(dir, true);
   }
 
@@ -441,6 +466,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   // another operation comes between them. The server replaces the destination of
   // a rename.
   async renameNoReplace(src: string, dest: string, onSend?: () => void): Promise<void> {
+    assertSendable(src, dest);
     const task = async () => {
       const resolver = this.pathResolver;
       const srcEntries = await this.listNow(resolver.dirname(src));
@@ -462,6 +488,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   // the commands of a closed connection without an answer.
   private listNow(dir: string): Promise<FileEntry[]> {
     return new Promise<FileEntry[]>((resolve, reject) => {
+      assertSendable(dir);
       const leaveClient = this.getClient().onEnd(reject);
       this.ftp.list(dir, (err, stats) => {
         leaveClient();
@@ -491,6 +518,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   async renameAtomic(srcPath: string, destPath: string): Promise<void> {
+    assertSendable(srcPath, destPath);
     const task = () =>
       new Promise<void>((resolve, reject) => {
         this.ftp.rename(srcPath, destPath, err => {
@@ -507,6 +535,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
 
   // The result is undefined when the listing is aborted.
   private async atomicList(path: string): Promise<any[] | undefined> {
+    assertSendable(path);
     const task = () =>
       new Promise<any[] | undefined>((resolve, reject) => {
         this.ftp.list(path, (err, stats) => {
@@ -522,6 +551,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   private async atomicGet(path: string): Promise<Readable> {
+    assertSendable(path);
     const task = () =>
       new Promise<Readable>((resolve, reject) => {
         this.ftp.get(path, (err, stream) => {
@@ -541,6 +571,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
     path: string,
     setSending: (isSending: boolean) => void
   ): Promise<void> {
+    assertSendable(path);
     const task = () =>
       new Promise<void>((resolve, reject) => {
         // The source can fail while the upload waits for the connection: the
@@ -564,12 +595,14 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   private async atomicDeleteFile(path: string): Promise<void> {
+    assertSendable(path);
     const task = () => this.answerOf(cb => this.ftp.delete(path, cb));
 
     return this.queue.add(task);
   }
 
   private async atomicMakeDir(path: string): Promise<void> {
+    assertSendable(path);
     const task = () =>
       new Promise<void>((resolve, reject) => {
         this.ftp.mkdir(path, err => {
@@ -588,6 +621,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
     path: string,
     recursive: boolean
   ): Promise<void> {
+    assertSendable(path);
     const task = () => this.answerOf(cb => this.removalClient.rmdir(path, recursive, cb));
 
     return this.queue.add(task);
@@ -600,6 +634,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   private async atomicSetLastMod(path: string, date: Date): Promise<void> {
+    assertSendable(path);
     const task = () =>
       new Promise<void>((resolve, reject) => {
         this.ftp.setLastMod(path, date, err => {
