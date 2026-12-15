@@ -31,6 +31,12 @@
     "remote",
     "pigeon"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "The .vscode/sftp.json file of the workspace can connect to servers, transfer and delete files, and run commands in a terminal."
+    }
+  },
   "activationEvents": [
     "onCommand:sftp.config",
     "workspaceContains:.vscode/sftp.json"

@@ -306,7 +306,7 @@
       },
       "sshCustomParams": {
         "type": "string",
-        "description": "Extra parameters append to SSH command using by \"Open SSH in Terminal\"",
+        "description": "Extra parameters appended to the SSH command of \"Open SSH in Terminal\". Typed into the terminal shell as is.",
         "default": "\"cd \"${remotePath}\"; exec \\$SHELL -l\""
       }
     }
