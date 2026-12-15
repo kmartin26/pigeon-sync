@@ -271,8 +271,15 @@ export default class FTPFileSystem extends RemoteFileSystem {
       throw failure;
     }
     let inputError: Error | undefined;
+    // An ABOR is sent at once, whatever the current command: only the upload
+    // that is being sent may send one. A source that fails before is refused
+    // when the turn comes; one that fails after has nothing to abort.
+    let isSending = false;
     input.once('error', err => {
       inputError = err;
+      if (!isSending) {
+        return;
+      }
       this.ftp.abort(abortErr => {
         if (abortErr) {
           logger.error(abortErr, 'fail to abort');
@@ -281,7 +288,9 @@ export default class FTPFileSystem extends RemoteFileSystem {
     });
 
     try {
-      await this.atomicPut(input, path);
+      await this.atomicPut(input, path, sending => {
+        isSending = sending;
+      });
     } catch (error) {
       // Nothing reads it when the command is refused.
       input.destroy();
@@ -388,6 +397,10 @@ export default class FTPFileSystem extends RemoteFileSystem {
   ): Promise<FileEntry[]> {
     // -al flag only get partially support
     const stats = await this.atomicList(dir);
+    return this.toEntries(dir, stats, strict);
+  }
+
+  private toEntries(dir: string, stats: any[] | undefined, strict: boolean): FileEntry[] {
     if (!Array.isArray(stats)) {
       if (strict) {
         throw new Error(`The listing of ${dir} is incomplete`);
@@ -404,6 +417,65 @@ export default class FTPFileSystem extends RemoteFileSystem {
     return stats
       .filter(item => item.name && item.name !== '.' && item.name !== '..')
       .map(item => this.toFileEntry(this.pathResolver.join(dir, item.name), item));
+  }
+
+  protected get listingCanHideNames(): boolean {
+    return true;
+  }
+
+  // Some servers refuse to list a folder that does not exist (550). This first
+  // check takes it for an empty folder: the check that comes just before the
+  // rename does not, and the folder of the destination exists by then.
+  protected async listForRename(dir: string): Promise<FileEntry[]> {
+    try {
+      return await this.list(dir, { strict: true });
+    } catch (error) {
+      if (error && error.code === 550) {
+        return [];
+      }
+      throw error;
+    }
+  }
+
+  // The check and the rename take a single turn of the queue: no change of
+  // another operation comes between them. The server replaces the destination of
+  // a rename.
+  async renameNoReplace(src: string, dest: string, onSend?: () => void): Promise<void> {
+    const task = async () => {
+      const resolver = this.pathResolver;
+      const srcEntries = await this.listNow(resolver.dirname(src));
+      this.assertCanContinue();
+      const destEntries = await this.listNow(resolver.dirname(dest));
+      this.assertRenameAllowed(src, dest, srcEntries, destEntries);
+      this.assertCanContinue();
+      if (onSend) {
+        onSend();
+      }
+      // The library sends RNTO on the answer to RNFR.
+      await this.answerOf(cb => this.ftp.rename(src, dest, cb));
+    };
+
+    return this.queue.add(task);
+  }
+
+  // A strict listing sent within the current turn of the queue. The library drops
+  // the commands of a closed connection without an answer.
+  private listNow(dir: string): Promise<FileEntry[]> {
+    return new Promise<FileEntry[]>((resolve, reject) => {
+      const leaveClient = this.getClient().onEnd(reject);
+      this.ftp.list(dir, (err, stats) => {
+        leaveClient();
+        if (err) {
+          reject(err);
+          return;
+        }
+        try {
+          resolve(this.toEntries(dir, stats, true));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
   }
 
   async unlink(path: string): Promise<void> {
@@ -464,7 +536,11 @@ export default class FTPFileSystem extends RemoteFileSystem {
     return this.queue.add(task);
   }
 
-  private async atomicPut(input: Readable, path: string): Promise<void> {
+  private async atomicPut(
+    input: Readable,
+    path: string,
+    setSending: (isSending: boolean) => void
+  ): Promise<void> {
     const task = () =>
       new Promise<void>((resolve, reject) => {
         // The source can fail while the upload waits for the connection: the
@@ -473,7 +549,9 @@ export default class FTPFileSystem extends RemoteFileSystem {
         if (failure) {
           return reject(failure);
         }
+        setSending(true);
         this.ftp.put(input, path, err => {
+          setSending(false);
           if (err) {
             return reject(err);
           }

@@ -16,6 +16,14 @@ Upload the current file.
 Upload all files changed or created since the last commit to your Git.
 Can be called by default keyboard shortcut `Ctrl+Alt+U`.
 
+A file renamed in the Git index (for example with `git mv`) is renamed on the remote, over SFTP and FTP only. The renames are done first, one after the other, then the uploads, then the deletions: a file renamed then modified is uploaded under its new name. The folders of the new name are created when needed.
+
+A rename never replaces a remote file. It fails, and changes nothing, when the old name is not a file on the remote or when the new name already exists there. Over FTP, the server can hide or alter some names in its listings, so the rename also fails when either name starts with a dot, has characters other than printable ASCII, starts or ends with a space, or contains `->`; when the path of either folder has `*`, `?`, `[` or `{`, or starts with `-`, which some servers take for a pattern or for options; when the folder of the new name has a name with characters other than printable ASCII; or when the new name exists with another case. The old and new names of a file must have the same configuration, and neither can be a configuration file. A rename is skipped when either name is ignored.
+
+The check and the rename are separate commands: another client can still create the new name in between. Over FTP, most servers then replace it; over SFTP, OpenSSH refuses the rename, but other servers may replace it. A folder created for the new name is kept if the rename fails after.
+
+When a rename fails, the uploads and deletions of its old and new names are skipped, so that nothing replaces the files that the rename kept. The other changes are still uploaded. The failed renames and the skipped changes are listed under `FAILED` in the SFTP output. A rename whose answer is lost, for example when the connection is cut, may have been done: it is listed with `outcome unknown`. Check the remote, then move or upload the files yourself, for example with `SFTP: Upload Active File`: while the rename stays in the Git index, the command tries it again.
+
 ### SFTP: Upload Commit Files
 Pick a branch (the current one is listed first), then one of its last 50 commits, and upload the files added or modified in that commit, with their content as of that commit. The branch only needs to exist in the local repository; it does not need to be checked out.
 
