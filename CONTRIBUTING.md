@@ -150,6 +150,48 @@ check and full test suite. Run the complete CI sequence before marking a code PR
 ready for review when your environment allows it, and report any checks you
 could not run.
 
+### Check the core boundary
+
+The code in `src/core` should not depend on VS Code, so that it can later be
+used outside the editor. `npm test` runs a check of its imports, which you can
+also run alone:
+
+```sh
+node scripts/check-core-boundary.js
+```
+
+The script lists the imports of every file in `src/core` with the TypeScript
+package, follows the relative ones, and stops at a forbidden target: the
+`vscode` package, `src/host.ts`, `src/app.ts`, `src/extension.ts`,
+`src/initCommands.ts`, or a file under `src/ui/`, `src/modules/`,
+`src/commands/` or `src/fileHandlers/`. Other packages are not followed.
+
+The dependencies that exist today are recorded in
+[scripts/core-boundary-baseline.json](scripts/core-boundary-baseline.json):
+
+- `contaminated` lists the core files that reach a forbidden target;
+- `edges` lists the imports of a forbidden target by a file that a core file
+  reaches.
+
+The check fails when a core file or an import of a forbidden target is not in
+this list, when a relative import cannot be resolved, or when an entry is no
+longer true. When a change removes a dependency, remove its entries:
+`node scripts/check-core-boundary.js --print` prints the current list in the
+same format. The list should only shrink. An added entry is a new dependency on
+the editor and must be explained in the pull request.
+
+The check is static, with these limits:
+
+- It does not prove that a module loads without VS Code. The tests also run
+  with the mock of `vscode` in `__mocks__/`.
+- An import used only for its types counts, although TypeScript removes it
+  from the output. Today, `src/core/fs/remoteFileSystem.ts` is listed for this
+  reason only.
+- A listed file that imports another listed module adds no entry, so it is not
+  reported.
+- `require()` and `import()` are followed only with a literal argument.
+  `require.context` and JSON imports are not followed.
+
 ### Run the extension manually
 
 Start the webpack development build and leave it running:
@@ -195,6 +237,26 @@ npm run package
 
 This invokes VSCE, runs the prepublish build, and creates a `.vsix`. Inspect and
 test the package when its contents are affected; leave the artifact uncommitted.
+
+To show which packaged files a change affects, for example a refactoring that
+must only change the bundle, compare its package with the package of its base.
+Build each one from a clean worktree outside the repository, with the same VSCE
+version. Replace `<base>`, `<branch>` and `<version>`, for example `4.1.1`:
+
+```sh
+D=$(mktemp -d)
+for ref in <base> <branch>; do
+  git worktree add --detach "$D/$ref" "$ref"
+  (cd "$D/$ref" && npm ci && npx --yes @vscode/vsce@<version> package --out "$D/$ref.vsix")
+  mkdir "$D/$ref-files" && unzip -q "$D/$ref.vsix" -d "$D/$ref-files"
+done
+diff -r "$D/<base>-files" "$D/<branch>-files"
+```
+
+The `diff` output names the files that were added, removed or changed. An added
+or removed file is a packaging change to explain. For a refactoring, only
+`extension/dist/extension.js` should differ. Then remove the worktrees with
+`git worktree remove`, and the folder.
 Publishing to the Marketplace or Open VSX is a maintainer release action.
 `npm run pub:debug` is a legacy script that force-pushes a remote branch; it must
 not be used as a local packaging or validation command.

@@ -1,0 +1,33 @@
+{
+  "contaminated": [
+    "src/core/fileBaseOperations.ts",
+    "src/core/fileName.ts",
+    "src/core/fileService.ts",
+    "src/core/fs/ftpFileSystem.ts",
+    "src/core/fs/index.ts",
+    "src/core/fs/remoteFileSystem.ts",
+    "src/core/fs/sftpFileSystem.ts",
+    "src/core/index.ts",
+    "src/core/localFs.ts",
+    "src/core/remote-client/index.ts",
+    "src/core/remote-client/sshClient.ts",
+    "src/core/remoteFs.ts",
+    "src/core/transferTask.ts",
+    "src/core/uResource.ts"
+  ],
+  "edges": [
+    ["src/core/fileBaseOperations.ts", "vscode"],
+    ["src/core/fileService.ts", "src/app.ts"],
+    ["src/core/fileService.ts", "src/host.ts"],
+    ["src/core/remoteFs.ts", "src/app.ts"],
+    ["src/core/remoteFs.ts", "src/host.ts"],
+    ["src/core/uResource.ts", "vscode"],
+    ["src/helper/error.ts", "src/host.ts"],
+    ["src/helper/error.ts", "src/ui/output.ts"],
+    ["src/helper/file.ts", "vscode"],
+    ["src/helper/paths.ts", "src/host.ts"],
+    ["src/helper/select.ts", "vscode"],
+    ["src/logger.ts", "src/modules/ext.ts"],
+    ["src/logger.ts", "src/ui/output.ts"]
+  ]
+}
