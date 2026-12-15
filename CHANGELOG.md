@@ -1,3 +1,20 @@
+## 2.2.2 - 2026-12-15
+
+### Breaking changes: Open SSH in Terminal
+`Open SSH in Terminal` types an `ssh` command line into the integrated terminal. It now checks the configuration first, and refuses, with an error that names the option, a value that the shell of the terminal or `ssh` could interpret ([#112](https://github.com/kmartin26/pigeon-sync/issues/112)):
+* A configuration with a non-empty `hop` is refused. The terminal does not go through hops: earlier versions opened the first host instead of the server of the configuration. To open a terminal on the first host, use a configuration without `hop`.
+* When `sshCustomParams` uses `${remotePath}`, `remotePath` may only contain letters, digits and `_ . / : + -`, and must not start with `-` or `+`. A path with a space never worked with the value that the editor suggests. To use another path, write it in `sshCustomParams` itself, quoted for your shell.
+* `host`, `username`, `port` and the private key path must fit the rules listed in [Open SSH in Terminal](https://github.com/kmartin26/pigeon-sync/blob/main/docs/commands.md#sftp-open-ssh-in-terminal). Usual host names, user names, ports and key paths are accepted.
+* `sshCustomParams` is still typed as is and can run any command: only use a configuration that you trust.
+* The extension now declares that it does not support untrusted workspaces. VS Code already disabled it in Restricted Mode; this is now explicit.
+
+### Fixes
+* FTP: refuse, with an error, any operation on a local or remote path that contains a line break (CR or LF) or a NUL character, which the server could read as another command. Such a file is not transferred and the others are ([#110](https://github.com/kmartin26/pigeon-sync/issues/110)).
+* A transfer command fails when one of its files is not transferred, instead of ending as a success. `Upload Commit Files` and `Upload Changed Files` list the failed files apart, `List Active Folder` does not open a file whose download failed, an automatic upload that failed is not remembered as done, and the commands for all profiles report the error of each profile ([#102](https://github.com/kmartin26/pigeon-sync/issues/102)).
+* A transfer whose source cannot be opened keeps its target, instead of emptying it. Over FTP, an upload whose source fails now fails, instead of ending as a success, and with `useTempFile` no longer removes the target ([#104](https://github.com/kmartin26/pigeon-sync/issues/104)).
+* `limitOpenFilesOnRemote` works again with the current SSH library, instead of making every SFTP connection fail ([#106](https://github.com/kmartin26/pigeon-sync/issues/106)).
+* `Upload Changed Files` renames on the server the files renamed in the Git index, before it uploads and deletes. A rename never replaces an existing remote entry; when it fails, the uploads and deletions of its two names are skipped and listed as failed ([#108](https://github.com/kmartin26/pigeon-sync/issues/108)).
+
 ## 2.2.1 - 2026-12-14
 * Share a connection only between configurations whose connection options are all identical, `hop` included, and close it once no configuration uses it. Syncs and uploads of a configuration that is reloaded or removed fail with a clear error instead of hanging ([#79](https://github.com/kmartin26/pigeon-sync/issues/79)).
 * Sync with `syncOption.delete`: compare both folders completely, then transfer, then delete, and check each entry again just before deleting or writing it. The sync stops without changes when a folder cannot be read completely or when entries conflict, keeps the files excluded by `ignore`, and reports the deletions that were done, failed, not run or kept. These checks reduce the risk of concurrent changes but do not remove it: do not run a sync with `delete` while other programs change the synced folders ([#80](https://github.com/kmartin26/pigeon-sync/issues/80)).
