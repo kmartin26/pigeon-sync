@@ -176,10 +176,10 @@ The dependencies that exist today are recorded in
 - `edges` lists the imports of a forbidden target by a file that a core file
   reaches.
 
-The check fails when a core file or an import of a forbidden target is not in
-this list, when a core file reaches a forbidden target that is not listed for
-it, when a relative import cannot be resolved, or when an entry is no longer
-true. When a change removes a dependency, remove its entries:
+The check fails when a core file reaches a forbidden target that is not listed
+for it, when an import of a forbidden target is not listed, when a relative
+import cannot be resolved, or when an entry is no longer true. A core file
+without a forbidden dependency is not listed. When a change removes a dependency, remove its entries:
 `node scripts/check-core-boundary.js --print` prints the current list in the
 same format. The list should only shrink. An added entry is a new dependency on
 the editor and must be explained in the pull request.
