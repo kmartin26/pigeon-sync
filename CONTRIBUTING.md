@@ -160,8 +160,8 @@ also run alone:
 node scripts/check-core-boundary.js
 ```
 
-The script parses every file in `src/core` with the TypeScript compiler and
-lists its imports, re-exports, `import()` and `require()` calls and
+The script parses every `.ts` file in `src/core`, except declaration files
+and files under `__tests__`, with the TypeScript compiler and lists its imports, re-exports, `import()` and `require()` calls and
 `import('...')` types. It follows the relative ones, compares paths with the
 case that is on disk, and stops at a forbidden target: the
 `vscode` package, `src/host.ts`, `src/app.ts`, `src/extension.ts`,
@@ -191,10 +191,12 @@ The check is static, with these limits:
 - An import used only for its types counts, although TypeScript removes it
   from the output. Today, `src/core/fs/remoteFileSystem.ts` is listed for this
   reason only.
-- A core file that starts to import a module is not reported if it already
-  reaches every forbidden target that this module reaches.
+- A new import is not reported if it adds no recorded pair: the core file
+  already reaches every forbidden target that the imported module reaches, and
+  every import of a forbidden target behind it is already listed in `edges`.
 - Declaration files (`.d.ts`) are followed when a file imports them, but they
-  are not checked on their own.
+  are not checked on their own. Files other than `.ts`, such as `.js`, are
+  followed when a file imports them, but are not checked on their own.
 - `require()` and `import()` are followed only with a literal argument.
   `require.context` and JSON files are not followed.
 
@@ -252,8 +254,9 @@ The commands stop at the first failed step instead of comparing incomplete
 packages:
 
 ```sh
-D=$(mktemp -d) && echo "$D"
 (
+  D=$(mktemp -d) || exit 1
+  echo "$D"
   for ref in <base> <branch>; do
     git worktree add --detach "$D/$ref" "$ref" || exit 1
     (cd "$D/$ref" && npm ci && npx --yes @vscode/vsce@<version> package --out "$D/$ref.vsix") || exit 1
