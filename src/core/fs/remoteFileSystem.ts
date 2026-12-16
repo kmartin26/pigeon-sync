@@ -7,7 +7,7 @@ interface RFSOptionDefaults {
   remoteTimeOffsetInHours: number;
 }
 
-type RFSOption = Partial<RFSOptionDefaults> & {
+export type RFSOption = Partial<RFSOptionDefaults> & {
   client?: RemoteClient;
   clientOption?: ConnectOption;
 };

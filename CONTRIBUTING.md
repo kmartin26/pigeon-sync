@@ -187,10 +187,12 @@ the editor and must be explained in the pull request.
 The check is static, with these limits:
 
 - It does not prove that a module loads without VS Code. The tests also run
-  with the mock of `vscode` in `__mocks__/`.
+  with the mock of `vscode` in `__mocks__/`. For this reason,
+  `test/core/coreLoad.spec.js` loads each core file that the check finds
+  without a forbidden dependency in a separate Node.js process, without Jest
+  and without `vscode`.
 - An import used only for its types counts, although TypeScript removes it
-  from the output. Today, `src/core/fs/remoteFileSystem.ts` is listed for this
-  reason only.
+  from the output.
 - A new import makes no difference with the recorded list if it adds no pair:
   the core file already reaches every forbidden target that the imported module
   reaches, and every import of a forbidden target behind it is already listed

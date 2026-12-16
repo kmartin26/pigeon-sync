@@ -1,4 +1,3 @@
-import * as fileOperations from './fileBaseOperations';
 import upath from './upath';
 import FileService, {
   WatcherService,
@@ -7,7 +6,6 @@ import FileService, {
   IgnoreFn,
   IgnoreSide,
 } from './fileService';
-import UResource, { Resource } from './uResource';
 import Scheduler from './scheduler';
 import TransferTask from './transferTask';
 import Ignore from './ignore';
@@ -15,7 +13,6 @@ export * from './transferTask';
 export * from './fs';
 
 export {
-  fileOperations,
   upath,
   TransferTask,
   FileService,
@@ -24,8 +21,6 @@ export {
   ServiceConfig,
   IgnoreFn,
   IgnoreSide,
-  UResource,
-  Resource,
   Scheduler,
   Ignore,
 };

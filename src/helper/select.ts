@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { FileSystem, FileType } from '../core';
 import { withSafeNames } from '../core/fileName';
+import logger from '../logger';
 import * as path from 'path';
 
 const ROOT = '@root';
@@ -111,7 +112,7 @@ async function showFiles<T extends FileListChildItem>(
   }
 
   return fileSystem.list(selectedPath).then(subFiles => {
-    const subItems = withSafeNames(selectedPath, subFiles).map(file =>
+    const subItems = withSafeNames(selectedPath, subFiles, logger).map(file =>
       Object.assign({}, selectedValue, {
         name: path.basename(file.fspath) + (file.type === FileType.Directory ? '/' : ''),
         fsPath: file.fspath,

@@ -1,4 +1,5 @@
 const { default: FileService } = require('../../src/core/fileService');
+const { createCorePorts } = require('../../src/modules/corePorts');
 
 function ignoreFn(baseDir, ignore) {
   const config = {
@@ -8,7 +9,7 @@ function ignoreFn(baseDir, ignore) {
     remotePath: '/remote',
     ignore,
   };
-  return { ignore: new FileService(baseDir, '/workspace', config).getConfig().ignore, config };
+  return { ignore: new FileService(baseDir, '/workspace', config, createCorePorts()).getConfig().ignore, config };
 }
 
 describe('FileService ignore and the config file', () => {

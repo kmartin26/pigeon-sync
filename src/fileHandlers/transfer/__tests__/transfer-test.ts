@@ -24,6 +24,7 @@ import { TransferDirection } from '../transfer';
 import { planSync, SyncOption, SyncPlan } from '../syncPlan';
 import { executeSync } from '../syncExecutor';
 import { FileService, FileSystem, FileType, TransferTask } from '../../../core';
+import { createCorePorts } from '../../../modules/corePorts';
 import { IgnoreFn } from '../../../core/fileService';
 import { getOpenTextDocuments } from '../../../host';
 import logger from '../../../logger';
@@ -137,13 +138,13 @@ function execute(syncPlan: SyncPlan, remoteFs: FileSystem = localFs, service = c
 }
 
 function createService() {
-  return new FileService('/local', '/local', {} as any);
+  return new FileService('/local', '/local', {} as any, createCorePorts());
 }
 
 // The ignore rules of a configuration, as the service builds them.
 function ignoreOf(rules: string[]): IgnoreFn {
   const config = { host: 'example.com', protocol: 'sftp', remotePath: '/remote', ignore: rules };
-  return new FileService('/local', '/local', config as any).getConfig().ignore!;
+  return new FileService('/local', '/local', config as any, createCorePorts()).getConfig().ignore!;
 }
 
 // The methods of the test remote file system are read-only.
@@ -1491,6 +1492,7 @@ describe('transfer algorithm', () => {
               transferDirection: L2R,
               transferOption: { perserveTargetMode, atime: 0, mtime: 0 },
               assertActive,
+              logger,
             }
           );
         }
@@ -1674,6 +1676,7 @@ describe('transfer algorithm', () => {
             transferDirection: R2L,
             transferOption: { perserveTargetMode: false, atime: 0, mtime: 0, exclusive: true, beforeWrite },
             assertActive,
+            logger,
           }
         );
       }
@@ -1788,6 +1791,7 @@ describe('transfer algorithm', () => {
                 throw new Error('The service is not active');
               }
             },
+            logger,
           }
         );
 

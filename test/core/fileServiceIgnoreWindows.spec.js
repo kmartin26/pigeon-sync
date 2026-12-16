@@ -8,6 +8,7 @@ describe('FileService ignore on Windows', () => {
   beforeAll(() => {
     Object.defineProperty(process, 'platform', { value: 'win32' });
     const { default: FileService } = require('../../src/core/fileService');
+    const { createCorePorts } = require('../../src/modules/corePorts');
     // The service manager gives a base directory with a lower-case drive letter.
     const service = new FileService('c:\\proj', 'c:\\proj', {
       host: 'example.com',
@@ -15,7 +16,7 @@ describe('FileService ignore on Windows', () => {
       username: 'user',
       remotePath: '/remote',
       ignore: ['**/package.json', 'node_modules/**'],
-    });
+    }, createCorePorts());
     ignore = service.getConfig().ignore;
   });
 

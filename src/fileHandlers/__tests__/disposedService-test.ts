@@ -57,6 +57,8 @@ import { EventEmitter } from 'events';
 import { vol } from 'memfs';
 import * as path from 'path';
 import { FileService, TransferTask, TransferDirection, FileType } from '../../core';
+import { createCorePorts } from '../../modules/corePorts';
+import logger from '../../logger';
 import { SFTPFileSystem, FTPFileSystem } from '../../core/fs';
 import { createRemoteIfNoneExist, releaseRemoteFs } from '../../core/remoteFs';
 import { getOpenTextDocuments } from '../../host';
@@ -80,7 +82,7 @@ let service: FileService;
 let remoteFs: any;
 
 beforeEach(() => {
-  service = new FileService('/local', '/local', {} as any);
+  service = new FileService('/local', '/local', {} as any, createCorePorts());
   remoteFs = new RemoteFs(path, { clientOption: {} as any, remoteTimeOffsetInHours: 0 });
   (createRemoteIfNoneExist as jest.Mock).mockImplementation(async () => remoteFs);
   vol.fromJSON(
@@ -303,6 +305,7 @@ describe('files waiting for their turn', () => {
         transferDirection: TransferDirection.LOCAL_TO_REMOTE,
         transferOption: {} as any,
         assertActive: service.assertActive,
+        logger,
       }
     );
     vol.symlinkSync('/local/file', '/local/link');
@@ -442,6 +445,7 @@ describe('change in progress', () => {
           transferDirection: TransferDirection.LOCAL_TO_REMOTE,
           transferOption: { perserveTargetMode: false, useTempFile: true } as any,
           assertActive: service.assertActive,
+          logger,
         }
       )
     );
@@ -459,7 +463,7 @@ describe('change in progress', () => {
   });
 
   test('the file system of the other services is not changed', async () => {
-    const other = new FileService('/other', '/other', {} as any);
+    const other = new FileService('/other', '/other', {} as any, createCorePorts());
     service.dispose();
     await removeRemote({ ...createContext('dir/only-remote'), fileService: other });
 
@@ -1106,7 +1110,7 @@ describe('FTP: a change that is over', () => {
       await client.reply(error);
       expect(state()).toBe(error ? NOT_ACTIVE : 'done');
       expect(sizes()).toEqual([0, 0]);
-      service = new FileService('/local', '/local', {} as any);
+      service = new FileService('/local', '/local', {} as any, createCorePorts());
     }
   });
 
@@ -1218,7 +1222,7 @@ describe('FTP: deletion of a folder', () => {
   });
 
   test('of another service goes on after it is refused', async () => {
-    const other = new FileService('/other', '/other', {} as any);
+    const other = new FileService('/other', '/other', {} as any, createCorePorts());
     await replyUntil('LIST /remote/dir');
     const otherState = follow(removeRemote({ ...createContext('dir'), fileService: other }));
     await settle();

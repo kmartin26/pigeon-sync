@@ -3,12 +3,13 @@ const { Readable } = require('stream');
 require('../../src/core');
 const { FTPFileSystem } = require('../../src/core/fs');
 const { default: upath } = require('../../src/core/upath');
+const { default: logger } = require('../../src/logger');
 
 const COMMANDS = ['list', 'get', 'put', 'delete', 'rmdir', 'mkdir', 'rename', 'site', 'setLastMod', 'abort'];
 
 // A file system whose client records the commands it is asked to send.
 function createFs() {
-  const client = new FTPFileSystem(upath, { clientOption: {} }).getClient();
+  const client = new FTPFileSystem(upath, { clientOption: {}, logger }).getClient();
   const ftp = {};
   COMMANDS.forEach(name => {
     ftp[name] = jest.fn((...args) => {
@@ -18,7 +19,7 @@ function createFs() {
   });
   client.getFsClient = () => ftp;
   client._endClient = () => undefined;
-  const fs = new FTPFileSystem(upath, { client });
+  const fs = new FTPFileSystem(upath, { client, logger });
   const add = jest.spyOn(fs.queue, 'add');
   return { fs, ftp, add };
 }

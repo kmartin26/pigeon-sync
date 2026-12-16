@@ -2,10 +2,9 @@ import * as vscode from 'vscode';
 import { showTextDocument } from '../../host';
 import { assertNotConfigFile } from '../../core/configFile';
 import { withSafeNames } from '../../core/fileName';
+import UResource, { Resource } from '../uResource';
 import {
   upath,
-  UResource,
-  Resource,
   FileService,
   FileType,
   FileEntry,
@@ -18,6 +17,7 @@ import {
 } from '../../constants';
 import { getAllFileService } from '../serviceManager';
 import { getExtensionSetting } from '../ext';
+import logger from '../../logger';
 
 type Id = number;
 
@@ -145,7 +145,8 @@ export default class RemoteTreeData
     const remotefs = await root.explorerContext.fileService.getRemoteFileSystem(config);
     const fileEntries = withSafeNames(
       item.resource.fsPath,
-      await remotefs.list(item.resource.fsPath)
+      await remotefs.list(item.resource.fsPath),
+      logger
     );
 
     const filesExcludeList: string[] =

@@ -1,5 +1,5 @@
 import { FileEntry } from './fs';
-import logger from '../logger';
+import { Logger } from './ports';
 
 // A name that a listing gives must be a single entry of its folder. The path
 // helpers of both sides take a backslash for a separator too.
@@ -22,7 +22,11 @@ export function unsafeNameError(dir: string, name: string): Error {
 
 // The entries that a command can show and act on: the others would lead to
 // another path than an entry of the folder.
-export function withSafeNames<T extends Pick<FileEntry, 'name'>>(dir: string, entries: T[]): T[] {
+export function withSafeNames<T extends Pick<FileEntry, 'name'>>(
+  dir: string,
+  entries: T[],
+  logger: Logger
+): T[] {
   return entries.filter(entry => {
     if (isSafeName(entry.name)) {
       return true;

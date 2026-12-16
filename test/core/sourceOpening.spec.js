@@ -227,6 +227,7 @@ describe('a transfer', () => {
         transferDirection: TransferDirection.LOCAL_TO_REMOTE,
         transferOption: { perserveTargetMode: false, ...option },
         assertActive,
+        logger,
       }
     );
   }
@@ -412,6 +413,7 @@ describe('a transfer', () => {
           transferOption: option,
           // The service stays active.
           assertActive: () => undefined,
+          logger,
         }
       );
       const running = transfer.run();

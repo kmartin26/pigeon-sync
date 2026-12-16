@@ -14,6 +14,11 @@ jest.mock('../../src/core/fileName', () => ({
   withSafeNames: (root, entries) => entries,
 }));
 
+jest.mock('../../src/logger', () => ({
+  __esModule: true,
+  default: { warn: jest.fn() },
+}));
+
 jest.mock('../../src/fileHandlers', () => ({
   downloadFile: jest.fn(),
   downloadFolder: jest.fn(),

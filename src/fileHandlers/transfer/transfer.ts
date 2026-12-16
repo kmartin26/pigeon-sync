@@ -204,6 +204,7 @@ async function transferFile(
         transferOption: config.transferOption,
         assertActive: config.assertActive,
         onInactive: config.onInactive,
+        logger,
       }
     )
   );

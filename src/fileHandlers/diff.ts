@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { diffFiles } from '../host';
 import { EXTENSION_NAME } from '../constants';
-import { fileOperations } from '../core';
+import * as fileOperations from './fileBaseOperations';
 import { assertNotConfigFile } from '../core/configFile';
 import { makeTmpFile } from '../helper';
 import createFileHandler from './createFileHandler';

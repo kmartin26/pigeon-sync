@@ -10,6 +10,7 @@ const { FTPFileSystem, SFTPFileSystem, LocalFileSystem, FileType } = require('..
 const { default: FileSystem, ERROR_MSG_STREAM_INTERRUPT } = require('../../src/core/fs/fileSystem');
 const { default: upath } = require('../../src/core/upath');
 const { default: TransferTask, TransferDirection } = require('../../src/core/transferTask');
+const { default: logger } = require('../../src/logger');
 
 function turns(count) {
   let chain = Promise.resolve();
@@ -348,6 +349,7 @@ describe('a transfer cancelled as its writer starts', () => {
         fileType: FileType.File,
         transferDirection,
         transferOption: { perserveTargetMode: false, ...option },
+        logger,
       }
     );
   }

@@ -43,6 +43,7 @@ import { FileService } from '../../src/core';
 import { InactiveServiceError } from '../../src/core/fileService';
 import { TransferIncompleteError } from '../../src/helper';
 import { releaseRemoteFs } from '../../src/core/remoteFs';
+import { createCorePorts } from '../../src/modules/corePorts';
 import localFs from '../../src/core/localFs';
 import upath from '../../src/core/upath';
 import * as openHandleLimit from '../../src/core/remote-client/openHandleLimit';
@@ -195,7 +196,7 @@ function createService(extra = {}) {
     ignore: ['.vscode'],
     ...server.config,
     ...extra,
-  } as any);
+  } as any, createCorePorts());
   services.push(created);
   return created;
 }

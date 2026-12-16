@@ -10,6 +10,8 @@ const { default: FTPClient } = require('../../src/core/remote-client/ftpClient')
 const { default: localFs } = require('../../src/core/localFs');
 const { default: app } = require('../../src/app');
 const host = require('../../src/host');
+const { default: logger } = require('../../src/logger');
+const { createCorePorts } = require('../../src/modules/corePorts');
 
 // Keys are generated at test time, so no private key is committed.
 const encryptedKey = utils.generateKeyPairSync('ed25519', {
@@ -93,7 +95,7 @@ function createService(config) {
     // Never read the SSH config of the machine that runs the tests.
     sshConfigPath: '/nonexistent/ssh_config',
     ...config,
-  });
+  }, createCorePorts());
 }
 
 // Start to open a connection. `state()` tells what its caller got so far:
@@ -875,6 +877,7 @@ describe('transfers of a disposed service', () => {
         fileType: FileType.File,
         transferDirection: TransferDirection.LOCAL_TO_REMOTE,
         transferOption: { perserveTargetMode: false },
+        logger,
       }
     );
   }

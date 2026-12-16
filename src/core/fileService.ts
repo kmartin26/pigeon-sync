@@ -3,9 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as sshConfig from 'ssh-config';
 import app from '../app';
-import logger from '../logger';
 import { getUserSetting } from '../host';
-import { replaceHomePath, resolvePath } from '../helper';
+import { replaceHomePath, resolvePath } from '../helper/paths';
 import { SETTING_KEY_REMOTE } from '../constants';
 import { isConfigFile } from './configFile';
 import upath from './upath';
@@ -16,6 +15,7 @@ import Scheduler from './scheduler';
 import { createRemoteIfNoneExist, releaseRemoteFs } from './remoteFs';
 import TransferTask from './transferTask';
 import localFs from './localFs';
+import { Logger, ServicePorts } from './ports';
 
 type Omit<T, U> = Pick<T, Exclude<keyof T, U>>;
 
@@ -235,7 +235,8 @@ function setConfigValue(config, key, value) {
 }
 
 function mergeConfigWithExternalRefer(
-  config: FileServiceConfig
+  config: FileServiceConfig,
+  logger: Logger
 ): FileServiceConfig {
   const copyed = Object.assign({}, config);
 
@@ -359,9 +360,10 @@ function mergeConfigWithExternalRefer(
 
 function getCompleteConfig(
   config: FileServiceConfig,
-  workspace: string
+  workspace: string,
+  logger: Logger
 ): FileServiceConfig {
-  const mergedConfig = mergeConfigWithExternalRefer(config);
+  const mergedConfig = mergeConfigWithExternalRefer(config, logger);
 
   if (mergedConfig.agent && mergedConfig.privateKeyPath) {
     logger.warn(
@@ -479,12 +481,19 @@ export default class FileService {
       /* do nothing  */
     },
   };
+  private readonly _ports: ServicePorts;
   id: number;
   baseDir: string;
   workspace: string;
 
-  constructor(baseDir: string, workspace: string, config: FileServiceConfig) {
+  constructor(
+    baseDir: string,
+    workspace: string,
+    config: FileServiceConfig,
+    ports: ServicePorts
+  ) {
     this.id = ++id;
+    this._ports = ports;
     this.workspace = workspace;
     this.baseDir = baseDir;
     this._watcherConfig = config.watcher;
@@ -660,7 +669,7 @@ export default class FileService {
   async getRemoteFileSystem(config: ServiceConfig): Promise<FileSystem> {
     // Nothing would release this connection.
     this.assertActive();
-    const remoteFs = await createRemoteIfNoneExist(getHostInfo(config), this);
+    const remoteFs = await createRemoteIfNoneExist(getHostInfo(config), this, this._ports);
     // Another service can keep the connection open.
     this.assertActive();
     return remoteFs;
@@ -686,7 +695,7 @@ export default class FileService {
     const hasProfile =
       config.profiles && Object.keys(config.profiles).length > 0;
     if (hasProfile && useProfile) {
-      logger.info(`Using profile: ${useProfile}`);
+      this._ports.logger.info(`Using profile: ${useProfile}`);
       const profile = config.profiles![useProfile];
       if (!profile) {
         throw new Error(
@@ -698,7 +707,7 @@ export default class FileService {
       config = mergeProfile(config, profile);
     }
 
-    const completeConfig = getCompleteConfig(config, this.workspace);
+    const completeConfig = getCompleteConfig(config, this.workspace, this._ports.logger);
     const error =
       this._configValidator && this._configValidator(completeConfig);
     if (error) {
