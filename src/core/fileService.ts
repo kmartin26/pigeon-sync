@@ -323,7 +323,7 @@ export default class FileService {
         localContext: this.baseDir,
         validator: this._configValidator,
         // The hint depends on the active profile, even when one is given.
-        suggestProfile: this._ports.activeProfile() == null,
+        suggestProfile: () => this._ports.activeProfile() == null,
       },
       this._ports
     );

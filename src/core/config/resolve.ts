@@ -29,8 +29,8 @@ export interface ResolveOptions {
   // Without a validator, the config is not validated.
   validator?: ConfigValidator;
   // Whether a validation error of a config with profiles suggests setting a
-  // profile.
-  suggestProfile: boolean;
+  // profile. Called only for such an error.
+  suggestProfile: () => boolean;
 }
 
 function filesIgnoredFromConfig(config: FileServiceConfig, ports: ConfigPorts): string[] {
@@ -101,13 +101,42 @@ export function hasHops(hop): boolean {
   return (Array.isArray(hop) && hop.length > 0) || (!!hop && Object.keys(hop).length > 0);
 }
 
-// The entries of the connection chain, in the order of the connections: the
-// root entry, then each hop.
-export function connectionEntries(config: { hop?: any }): any[] {
+// One connection that the SSH client opens for a config.
+export interface Connection {
+  // The entry of the config: the root entry or a hop, as it is written.
+  entry: any;
+  // Whether `privateKeyPath` is read on the preceding connection, not here.
+  onPrecedingHop: boolean;
+  // Whether the client of this connection connects again through `connect()`.
+  // It then reads the key on this machine when the key read so far is empty.
+  connectsAgain: boolean;
+}
+
+// The connections of a list of entries, with the rules of sshClient.ts
+// (`_doConnect`, `_loadPrivateKey`): each entry but the last connects through
+// its own client. When such an entry, after the first, has hops of its own,
+// its client goes through them too. The hops of the last entry are ignored.
+function connectionsOf(entries: any[], nested: boolean): Connection[] {
+  const last = entries.length - 1;
+  const connections: Connection[] = [];
+  entries.forEach((entry, index) => {
+    if (index > 0 && index < last && hasHops(entry.hop)) {
+      connections.push(...connectionsOf([entry].concat(entry.hop), true));
+      return;
+    }
+    connections.push({ entry, onPrecedingHop: nested || index > 0, connectsAgain: index < last });
+  });
+  return connections;
+}
+
+// The connections that the SSH client opens for a config, in their order, the
+// last one to the server of the files. The list gives the order of the
+// connections, not the route that each one takes.
+export function connectionChain(config: { hop?: any }): Connection[] {
   if (!hasHops(config.hop)) {
-    return [config];
+    return [{ entry: config, onPrecedingHop: false, connectsAgain: false }];
   }
-  return [config].concat(config.hop);
+  return connectionsOf([config].concat(config.hop), false);
 }
 
 function setConfigValue(config, key, value) {
@@ -247,10 +276,10 @@ function mergeConfigWithExternalRefer(
 }
 
 // Declares the agents and the keys that the SSH client will use for each
-// connection of the chain (sshClient.ts, `_doConnect` and `_loadPrivateKey`):
-// a key is read even when an agent is given.
+// connection of the chain: a key is read even when an agent is given. The
+// paths of nested hops are not resolved: they are declared as they are read.
 function checkConnectionAccess(config: FileServiceConfig, ports: ConfigPorts) {
-  connectionEntries(config).forEach((entry, index) => {
+  connectionChain(config).forEach(({ entry, onPrecedingHop, connectsAgain }) => {
     if (entry.agent) {
       ports.configAccess.check({ kind: 'agent', target: entry.agent });
     }
@@ -260,11 +289,15 @@ function checkConnectionAccess(config: FileServiceConfig, ports: ConfigPorts) {
     if (entry.localPrivateKeyPath) {
       ports.configAccess.check({ kind: 'privateKey', target: entry.localPrivateKeyPath });
     } else if (entry.privateKeyPath) {
-      ports.configAccess.check(
-        index === 0
-          ? { kind: 'privateKey', target: entry.privateKeyPath }
-          : { kind: 'privateKey', target: entry.privateKeyPath, onPrecedingHop: true }
-      );
+      if (!onPrecedingHop) {
+        ports.configAccess.check({ kind: 'privateKey', target: entry.privateKeyPath });
+        return;
+      }
+      ports.configAccess.check({ kind: 'privateKey', target: entry.privateKeyPath, onPrecedingHop: true });
+      // An empty key read on the preceding connection is read again here.
+      if (connectsAgain) {
+        ports.configAccess.check({ kind: 'privateKey', target: entry.privateKeyPath });
+      }
     }
   });
 }
@@ -438,7 +471,7 @@ export function resolveServiceConfig(
   const error = options.validator && options.validator(completeConfig);
   if (error) {
     let errorMsg = `Config validation fail: ${error.message}.`;
-    if (hasProfile && options.suggestProfile) {
+    if (hasProfile && options.suggestProfile()) {
       errorMsg += ' You might want to set a profile first.';
     }
     throw new Error(errorMsg);

@@ -1,4 +1,4 @@
-import { connectionEntries, hasHops } from './resolve';
+import { connectionChain, hasHops } from './resolve';
 import { ServiceConfig } from './types';
 
 // One connection of the chain to a destination.
@@ -19,22 +19,42 @@ export interface DestinationIdentity {
   remotePath: string;
 }
 
-function endpoint(entry, withHops: boolean): DestinationEndpoint {
+// The hops are not validated: a value that is not of the expected type is
+// refused, without quoting it, since it can hold anything.
+function invalid(position: number, field: string): Error {
+  return new Error(`Connection ${position} of the config has an invalid "${field}".`);
+}
+
+function optionalText(value, position: number, field: string): string | null {
+  if (value === undefined) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    throw invalid(position, field);
+  }
+  return value;
+}
+
+function endpoint(entry, position: number, withHops: boolean): DestinationEndpoint {
   // The SSH client gives the port 22 to every entry of a chain with hops.
   const port = entry.port === undefined && withHops ? 22 : entry.port;
+  if (typeof port !== 'number' && typeof port !== 'string') {
+    throw invalid(position, 'port');
+  }
   // The keys are always in this order, so the JSON text of two identical
   // identities is the same.
   return {
-    host: entry.host === undefined ? null : entry.host,
+    host: optionalText(entry.host, position, 'host'),
     port,
-    username: entry.username === undefined ? null : entry.username,
+    username: optionalText(entry.username, position, 'username'),
   };
 }
 
 // The destination of a config resolved by resolveServiceConfig, with the
 // rules of the clients: the SSH client connects to the root entry, then
-// through each hop (sshClient.ts, `_doConnect`); the FTP client ignores the
-// hops.
+// through each hop, nested hops included (connectionChain); the FTP client
+// ignores the hops. A host, a port or a user name of an unexpected type is
+// refused.
 export function destinationIdentity(config: ServiceConfig): DestinationIdentity {
   const protocol = config.protocol as DestinationIdentity['protocol'];
   let chain: DestinationEndpoint[];
@@ -42,9 +62,9 @@ export function destinationIdentity(config: ServiceConfig): DestinationIdentity 
     chain = [];
   } else if (protocol === 'sftp') {
     const withHops = hasHops(config.hop);
-    chain = connectionEntries(config).map(entry => endpoint(entry, withHops));
+    chain = connectionChain(config).map(({ entry }, index) => endpoint(entry, index + 1, withHops));
   } else {
-    chain = [endpoint(config, false)];
+    chain = [endpoint(config, 1, false)];
   }
   return {
     protocol,

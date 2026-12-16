@@ -100,7 +100,7 @@ function resolve(config, ports, options = {}) {
       workspace: WORKSPACE,
       localContext: WORKSPACE,
       validator: validateConfig,
-      suggestProfile: false,
+      suggestProfile: () => false,
       ...options,
     },
     ports
@@ -174,9 +174,16 @@ describe('explicit profile', () => {
     expect(() => resolve(config, createPorts())).toThrow(
       new Error('Config validation fail: "host" is required.')
     );
-    expect(() => resolve(config, createPorts(), { suggestProfile: true })).toThrow(
+    expect(() => resolve(config, createPorts(), { suggestProfile: () => true })).toThrow(
       new Error('Config validation fail: "host" is required. You might want to set a profile first.')
     );
+  });
+
+  test('reads the active profile only for a validation error', async () => {
+    const suggestProfile = jest.fn(() => true);
+    resolve(await load(WITH_PROFILES), createPorts(), { profile: 'dev', suggestProfile });
+
+    expect(suggestProfile).not.toHaveBeenCalled();
   });
 
   test('does not validate without a validator', async () => {
@@ -292,7 +299,34 @@ describe('access policy', () => {
       { kind: 'agent', target: '$RAW_HOP_AGENT' },
       { kind: 'privateKey', target: resolved('/ws/keys/a') },
       { kind: 'privateKey', target: '/home/deploy/.ssh/id_b', onPrecedingHop: true },
+      // Read on this machine when the key read on the preceding hop is empty.
+      { kind: 'privateKey', target: '/home/deploy/.ssh/id_b' },
       { kind: 'ignoreFile', target: resolved('/ws/.ignore') },
+    ]);
+  });
+
+  test('declares the hops of an intermediate hop, not those of the last one', async () => {
+    const ports = createPorts();
+    resolve(await load({
+      ...BASE,
+      hop: [
+        {
+          host: 'a.example.test',
+          privateKeyPath: '/remote/a',
+          hop: [{ host: 'n.example.test', agent: '/tmp/n-agent.sock', privateKeyPath: '/remote/n' }, { host: 'm.example.test', localPrivateKeyPath: 'keys/m' }],
+        },
+        { host: 'b.example.test', privateKeyPath: '/remote/b', hop: { host: 'x.example.test', agent: '/tmp/x-agent.sock', localPrivateKeyPath: 'keys/x' } },
+      ],
+    }), ports);
+
+    expect(ports.accesses.slice(1)).toEqual([
+      { kind: 'privateKey', target: '/remote/a', onPrecedingHop: true },
+      { kind: 'privateKey', target: '/remote/a' },
+      { kind: 'agent', target: '/tmp/n-agent.sock' },
+      { kind: 'privateKey', target: '/remote/n', onPrecedingHop: true },
+      { kind: 'privateKey', target: '/remote/n' },
+      { kind: 'privateKey', target: 'keys/m' },
+      { kind: 'privateKey', target: '/remote/b', onPrecedingHop: true },
     ]);
   });
 
@@ -422,6 +456,20 @@ describe('destination identity', () => {
       remotePath: '/var/www/app',
     });
     expect(destinationIdentity(local)).toEqual({ protocol: 'local', chain: [], remotePath: '/srv/mirror' });
+  });
+
+  test('refuses a host, a port or a user name of another type, without quoting it', async () => {
+    const cases = [
+      [{ hop: [{ host: 'h.example.test', username: { password: 'fake-secret' } }] }, 'Connection 2 of the config has an invalid "username".'],
+      [{ hop: [{ host: { key: 'fake-secret' } }] }, 'Connection 2 of the config has an invalid "host".'],
+      [{ hop: { host: 'h.example.test', port: null } }, 'Connection 2 of the config has an invalid "port".'],
+      [{ hop: [{ host: 'a.example.test', hop: [{ host: 'n.example.test', port: ['fake-secret'] }, {}] }, {}] }, 'Connection 3 of the config has an invalid "port".'],
+    ];
+
+    for (const [raw, message] of cases) {
+      const config = resolve(await load({ ...BASE, ...raw }), createPorts());
+      expect(() => destinationIdentity(config)).toThrow(new Error(message));
+    }
   });
 
   test('names no credential and no key, with stable keys', async () => {

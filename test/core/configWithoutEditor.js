@@ -138,7 +138,7 @@ recording = true;
         workspace,
         localContext: config.resolveBaseDir(entry.context, workspace, ports.configAccess),
         validator: config.validateConfig,
-        suggestProfile: false,
+        suggestProfile: () => false,
       },
       ports
     );
