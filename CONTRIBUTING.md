@@ -150,6 +150,58 @@ check and full test suite. Run the complete CI sequence before marking a code PR
 ready for review when your environment allows it, and report any checks you
 could not run.
 
+### Check the core boundary
+
+The code in `src/core` should not depend on VS Code, so that it can later be
+used outside the editor. `npm test` runs a check of its imports, which you can
+also run alone:
+
+```sh
+node scripts/check-core-boundary.js
+```
+
+The script parses every `.ts` file in `src/core`, except declaration files
+and files under `__tests__`, with the TypeScript compiler and lists its imports, re-exports, `import()` and `require()` calls and
+`import('...')` types. It follows the relative ones, compares paths with the
+case that is on disk, and stops at a forbidden target: the
+`vscode` package, `src/host.ts`, `src/app.ts`, `src/extension.ts`,
+`src/initCommands.ts`, or a file under `src/ui/`, `src/modules/`,
+`src/commands/` or `src/fileHandlers/`. Other packages are not followed.
+
+The dependencies that exist today are recorded in
+[scripts/core-boundary-baseline.json](scripts/core-boundary-baseline.json):
+
+- `contaminated` lists each core file with each forbidden target that it
+  reaches;
+- `edges` lists the imports of a forbidden target by a file that a core file
+  reaches.
+
+The check fails when a core file reaches a forbidden target that is not listed
+for it, when an import of a forbidden target is not listed, when a relative
+import cannot be resolved, or when an entry is no longer true. A core file
+without a forbidden dependency is not listed. When a change removes a
+dependency, remove its entries: `node scripts/check-core-boundary.js --print`
+prints the current list in the same format. The list should only shrink. An added entry is a new dependency on
+the editor and must be explained in the pull request.
+
+The check is static, with these limits:
+
+- It does not prove that a module loads without VS Code. The tests also run
+  with the mock of `vscode` in `__mocks__/`.
+- An import used only for its types counts, although TypeScript removes it
+  from the output. Today, `src/core/fs/remoteFileSystem.ts` is listed for this
+  reason only.
+- A new import makes no difference with the recorded list if it adds no pair:
+  the core file already reaches every forbidden target that the imported module
+  reaches, and every import of a forbidden target behind it is already listed
+  in `edges`. The check still fails if a relative import behind it cannot be
+  resolved.
+- Declaration files (`.d.ts`) are followed when a file imports them, but they
+  are not checked on their own. Files other than `.ts`, such as `.js`, are
+  followed when a file imports them, but are not checked on their own.
+- `require()` and `import()` are followed only with a literal argument.
+  `require.context` and JSON files are not followed.
+
 ### Run the extension manually
 
 Start the webpack development build and leave it running:
@@ -195,6 +247,33 @@ npm run package
 
 This invokes VSCE, runs the prepublish build, and creates a `.vsix`. Inspect and
 test the package when its contents are affected; leave the artifact uncommitted.
+
+To show which packaged files a change affects, for example a refactoring that
+must only change the bundle, compare its package with the package of its base.
+Build each one from a clean worktree outside the repository, with the same VSCE
+version. Replace `<base>`, `<branch>` and `<version>`, for example `4.1.1`.
+The commands stop at the first failed step instead of comparing incomplete
+packages:
+
+```sh
+(
+  D=$(mktemp -d) || exit 1
+  echo "$D"
+  for ref in <base> <branch>; do
+    git worktree add --detach "$D/$ref" "$ref" || exit 1
+    (cd "$D/$ref" && npm ci && npx --yes @vscode/vsce@<version> package --out "$D/$ref.vsix") || exit 1
+    mkdir "$D/$ref-files" && unzip -q "$D/$ref.vsix" -d "$D/$ref-files" || exit 1
+  done
+  diff -r "$D/<base>-files" "$D/<branch>-files" && echo "The packages have the same files."
+)
+```
+
+If a step fails or the packages differ, the last message is not printed.
+
+The `diff` output names the files that were added, removed or changed. An added
+or removed file is a packaging change to explain. For a refactoring, only
+`extension/dist/extension.js` should differ. Then remove the worktrees with
+`git worktree remove`, and the folder.
 Publishing to the Marketplace or Open VSX is a maintainer release action.
 `npm run pub:debug` is a legacy script that force-pushes a remote branch; it must
 not be used as a local packaging or validation command.
