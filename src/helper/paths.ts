@@ -1,8 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
-import { upath } from '../core';
-import { pathRelativeToWorkspace, getWorkspaceFolders } from '../host';
+import upath from '../core/upath';
 
 // Resolve the existing part of the path and keep the rest, so that a local
 // destination that does not exist yet (e.g. a download) does not throw ENOENT.
@@ -37,10 +36,6 @@ function getFileSystemPath(fsPath: string): string {
 	return result;
 }
 
-export function simplifyPath(absolutePath: string) {
-  return pathRelativeToWorkspace(absolutePath);
-}
-
 // Remote paths use upath (POSIX separators), the same pathResolver as every
 // remote file system; local paths use the platform path module.
 export function toRemotePath(localPath: string, localContext: string, remoteContext: string) {
@@ -61,15 +56,4 @@ export function replaceHomePath(pathname: string) {
 
 export function resolvePath(from: string, to: string) {
   return path.resolve(from, replaceHomePath(to));
-}
-
-export function isInWorkspace(filepath: string) {
-  const workspaceFolders = getWorkspaceFolders();
-  return (
-    workspaceFolders &&
-    workspaceFolders.some(
-      // vscode can't keep filepath's stable, covert them to toLowerCase before check
-      folder => filepath.toLowerCase().indexOf(folder.uri.fsPath.toLowerCase()) === 0
-    )
-  );
 }

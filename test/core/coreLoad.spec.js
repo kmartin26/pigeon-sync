@@ -13,6 +13,15 @@ const LOADER = path.join(__dirname, 'loadWithoutEditor.js');
 // finds.
 const REQUIRED = [
   'src/core/ports.ts',
+  'src/core/index.ts',
+  'src/core/fileService.ts',
+  'src/core/config/index.ts',
+  'src/core/config/types.ts',
+  'src/core/config/parse.ts',
+  'src/core/config/validate.ts',
+  'src/core/config/context.ts',
+  'src/core/config/resolve.ts',
+  'src/core/config/identity.ts',
   'src/core/remoteFs.ts',
   'src/core/transferTask.ts',
   'src/core/fileName.ts',

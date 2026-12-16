@@ -11,9 +11,13 @@ import { noteDownloaded } from '../autoUpload';
 import Trie from './trie';
 import { maskConfig } from '../../helper/mask';
 import { createCorePorts } from '../corePorts';
+import {
+  getBasePath,
+  normalizeLocalPath as normalizePathForTrie,
+  resolveBaseDir,
+} from '../../core/config/context';
 
-const WIN_DRIVE_REGEX = /^([a-zA-Z]):/;
-const isWindows = process.platform === 'win32';
+export { getBasePath };
 
 const serviceManager = new Trie<FileService>(
   {},
@@ -22,55 +26,14 @@ const serviceManager = new Trie<FileService>(
   }
 );
 
-function normalizePathForTrie(pathname) {
-  if (isWindows) {
-    const device = pathname.substr(0, 2);
-    if (device.charAt(1) === ':') {
-      // lowercase drive letter
-      pathname = pathname[0].toLowerCase() + pathname.substr(1);
-    }
-  }
-
-  return path.normalize(pathname);
-}
-
-export function getBasePath(context: string, workspace: string) {
-  let dirpath;
-  if (context) {
-    if (path.isAbsolute(context)) {
-      dirpath = context;
-      if (isWindows) {
-        const contextBeginWithDrive = context.match(WIN_DRIVE_REGEX);
-        // if a windows user omit drive, we complete it with a drive letter same with the workspace one
-        if (!contextBeginWithDrive) {
-          const workspaceDrive = workspace.match(WIN_DRIVE_REGEX);
-          if (workspaceDrive) {
-            const drive = workspaceDrive[1];
-            dirpath = path.join(`${drive}:`, context);
-          }
-        }
-      }
-    } else {
-      // Don't use path.resolve bacause it may change the root dir of workspace!
-      // Example: On window path.resove('\\a\\b\\c') will result to '<drive>:\\a\\b\\c'
-      // We know workspace must be a absolute path and context is a relative path to workspace,
-      // so path.join will suit our requirements.
-      dirpath = path.join(workspace, context);
-    }
-  } else {
-    dirpath = workspace;
-  }
-
-  return normalizePathForTrie(dirpath);
-}
-
 export function createFileService(config: any, workspace: string) {
   if (config.defaultProfile) {
     app.state.profile = config.defaultProfile;
   }
 
-  const normalizedBasePath = getBasePath(config.context, workspace);
-  const service = new FileService(normalizedBasePath, workspace, config, createCorePorts());
+  const ports = createCorePorts();
+  const normalizedBasePath = resolveBaseDir(config.context, workspace, ports.configAccess);
+  const service = new FileService(normalizedBasePath, workspace, config, ports);
 
   logger.info(`config at ${normalizedBasePath}`, maskConfig(config));
 
