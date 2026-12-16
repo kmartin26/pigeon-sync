@@ -117,7 +117,7 @@ export interface Connection {
   forwarded: boolean;
 }
 
-// A copy of each entry, as the SSH client makes it.
+// A copy of each entry, as the SSH client makes it: the own properties only.
 function copyEntries(entries: any[]): any[] {
   return entries.map(entry => {
     const copy = { ...entry };
@@ -164,7 +164,9 @@ function connectionsOf(entries: any[]): Connection[] {
 // last one to the server of the files.
 export function connectionChain(config: { hop?: any }): Connection[] {
   if (!hasHops(config.hop)) {
-    return [{ entry: config, onPrecedingHop: false, connectsAgain: false, forwarded: false }];
+    // Like the copies of the entries, and like the options of the connection
+    // (fileService.ts, `getHostInfo`): the own properties only.
+    return [{ entry: { ...config }, onPrecedingHop: false, connectsAgain: false, forwarded: false }];
   }
   return connectionsOf([config].concat(config.hop));
 }

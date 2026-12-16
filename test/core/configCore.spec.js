@@ -464,6 +464,14 @@ describe('destination identity', () => {
     ]);
   });
 
+  test('reads the own properties of an SFTP config only, as the connection does', async () => {
+    // resolveServiceConfig gives a config without a prototype of its own; the
+    // identity does not depend on it.
+    const config = Object.assign(Object.create({ hostname: 'other.example.test', agent: '/tmp/other.sock' }), resolve(await load(BASE), createPorts()));
+
+    expect(destinationIdentity(config).chain).toEqual([{ host: 'server.example.test', port: 22, username: 'user' }]);
+  });
+
   test('follows hops nested at any depth, and long lists of hops', async () => {
     const DEPTH = 5000;
     // Written as text: JSON.stringify would run out of stack in the test.
