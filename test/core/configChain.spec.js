@@ -37,7 +37,7 @@ beforeEach(() => {
       connections.push({
         host: option.sock ? option.sock.toHost : option.hostname || option.host || 'localhost',
         port: option.sock ? option.sock.toPort : option.port || 22,
-        username: option.username,
+        username: typeof option.username === 'string' ? option.username : option.user,
         agent: option.agent,
         // The socket forwarded by the preceding connection, if any.
         through: option.sock ? option.sock.from : null,
@@ -237,7 +237,7 @@ test('follows the hops of an intermediate hop, and ignores those of the last one
   ]);
 });
 
-test('names the server that each connection reaches, with or without a hostname', async () => {
+test('names the server and the user of each connection, with or without a hostname', async () => {
   const { resolved } = await resolve({
     host: 'declared.example.test',
     hostname: 'root.example.test',
@@ -245,20 +245,20 @@ test('names the server that each connection reaches, with or without a hostname'
     remotePath: '/r',
     sshConfigPath: '/ssh_config',
     hop: [
-      { host: 'middle-name.example.test', hostname: 'middle.example.test', port: 2022 },
+      { host: 'middle-name.example.test', hostname: 'middle.example.test', port: 2022, user: 'middle-user' },
       {},
-      { host: 'end.example.test', hostname: 'unused.example.test', port: 2200 },
+      { host: 'end.example.test', hostname: 'unused.example.test', port: 2200, user: 'end-user' },
     ],
   });
 
   await connect(resolved);
 
   expect(destinationIdentity(resolved).chain).toEqual(observedChain());
-  expect(observedChain().map(c => [c.host, c.port])).toEqual([
-    ['root.example.test', 22],
-    ['middle.example.test', 2022],
-    ['localhost', 22],
-    ['end.example.test', 2200],
+  expect(observedChain()).toEqual([
+    { host: 'root.example.test', port: 22, username: 'u' },
+    { host: 'middle.example.test', port: 2022, username: 'middle-user' },
+    { host: 'localhost', port: 22, username: null },
+    { host: 'end.example.test', port: 2200, username: 'end-user' },
   ]);
 });
 

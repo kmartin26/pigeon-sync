@@ -464,6 +464,15 @@ describe('destination identity', () => {
     ]);
   });
 
+  test('names the user of a hop given by "user", as ssh2 does', async () => {
+    const chain = async hop => destinationIdentity(resolve(await load({ ...BASE, hop }), createPorts())).chain;
+
+    expect((await chain({ host: 'target.example.test', user: 'deploy' }))[1].username).toBe('deploy');
+    expect((await chain({ host: 'target.example.test', user: 'ops' }))[1].username).toBe('ops');
+    expect((await chain([{ host: 'a.example.test', user: 'ops' }, {}]))[1].username).toBe('ops');
+    expect((await chain({ host: 'target.example.test', username: 'deploy', user: 'ops' }))[1].username).toBe('deploy');
+  });
+
   test('reads the own properties of an SFTP config only, as the connection does', async () => {
     // resolveServiceConfig gives a config without a prototype of its own; the
     // identity does not depend on it.
@@ -531,6 +540,7 @@ describe('destination identity', () => {
       [{ hostname: 0 }, 'Connection 1 of the config has an invalid "hostname".'],
       [{ hop: [{ host: null }, {}] }, 'Connection 2 of the config has an invalid "host".'],
       [{ hop: [{ host: 'a.example.test', port: false }, {}] }, 'Connection 2 of the config has an invalid "port".'],
+      [{ hop: { host: 'h.example.test', user: { password: 'fake-secret' } } }, 'Connection 2 of the config has an invalid "user".'],
       [{ hop: { host: 'h.example.test', port: null } }, 'Connection 2 of the config has an invalid "port".'],
       [{ hop: [{ host: 'a.example.test', hop: [{ host: 'n.example.test', port: ['fake-secret'] }, {}] }, {}] }, 'Connection 3 of the config has an invalid "port".'],
     ];

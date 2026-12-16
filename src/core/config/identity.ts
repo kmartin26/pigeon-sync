@@ -44,8 +44,16 @@ function port(value, position: number): number | string {
 
 // The keys are always in this order, so the JSON text of two identical
 // identities is the same.
-function endpoint(host: string | null, portValue: number | string, entry, position: number): DestinationEndpoint {
-  return { host, port: portValue, username: optionalText(entry.username, position, 'username') };
+function endpoint(host: string | null, portValue: number | string, username: string | null): DestinationEndpoint {
+  return { host, port: portValue, username };
+}
+
+// The user name that ssh2 sends (ssh2/lib/client.js, `connect`): `username`,
+// or else `user`.
+function sshUsername(entry, position: number): string | null {
+  const username = optionalText(entry.username, position, 'username');
+  const user = optionalText(entry.user, position, 'user');
+  return username !== null ? username : user;
 }
 
 // The server that ssh2 reaches for a connection (ssh2/lib/client.js,
@@ -54,13 +62,13 @@ function endpoint(host: string | null, portValue: number | string, entry, positi
 // `forwardOut`.
 function sshEndpoint({ entry, forwarded }: Connection, position: number): DestinationEndpoint {
   if (forwarded) {
-    return endpoint(optionalText(entry.host, position, 'host'), port(entry.port, position), entry, position);
+    return endpoint(optionalText(entry.host, position, 'host'), port(entry.port, position), sshUsername(entry, position));
   }
   // A value of an unexpected type is refused, even when ssh2 would ignore it.
   const hostname = optionalText(entry.hostname, position, 'hostname');
   const host = optionalText(entry.host, position, 'host');
   const portValue = entry.port === undefined ? undefined : port(entry.port, position);
-  return endpoint(hostname || host || 'localhost', portValue || 22, entry, position);
+  return endpoint(hostname || host || 'localhost', portValue || 22, sshUsername(entry, position));
 }
 
 // The destination of a config resolved by resolveServiceConfig, with the
@@ -75,7 +83,7 @@ export function destinationIdentity(config: ServiceConfig): DestinationIdentity 
   } else if (protocol === 'sftp') {
     chain = connectionChain(config).map((connection, index) => sshEndpoint(connection, index + 1));
   } else {
-    chain = [endpoint(optionalText(config.host, 1, 'host'), port(config.port, 1), config, 1)];
+    chain = [endpoint(optionalText(config.host, 1, 'host'), port(config.port, 1), optionalText(config.username, 1, 'username'))];
   }
   return {
     protocol,
