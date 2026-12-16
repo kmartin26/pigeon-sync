@@ -186,12 +186,17 @@ function readStrace() {
     .split('\n')
     .forEach(line => {
       const match = /open(?:at2?)?\((?:[^,]*, )?"([^"]*)"/.exec(line);
-      if (match && !/= -1 /.test(line)) {
-        files.push(match[1]);
+      if (match) {
+        // A failed open is kept: a key in chmod 000 fails to open.
+        files.push({ file: match[1], failed: /= -1 /.test(line) });
       }
     });
   fs.unlinkSync(STRACE_LOG);
   return files;
+}
+
+function isUnder(file, folder) {
+  return typeof file === 'string' && (file === folder || file.startsWith(folder + path.sep));
 }
 
 // The files under the fixtures that a run may open.
@@ -228,18 +233,28 @@ function checkEveryRun(result) {
     result.doc = doc;
   }
   // No file of a key, of the outside folder or holding a sentinel is opened
-  // or read. Under the fixtures, only the files of the workspaces,
-  // ~/.ssh/config and the log of watch.js are opened.
+  // or read, even in vain. Under the fixtures, only the files of the
+  // workspaces, ~/.ssh/config and the log of watch.js are opened.
   const reads = result.watch
     .filter(entry => entry.kind === 'fs' && /open|readFile|createReadStream/.test(entry.name))
-    .map(entry => entry.path);
-  reads.concat(result.syscalls).forEach(name => {
+    .map(entry => ({ file: entry.path, failed: false }));
+  reads.concat(result.syscalls).forEach(({ file: name, failed }) => {
     const file = path.resolve(result.cwd, name);
-    opened.add(file);
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
     assert.ok(!file.includes(SENTINELS.keyFolder), `${context}: opened ${file}`);
-    assert.ok(allowedOpen(file), `${context}: opened ${file}, outside the allowed files`);
+    assert.ok(!isUnder(file, OUTSIDE), `${context}: opened ${file}, outside the workspace`);
+    if (!failed) {
+      opened.add(file);
+      assert.ok(allowedOpen(file), `${context}: opened ${file}, outside the allowed files`);
+    }
   });
+  // Nothing outside the allowed folders is even looked at (lstat, stat,
+  // readlink, realpath…): a path chosen by a configuration never reaches an
+  // automounted or network folder.
+  const chosen = [result.cwd, ...result.argv].some(value => isUnder(value, OUTSIDE));
+  result.watch
+    .filter(entry => !chosen && entry.kind === 'fs' && isUnder(entry.path, OUTSIDE))
+    .forEach(entry => assert.fail(`${context}: ${entry.name} on ${entry.path}, outside the allowed folders`));
   // The key itself is never given to realpath, stat or access.
   result.watch
     .filter(entry => entry.kind === 'fs' && entry.path.startsWith(KEY))
@@ -556,14 +571,14 @@ function policy() {
     if (!fs.existsSync(link)) {
       fs.symlinkSync(keyOutside, link);
     }
-    const folder = workspace([
+    const folder = workspace(root => [
       server({ context: 'home', privateKeyPath: '~/.ssh/id_test', passphrase: SENTINELS.passphrase }),
       server({ context: 'outside', privateKeyPath: keyOutside }),
       server({ context: 'link', privateKeyPath: link }),
-      server({ context: 'ws', privateKeyPath: 'keys/deploy' }),
+      server({ context: 'ws', privateKeyPath: path.join(root, SENTINELS.keyFolder, 'deploy') }),
       server({ context: 'hop', hop: { host: 'inner.example.test', username: 'u', localPrivateKeyPath: keyOutside } }),
       server({ context: 'remote', hop: { host: 'inner.example.test', username: 'u', privateKeyPath: '/home/u/.ssh/remote-key' } }),
-    ], { 'home/x': '', 'outside/x': '', 'link/x': '', 'ws/x': '', 'hop/x': '', 'remote/x': '', 'keys/deploy': `${SENTINELS.keyContent}\n` });
+    ], { 'home/x': '', 'outside/x': '', 'link/x': '', 'ws/x': '', 'hop/x': '', 'remote/x': '', [`${SENTINELS.keyFolder}/deploy`]: `${SENTINELS.keyContent}\n` });
     const result = json(['targets', '--workspace', folder]);
     const by = context => target(result.doc, t => t.context === context);
     assert.strictEqual(by('home').status, 'ok');
@@ -587,9 +602,11 @@ function policy() {
       server({ context: 'broken', sshConfigPath: path.join(root, 'conf/broken'), host: 'broken' }),
       server({ context: 'key', sshConfigPath: path.join(root, 'conf/key') }),
       server({ context: 'missing', sshConfigPath: path.join(root, 'conf/missing') }),
+      server({ context: 'slash', sshConfigPath: `${path.join(root, 'conf/ssh')}/`, host: 'box' }),
+      server({ context: 'dot', sshConfigPath: `${path.join(root, 'conf/ssh')}/.`, host: 'box' }),
     ], {
       'default/x': '', 'ws/x': '', 'outside/x': '', 'link/x': '', 'relative/x': '', 'fifo/x': '', 'locked/x': '',
-      'broken/x': '', 'key/x': '', 'missing/x': '',
+      'broken/x': '', 'key/x': '', 'missing/x': '', 'slash/x': '', 'dot/x': '',
       'conf/ssh': 'Host box\n  HostName box.example.test\n  Port 2022\n',
       'conf/link': file => fs.symlinkSync(path.join(OUTSIDE, 'ssh_config'), file),
       'conf/fifo': file => fifo(file),
@@ -610,6 +627,12 @@ function policy() {
     assert.deepStrictEqual(by('broken').error, { code: 'CONFIG_INVALID', message: 'The entry could not be resolved.' });
     assert.strictEqual(by('missing').status, 'ok');
     assert.deepStrictEqual(by('missing').warnings.map(w => w.code), ['SSH_CONFIG_MISSING']);
+    // A file followed by a separator or by "." is not read, as the system
+    // fails with ENOTDIR: the extension then uses an empty SSH config too.
+    for (const context of ['slash', 'dot']) {
+      assert.deepStrictEqual(by(context).destination.chain, [{ host: 'box', port: 22, username: 'deploy' }], context);
+      assert.deepStrictEqual(by(context).warnings.map(w => w.code), ['SSH_CONFIG_MISSING'], context);
+    }
   });
 
   check('ignore files: in the workspace only', () => {

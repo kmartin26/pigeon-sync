@@ -103,6 +103,32 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
   an absent port, or `0` for a direct connection, is the default port (22 for
   SFTP, 21 for FTP).
 
+### Error and warning codes
+
+| Code | Exit code | Meaning |
+| --- | --- | --- |
+| `USAGE` | 64 | Invalid command line. |
+| `NODE_UNSUPPORTED` | 1 | Node.js older than 22. |
+| `INTERNAL_ERROR` | 1 | Unexpected error (fixed message, `command` may be `null`). |
+| `WORKSPACE_NOT_FOUND` | 2 | The folder of `--workspace` does not exist or is not a folder. |
+| `CONFIG_NOT_FOUND` | 2 | No `.vscode/sftp.json` found. |
+| `CONFIG_UNREADABLE` | 2 | The configuration file is outside the workspace, not a regular file, too large or unreadable. |
+| `CONFIG_INVALID_JSON` | 2 | The configuration is not valid JSON. |
+| `CONTEXT_NOT_FOUND` | 2 | No valid entry has the folder of `--context`. |
+| `PROFILE_NOT_FOUND` | 2 | No selected entry has the profile of `--profile`. |
+| `CONFIG_INVALID` | 2 | In a target or an entry problem: the entry or the target is invalid. |
+| `ACCESS_REFUSED` | 2 | In a target or an entry problem: the security policy refuses an access. |
+| `REMOTE_UNSUPPORTED` | 2 | In a target: the `remote` key is used. |
+| `HOP_CHAIN_UNSUPPORTED` | 2 | In a target: more than one hop. |
+
+Warnings of a target (they do not change the exit code):
+
+| Code | Meaning |
+| --- | --- |
+| `SSH_CONFIG_MISSING` | The SSH config file named by `sshConfigPath` does not exist; an empty one is used, as the extension does. |
+| `CONFIG_CONFLICT` | Two options of the entry conflict; the resolution keeps one of them. |
+| `RESOLUTION_WARNING` | The resolution reported another warning (its text is not shown). |
+
 ## Exit codes
 
 | Code | Meaning |
@@ -125,15 +151,17 @@ There is no user setting for it in this version.
 | `.vscode/sftp.json` | A regular file in the workspace (real path), 1 MiB at most | `CONFIG_UNREADABLE` |
 | `context` | A folder in the workspace (real path) | `ACCESS_REFUSED` |
 | `ignore` file | An existing regular file in the workspace, 1 MiB at most, without a private key | `ACCESS_REFUSED` |
-| `sshConfigPath` | `~/.ssh/config`, or a file in the workspace, by an absolute path or `~/` | `ACCESS_REFUSED` |
-| `privateKeyPath` | A path in `~/.ssh`. The file is never opened. | `ACCESS_REFUSED` |
+| `sshConfigPath` | `~/.ssh/config`, or a file in the workspace, by an absolute path or `~/`, 1 MiB at most, without a private key. A missing `~/.ssh/config` is an empty one; another missing file gives `SSH_CONFIG_MISSING`. | `ACCESS_REFUSED` |
+| `privateKeyPath`, `localPrivateKeyPath` of a hop, `IdentityFile` of the SSH config | A path in `~/.ssh`. The file is never opened. The `privateKeyPath` of a hop, read on the preceding server, is not checked. | `ACCESS_REFUSED` |
 | `agent` | The value of `SSH_AUTH_SOCK` | `ACCESS_REFUSED` |
 | Environment variables | `SSH_AUTH_SOCK` only | `ACCESS_REFUSED` |
 | `remote` | Not supported | `REMOTE_UNSUPPORTED` |
 | `hop` | One SSH hop at most | `HOP_CHAIN_UNSUPPORTED` |
 
 - Paths are compared by their real paths: each symbolic link is followed, and
-  a link that leads out of the allowed folder is refused.
+  a link that leads out of the allowed folder is refused. A path named by the
+  configuration is never looked at outside the allowed folders, so it cannot
+  reach an automounted or network folder.
 - Files are opened without following a final link, and must be regular files:
   a FIFO or a device is refused.
 - Refusals name the folder or the file, except for private keys, agents and

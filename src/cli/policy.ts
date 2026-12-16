@@ -68,13 +68,13 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
 
   // The real path of a target. `named` says how a refusal names it: with its
   // path, or without it (a key path).
-  function realTarget(target: string, label: string, named: boolean): RealPath {
+  function realTarget(target: string, label: string, named: boolean, roots: string[]): RealPath {
     const name = named ? `${label} ${target}` : label;
     if (!path.isAbsolute(target)) {
       throw accessRefused(`The configuration names the ${name} by a relative path, which would depend on the current folder.`);
     }
     try {
-      return realPathOf(target);
+      return realPathOf(target, roots);
     } catch (error) {
       if (error instanceof RealPathError) {
         throw accessRefused(`The ${name} is refused: ${error.message}.`);
@@ -125,21 +125,21 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
         if (access.onPrecedingHop) {
           return;
         }
-        const real = realTarget(access.target, 'private key', false);
+        const real = realTarget(access.target, 'private key', false, [sshFolder()]);
         if (!isInside(real.path, sshFolder())) {
           throw accessRefused('The configuration names a private key outside ~/.ssh.');
         }
         return;
       }
       case 'context': {
-        const real = realTarget(access.target, 'context folder', true);
+        const real = realTarget(access.target, 'context folder', true, [workspace]);
         if (!isInside(real.path, workspace)) {
           throw accessRefused(`The context folder ${access.target} is outside the workspace.`);
         }
         return;
       }
       case 'ignoreFile': {
-        const real = realTarget(access.target, 'ignore file', true);
+        const real = realTarget(access.target, 'ignore file', true, [workspace]);
         if (!isInside(real.path, workspace)) {
           throw accessRefused(`The ignore file ${access.target} is outside the workspace.`);
         }
@@ -150,8 +150,9 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
         return;
       }
       case 'sshConfig': {
-        const real = realTarget(access.target, 'SSH config file', true);
-        const isDefault = real.path === defaultSshConfig();
+        const defaultPath = defaultSshConfig();
+        const real = realTarget(access.target, 'SSH config file', true, [workspace, defaultPath]);
+        const isDefault = !real.outside && real.path === defaultPath;
         if (!isDefault && !isInside(real.path, workspace)) {
           throw accessRefused(`The SSH config file ${access.target} is neither ~/.ssh/config nor in the workspace.`);
         }

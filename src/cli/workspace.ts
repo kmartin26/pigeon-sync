@@ -94,12 +94,15 @@ export function readConfigFile(workspace: Workspace): string {
     new CliError('CONFIG_UNREADABLE', `The configuration ${configFile} cannot be read: ${reason}.`);
   let real;
   try {
-    real = realPathOf(configFile);
+    real = realPathOf(configFile, [folder]);
   } catch (error) {
     if (error instanceof RealPathError) {
       throw unreadable(error.message);
     }
     throw error;
+  }
+  if (real.outside) {
+    throw unreadable('it is outside the workspace');
   }
   if (!real.exists) {
     throw new CliError('CONFIG_NOT_FOUND', `No configuration found: ${configFile} leads to no file.`);

@@ -12,13 +12,28 @@ export interface RealPath {
   exists: boolean;
   // The `lstat` of the path, when it exists.
   stats?: fs.Stats;
+  // Set when the path leaves the allowed folders: `path` is then the first
+  // path outside them, and nothing beyond it was looked at.
+  outside?: boolean;
 }
 
 // Why a real path cannot be computed. Its message names no path.
 export class RealPathError extends Error {}
 
+// The names of a path. A final separator becomes a final `.`, so that it
+// needs a folder, as the system does.
 function components(text: string): string[] {
-  return text.split(/[\\/]+/).filter(name => name !== '');
+  const names = text.split(/[\\/]+/).filter(name => name !== '');
+  if (names.length > 0 && /[\\/]$/.test(text)) {
+    names.push('.');
+  }
+  return names;
+}
+
+// Whether a path is one of the folders or files of `roots`, inside one, or on
+// the way to one.
+function onTheWay(fsPath: string, roots: string[] | undefined): boolean {
+  return roots === undefined || roots.some(root => isInside(fsPath, root) || isInside(root, fsPath));
 }
 
 // The real path of an absolute path, as the system follows it: from the root,
@@ -27,7 +42,12 @@ function components(text: string): string[] {
 // `readlink`, and `..` goes to the parent of the real path so far. Only
 // `lstat`, `readlink` and the real path of folders are used: the content of a
 // file is never read, and the real path of a file is never asked to the system.
-export function realPathOf(target: string): RealPath {
+//
+// With `roots` (real paths), no path that is neither in a root nor on the way to
+// one is looked at: the walk stops there, and the result is `outside`. A path
+// that a configuration chooses then never reaches an automounted or network
+// folder outside the allowed places.
+export function realPathOf(target: string, roots?: string[]): RealPath {
   if (!path.isAbsolute(target)) {
     throw new RealPathError('the path is not absolute');
   }
@@ -40,13 +60,13 @@ export function realPathOf(target: string): RealPath {
 
   while (rest.length > 0) {
     const name = rest.shift()!;
-    if (name === '.') {
-      continue;
-    }
-    // Nothing follows a file: the system fails with ENOTDIR.
+    // Nothing follows a file, not even `.`: the system fails with ENOTDIR.
     if (exists && !stats!.isDirectory()) {
       exists = false;
       stats = undefined;
+    }
+    if (name === '.') {
+      continue;
     }
     if (name === '..') {
       current = path.dirname(current);
@@ -54,6 +74,9 @@ export function realPathOf(target: string): RealPath {
       continue;
     }
     const candidate = path.join(current, name);
+    if (!onTheWay(candidate, roots)) {
+      return { path: candidate, exists: false, outside: true };
+    }
     if (!exists) {
       current = candidate;
       continue;

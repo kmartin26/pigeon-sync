@@ -106,9 +106,12 @@ function checkHop(hop: any, where: string) {
   throw invalid(`The "hop" of ${where} must be an object or an array of objects.`);
 }
 
-function realLocalPath(folder: string): string {
+// The real path of a local folder. A folder that the configuration names is
+// looked at only in the workspace (`roots`); the folder of --context is the
+// choice of the user.
+function realLocalPath(folder: string, roots?: string[]): string {
   try {
-    return realPathOf(folder).path;
+    return realPathOf(folder, roots).path;
   } catch (error) {
     if (error instanceof RealPathError) {
       throw new CliError('ACCESS_REFUSED', `The context folder ${folder} is refused: ${error.message}.`);
@@ -159,7 +162,7 @@ function checkEntry(raw: any, index: number, workspace: string, cliPorts: CliPor
 
   // As the extension: the context is checked by the policy when there is one.
   const baseDir = resolveBaseDir(raw.context, workspace, cliPorts.ports.configAccess);
-  const localPath = realLocalPath(baseDir);
+  const localPath = realLocalPath(baseDir, [workspace]);
   if (!isInside(localPath, workspace)) {
     throw new CliError('ACCESS_REFUSED', `The context folder ${baseDir} is outside the workspace.`);
   }

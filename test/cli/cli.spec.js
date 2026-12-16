@@ -10,16 +10,44 @@ const { printable, toJson } = require('../../src/cli/text');
 const { realPathOf, isInside, RealPathError } = require('../../src/cli/realPath');
 const { isSupportedNode, internalErrorOutput, run } = require('../../src/cli/run');
 
+// The real home folder, taken before any mock, and the repository, which Jest
+// reads from.
+const REAL_HOME = os.homedir();
+const REPOSITORY = path.resolve(__dirname, '../..');
+const GUARDED = ['lstatSync', 'statSync', 'openSync', 'readFileSync', 'readlinkSync', 'existsSync', 'accessSync', 'readdirSync'];
+
 let base;
+let homeAccesses;
+
+function isUnder(file, folder) {
+  return typeof file === 'string' && (file === folder || file.startsWith(folder + path.sep));
+}
+
+// Refuses and records any access to the real home folder, outside the
+// repository and the temporary folder of the test.
+function guard(object, name) {
+  const original = object[name];
+  jest.spyOn(object, name).mockImplementation((file, ...rest) => {
+    if (isUnder(file, REAL_HOME) && !isUnder(file, REPOSITORY) && !isUnder(file, base)) {
+      homeAccesses.push(`${name} ${file}`);
+      throw Object.assign(new Error('access to the real home folder'), { code: 'EACCES' });
+    }
+    return original.call(object, file, ...rest);
+  });
+}
 
 beforeEach(() => {
   base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pigeon-cli-spec-')));
+  homeAccesses = [];
   // The core takes ~ from os.homedir(): never the real home folder here.
   jest.spyOn(os, 'homedir').mockReturnValue(path.join(base, 'home'));
+  GUARDED.forEach(name => guard(fs, name));
+  guard(fs.realpathSync, 'native');
 });
 
 afterEach(() => {
   jest.restoreAllMocks();
+  expect(homeAccesses).toEqual([]);
   fs.rmSync(base, { recursive: true, force: true });
 });
 
@@ -118,6 +146,37 @@ describe('real paths', () => {
     fs.symlinkSync(path.join(base, 'two'), path.join(base, 'one'));
     fs.symlinkSync(path.join(base, 'one'), path.join(base, 'two'));
     expect(() => realPathOf(path.join(base, 'one'))).toThrow(RealPathError);
+  });
+
+  test('treats a final separator or "." after a file as the system does', () => {
+    write(path.join(base, 'file'), 'x');
+    expect(realPathOf(path.join(base, 'file')).exists).toBe(true);
+    expect(realPathOf(`${path.join(base, 'file')}/`).exists).toBe(false);
+    expect(realPathOf(`${path.join(base, 'file')}/.`).exists).toBe(false);
+    expect(realPathOf(`${base}/`)).toEqual(expect.objectContaining({ path: base, exists: true }));
+  });
+
+  test('never looks at a path that leaves the allowed folders', () => {
+    const allowed = path.join(base, 'ws');
+    fs.mkdirSync(path.join(allowed, 'in'), { recursive: true });
+    fs.mkdirSync(path.join(base, 'out', 'deep'), { recursive: true });
+    fs.symlinkSync(path.join(base, 'out', 'deep'), path.join(allowed, 'link'));
+    // fs.lstatSync is already a spy (see guard).
+    fs.lstatSync.mockClear();
+    expect(realPathOf(path.join(base, 'out', 'deep', 'x'), [allowed])).toEqual({
+      path: path.join(base, 'out'),
+      exists: false,
+      outside: true,
+    });
+    expect(realPathOf(path.join(allowed, 'link', 'x'), [allowed])).toEqual(
+      expect.objectContaining({ path: path.join(base, 'out'), outside: true })
+    );
+    expect(realPathOf(path.join(allowed, 'in'), [allowed])).toEqual(
+      expect.objectContaining({ path: path.join(allowed, 'in'), exists: true })
+    );
+    const looked = fs.lstatSync.mock.calls.map(call => call[0]);
+    expect(looked).toContain(path.join(allowed, 'in'));
+    expect(looked.filter(file => isUnder(file, path.join(base, 'out')))).toEqual([]);
   });
 
   test('compares folders by whole components', () => {
