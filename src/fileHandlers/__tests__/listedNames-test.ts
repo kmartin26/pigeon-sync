@@ -57,6 +57,7 @@ jest.mock('../../core/remoteFs', () => ({
 import { vol } from 'memfs';
 import * as path from 'path';
 import { FileService, FileType } from '../../core';
+import { createCorePorts } from '../../modules/corePorts';
 import { createRemoteIfNoneExist } from '../../core/remoteFs';
 import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
@@ -79,7 +80,7 @@ function createService(config = {}) {
     remoteTimeOffsetInHours: 0,
     concurrency: 1,
     ...config,
-  } as any);
+  } as any, createCorePorts());
 }
 
 beforeEach(() => {
@@ -235,7 +236,7 @@ describe('the names of a listing', () => {
     const warn = jest.spyOn(logger, 'warn');
     const entries = [{ name: 'a.txt' }, { name: '..' }, { name: '../b' }, { name: 'c' }];
 
-    expect(withSafeNames('/remote/dir', entries)).toEqual([{ name: 'a.txt' }, { name: 'c' }]);
+    expect(withSafeNames('/remote/dir', entries, logger)).toEqual([{ name: 'a.txt' }, { name: 'c' }]);
     expect(warn).toHaveBeenCalledTimes(2);
     expect(warn.mock.calls[1][0]).toContain('/remote/dir lists an entry named "../b"');
   });

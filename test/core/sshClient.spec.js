@@ -6,6 +6,7 @@ const {
 } = require('../../src/core/remote-client/sshClient');
 const { ErrorCode } = require('../../src/core/remote-client/remoteClient');
 const localFs = require('../../src/core/localFs').default;
+const { default: logger } = require('../../src/logger');
 
 // Keys are generated at test time, so no private key is committed.
 const encryptedKey = utils.generateKeyPairSync('ed25519', {
@@ -31,7 +32,7 @@ function connect(option, answer) {
   const promise = sshClient._connectSSHClient(
     client,
     { host: 'example.com', port: 22, username: 'user', ...option },
-    { askForPasswd }
+    { askForPasswd, logger }
   );
   return { promise, client, askForPasswd };
 }
@@ -121,7 +122,7 @@ describe('SSHClient passphrase prompt with hops', () => {
     const askForPasswd = jest.fn().mockResolvedValue(answer);
     const root = { port: 22, username: 'user', ...option };
     const sshClient = new SSHClient(root);
-    await sshClient.connect(root, { askForPasswd });
+    await sshClient.connect(root, { askForPasswd, logger });
     return askForPasswd;
   }
 
@@ -265,7 +266,7 @@ describe('SSHClient closed SFTP channel', () => {
     const sshClient = new SSHClient(option);
     const onDisconnected = jest.fn();
     sshClient.onDisconnected(onDisconnected);
-    await sshClient.connect(option, { askForPasswd: jest.fn() });
+    await sshClient.connect(option, { askForPasswd: jest.fn(), logger });
 
     expect(client.end).not.toHaveBeenCalled();
     sftp.emit('close');
@@ -312,7 +313,7 @@ describe('SSHClient fatal error of a limited SFTP channel', () => {
     const sshClient = new SSHClient(option);
     const onDisconnected = jest.fn();
     sshClient.onDisconnected(onDisconnected);
-    await sshClient.connect(option, { askForPasswd: jest.fn() });
+    await sshClient.connect(option, { askForPasswd: jest.fn(), logger });
 
     expect(() => sftp.emit('error', new Error('Packet length exceeds max length'))).not.toThrow();
     sftp.outgoing.state = 'closing';
@@ -334,7 +335,7 @@ describe('SSHClient end', () => {
       sshClient.end();
       sshClient.end();
 
-      await expect(sshClient.connect(option, { askForPasswd: jest.fn() })).rejects.toThrow('closed');
+      await expect(sshClient.connect(option, { askForPasswd: jest.fn(), logger })).rejects.toThrow('closed');
       expect(client.connect).not.toHaveBeenCalled();
       expect(client.end).toHaveBeenCalledTimes(1);
     } finally {

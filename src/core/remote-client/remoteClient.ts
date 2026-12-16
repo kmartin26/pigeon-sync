@@ -1,5 +1,6 @@
 import CustomError from '../customError';
 import EndEvent, { EndListener } from '../endEvent';
+import { Logger, SecretPrompt } from '../ports';
 
 export interface ConnectOption {
   // common
@@ -32,7 +33,8 @@ export enum ErrorCode {
 }
 
 export interface Config {
-  askForPasswd(msg: string): Promise<string | undefined>;
+  askForPasswd: SecretPrompt;
+  logger: Logger;
 }
 
 export default abstract class RemoteClient {

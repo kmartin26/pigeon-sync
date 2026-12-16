@@ -9,6 +9,7 @@ const { default: SSHClient } = require('../../src/core/remote-client/sshClient')
 const { default: localFs } = require('../../src/core/localFs');
 const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
 const { default: logger } = require('../../src/logger');
+const { createCorePorts } = require('../../src/modules/corePorts');
 const {
   createRemoteIfNoneExist,
   releaseRemoteFs,
@@ -76,7 +77,7 @@ function createService(config) {
     // Never read the SSH config of the machine that runs the tests.
     sshConfigPath: '/nonexistent/ssh_config',
     ...config,
-  });
+  }, createCorePorts());
 }
 
 function open(config) {
@@ -283,14 +284,14 @@ describe('closing a connection', () => {
     const prod = createOption('prod.example.com');
     const devOwner = {};
     const prodOwner = {};
-    const devFs = await createRemoteIfNoneExist(dev, devOwner);
-    const prodFs = await createRemoteIfNoneExist(prod, prodOwner);
+    const devFs = await createRemoteIfNoneExist(dev, devOwner, createCorePorts());
+    const prodFs = await createRemoteIfNoneExist(prod, prodOwner, createCorePorts());
     releaseRemoteFs(devOwner);
 
-    expect((await createRemoteIfNoneExist(prod, prodOwner)) === prodFs).toBe(true);
+    expect((await createRemoteIfNoneExist(prod, prodOwner, createCorePorts())) === prodFs).toBe(true);
     expect(prodFs.getClient()._client.end).not.toHaveBeenCalled();
     expect(devFs.getClient()._client.end).toHaveBeenCalled();
-    expect((await createRemoteIfNoneExist(dev, devOwner)) === devFs).toBe(false);
+    expect((await createRemoteIfNoneExist(dev, devOwner, createCorePorts())) === devFs).toBe(false);
   });
 
   test('disposing the service closes its connection', async () => {

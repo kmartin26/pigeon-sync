@@ -3,6 +3,7 @@ const { Readable } = require('stream');
 const { utils } = require('ssh2');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const localFs = require('../../src/core/localFs').default;
+const { default: logger } = require('../../src/logger');
 
 // Keys are generated at test time, so no private key is committed.
 const generateKey = () => utils.generateKeyPairSync('ed25519').private;
@@ -73,6 +74,7 @@ describe('SSHClient private key of an intermediate hop', () => {
   async function connect(option) {
     await new SSHClient(option).connect(option, {
       askForPasswd: jest.fn().mockResolvedValue(undefined),
+      logger,
     });
   }
 
@@ -170,6 +172,7 @@ describe('SSHClient limit of open files with hops', () => {
     channels = [];
     await new SSHClient(option).connect(option, {
       askForPasswd: jest.fn().mockResolvedValue(undefined),
+      logger,
     });
     const limits = {};
     channels

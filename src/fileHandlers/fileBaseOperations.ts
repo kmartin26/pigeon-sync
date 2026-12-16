@@ -1,4 +1,4 @@
-import { FileSystem } from './fs';
+import { FileSystem } from '../core/fs';
 import { window } from 'vscode';
 import { Readable } from 'stream';
 import logger from '../logger';
@@ -16,33 +16,6 @@ export async function transferFile(
 ): Promise<void> {
   const inputStream = await srcFs.get(src, option);
   await desFs.put(inputStream, des, option);
-}
-
-export function transferSymlink(
-  src: string,
-  des: string,
-  srcFs: FileSystem,
-  desFs: FileSystem,
-  option: FileOption,
-  // Throws when the link must not be created, just before its creation.
-  beforeCreate?: () => Promise<void>
-): Promise<void> {
-  return srcFs.readlink(src).then(async targetPath => {
-    if (beforeCreate) {
-      await beforeCreate();
-    }
-    return desFs.symlink(targetPath, des).catch(async err => {
-      // A link that exists already is a success only if it is the same link.
-      // SFTP uses `4` for any failure, not only for an existing file.
-      if (err.code === 4 || err.code === 'EEXIST') {
-        const existing = await desFs.readlink(des).catch(() => undefined);
-        if (existing === targetPath) {
-          return;
-        }
-      }
-      throw err;
-    });
-  });
 }
 
 export function removeFile(path: string, fs: FileSystem, option): Promise<void> {

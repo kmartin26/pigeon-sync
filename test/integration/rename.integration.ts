@@ -39,6 +39,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { FileService } from '../../src/core';
 import { releaseRemoteFs } from '../../src/core/remoteFs';
+import { createCorePorts } from '../../src/modules/corePorts';
 import { renameRemote } from '../../src/fileHandlers/rename';
 
 const { PASSWORD, SERVERS, inServer } = require('./servers');
@@ -107,7 +108,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
       concurrency: 2,
       ignore: [],
       ...server.config,
-    } as any);
+    } as any, createCorePorts());
   });
 
   afterEach(() => {

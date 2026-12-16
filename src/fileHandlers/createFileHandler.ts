@@ -1,6 +1,7 @@
 import { Uri } from 'vscode';
 import app from '../app';
-import { UResource, FileService, ServiceConfig, IgnoreFn } from '../core';
+import { FileService, ServiceConfig, IgnoreFn } from '../core';
+import UResource from '../modules/uResource';
 import {
   isConfigFile,
   isConfigTransfer,

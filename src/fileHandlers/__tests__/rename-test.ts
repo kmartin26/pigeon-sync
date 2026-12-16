@@ -55,6 +55,7 @@ import { Readable } from 'stream';
 import { vol } from 'memfs';
 import * as path from 'path';
 import { FileService } from '../../core';
+import { createCorePorts } from '../../modules/corePorts';
 import { FTPFileSystem, SFTPFileSystem, FileType } from '../../core/fs';
 import { assertRenameAllowed, RenameCheck } from '../../core/fs/renameCheck';
 import { createRemoteIfNoneExist } from '../../core/remoteFs';
@@ -73,7 +74,7 @@ let service: FileService;
 let remoteFs: any;
 
 beforeEach(() => {
-  service = new FileService('/local', '/local', {} as any);
+  service = new FileService('/local', '/local', {} as any, createCorePorts());
   remoteFs = new RemoteFs(path, { clientOption: {} as any, remoteTimeOffsetInHours: 0 });
   (createRemoteIfNoneExist as jest.Mock).mockImplementation(async () => remoteFs);
   vol.fromJSON(
@@ -781,7 +782,7 @@ describe('FTP: rename', () => {
     });
 
     test('the operations of another service go on', async () => {
-      const other = new FileService('/other', '/other', {} as any);
+      const other = new FileService('/other', '/other', {} as any, createCorePorts());
       const state = start();
       await settle();
       await client.replyUntil('LIST /remote/dir');

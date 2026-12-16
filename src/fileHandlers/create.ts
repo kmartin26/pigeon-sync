@@ -1,5 +1,5 @@
 import { refreshRemoteExplorer } from './shared';
-import { fileOperations } from '../core';
+import * as fileOperations from './fileBaseOperations';
 import createFileHandler from './createFileHandler';
 import { FileHandleOption } from './option';
 

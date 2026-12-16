@@ -4,6 +4,7 @@ import { COMMAND_LIST_ACTIVEFOLDER } from '../constants';
 import { showTextDocument } from '../host';
 import { FileType } from '../core';
 import { withSafeNames } from '../core/fileName';
+import logger from '../logger';
 import { downloadFile, downloadFolder } from '../fileHandlers';
 import { checkCommand } from './abstract/createCommand';
 import { getActiveFolder } from './shared';
@@ -24,7 +25,8 @@ export default checkCommand({
     const remotefs = await ctx.fileService.getRemoteFileSystem(config);
     const fileEntry = withSafeNames(
       ctx.target.remoteFsPath,
-      await remotefs.list(ctx.target.remoteFsPath)
+      await remotefs.list(ctx.target.remoteFsPath),
+      logger
     );
     const filter = config.ignore
       ? file => !config.ignore!(file.fsPath, 'remote', file.type === FileType.Directory)

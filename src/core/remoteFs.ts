@@ -1,8 +1,5 @@
 import { createHmac, randomBytes } from 'crypto';
 import upath from './upath';
-import { promptForPassword } from '../host';
-import logger from '../logger';
-import app from '../app';
 import { ConnectOption } from './remote-client/remoteClient';
 import {
   FileSystem,
@@ -12,6 +9,7 @@ import {
 } from './fs';
 import localFs from './localFs';
 import { maskFtpCommand } from '../helper/mask';
+import { ServicePorts } from './ports';
 
 // The identity of a connection is a keyed digest: the options contain secrets,
 // so neither their values nor a digest that could be checked against a guess may
@@ -85,8 +83,10 @@ class RemoteConnection {
     option: ConnectOption & {
       protocol: string;
       remoteTimeOffsetInHours: number;
-    }
+    },
+    private ports: ServicePorts
   ) {
+    const { logger } = ports;
     const connectOption = Object.assign({}, option);
     let FsConstructor: typeof SFTPFileSystem | typeof FTPFileSystem;
     if (option.protocol === 'sftp') {
@@ -121,6 +121,7 @@ class RemoteConnection {
     this.fs = new FsConstructor(upath, {
       clientOption: connectOption,
       remoteTimeOffsetInHours: option.remoteTimeOffsetInHours,
+      logger,
     });
     this.connectOption = connectOption;
     this.fs.onDisconnected(reason => {
@@ -132,10 +133,11 @@ class RemoteConnection {
   }
 
   open() {
-    app.sftpBarItem.showMsg('connecting...', this.connectOption.connectTimeout);
+    this.ports.connectionIndicator.connecting(this.connectOption.connectTimeout);
     this.opening = this.fs
       .connect(this.connectOption, {
-        askForPasswd: promptForPassword,
+        askForPasswd: this.ports.secretPrompt,
+        logger: this.ports.logger,
       })
       .then(
         () => {
@@ -143,7 +145,7 @@ class RemoteConnection {
             throw new Error('The connection was closed');
           }
 
-          app.sftpBarItem.reset();
+          this.ports.connectionIndicator.connected();
           this.isOpen = true;
           return this.fs;
         },
@@ -198,8 +200,13 @@ class RemoteConnection {
 
 const connections = new Map<string, RemoteConnection>();
 
-// The connection stays open until each of its owners releases it.
-export async function createRemoteIfNoneExist(option, owner: object): Promise<FileSystem> {
+// The connection stays open until each of its owners releases it. A connection
+// keeps the services of the owner that opened it.
+export async function createRemoteIfNoneExist(
+  option,
+  owner: object,
+  ports: ServicePorts
+): Promise<FileSystem> {
   if (option.protocol === 'local') {
     return localFs;
   }
@@ -207,7 +214,7 @@ export async function createRemoteIfNoneExist(option, owner: object): Promise<Fi
   const identity = getConnectionIdentity(option);
   let connection = connections.get(identity);
   if (connection === undefined) {
-    connection = new RemoteConnection(identity, option);
+    connection = new RemoteConnection(identity, option, ports);
     connections.set(identity, connection);
     connection.open();
   }

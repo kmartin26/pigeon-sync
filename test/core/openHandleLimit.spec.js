@@ -13,6 +13,7 @@ const {
 } = require('../../src/core/transferTask');
 const { FileType } = require('../../src/core/fs/fileSystem');
 const { default: EndEvent } = require('../../src/core/endEvent');
+const { default: logger } = require('../../src/logger');
 
 const NO_RESPONSE = 'No response from server';
 const EOF = 1;
@@ -561,6 +562,7 @@ describe('TransferTask with a limit of open files', () => {
         transferOption: { perserveTargetMode: false },
         assertActive: () => undefined,
         ...option,
+        logger,
       }
     );
   }

@@ -43,6 +43,7 @@ import * as path from 'path';
 import { Readable } from 'stream';
 import { FileService } from '../../src/core';
 import { releaseRemoteFs } from '../../src/core/remoteFs';
+import { createCorePorts } from '../../src/modules/corePorts';
 import upath from '../../src/core/upath';
 import { ERROR_MSG_STREAM_INTERRUPT } from '../../src/core/fs/fileSystem';
 import { upload, uploadFile, download, sync2Remote, sync2Local } from '../../src/fileHandlers/transfer';
@@ -128,7 +129,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
       ignore: [],
       ...server.config,
       ...extra,
-    } as any);
+    } as any, createCorePorts());
     services.push(created);
     return created;
   }

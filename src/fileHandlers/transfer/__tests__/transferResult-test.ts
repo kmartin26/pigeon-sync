@@ -55,6 +55,7 @@ jest.mock('../../../core/remoteFs', () => ({
 import { vol } from 'memfs';
 import * as path from 'path';
 import { FileService } from '../../../core';
+import { createCorePorts } from '../../../modules/corePorts';
 import { createRemoteIfNoneExist } from '../../../core/remoteFs';
 import localFs from '../../../core/localFs';
 import { TransferIncompleteError } from '../../../helper';
@@ -69,7 +70,7 @@ let started: string[];
 let errors: (Error | null)[];
 
 beforeEach(() => {
-  service = new FileService('/local', '/local', {} as any);
+  service = new FileService('/local', '/local', {} as any, createCorePorts());
   remoteFs = new RemoteFs(path, { clientOption: {} as any, remoteTimeOffsetInHours: 0 });
   (createRemoteIfNoneExist as jest.Mock).mockImplementation(async () => remoteFs);
   started = [];

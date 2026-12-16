@@ -3,7 +3,7 @@ import upath from '../upath';
 import RemoteClient, { ErrorCode, ConnectOption, Config } from './remoteClient';
 import localFs from '../localFs';
 import { FileSystem, RemoteFileSystem, SFTPFileSystem } from '../fs';
-import logger from '../../logger';
+import { Logger } from '../ports';
 import CustomError from '../customError';
 import { limitOpenHandles, normalizeLimit } from './openHandleLimit';
 
@@ -85,7 +85,7 @@ export default class SSHClient extends RemoteClient {
         const curOpt = connectOptions[index];
         const preClient = this.hoppingClients[index - 1];
         if (preClient) {
-          sock = await this._makeHopping(preClient, curOpt.host, curOpt.port);
+          sock = await this._makeHopping(preClient, curOpt.host, curOpt.port, config.logger);
           fs = new SFTPFileSystem(upath, {
             client: preClient,
           });
@@ -110,7 +110,8 @@ export default class SSHClient extends RemoteClient {
       sock = await this._makeHopping(
         lastClient,
         lastOption.host,
-        lastOption.port
+        lastOption.port,
+        config.logger
       );
       fs = new SFTPFileSystem(upath, {
         client: lastClient,
@@ -340,7 +341,7 @@ export default class SSHClient extends RemoteClient {
     });
   }
 
-  private _makeHopping(sshClient: SSHClient, dstHost, dstPort): Promise<any> {
+  private _makeHopping(sshClient: SSHClient, dstHost, dstPort, logger: Logger): Promise<any> {
     logger.info(`hopping from ${sshClient._option.host} to ${dstHost}`);
     return new Promise((resolve, reject) => {
       // Create a connect form 127.0.0.1:port to dstHost:dstPort

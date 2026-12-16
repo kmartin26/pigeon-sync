@@ -1,8 +1,8 @@
 import * as PQueue from 'p-queue';
 import { PassThrough, Readable } from 'stream';
-import logger from '../../logger';
+import { Logger } from '../ports';
 import FileSystem, { FileEntry, FileType, FileStats, FileOption } from './fileSystem';
-import RemoteFileSystem from './remoteFileSystem';
+import RemoteFileSystem, { RFSOption } from './remoteFileSystem';
 import { FTPClient } from '../remote-client';
 import { hasLineBreakOrNul } from '../remote-client/ftpClient';
 import { OnEnd } from '../endEvent';
@@ -113,8 +113,18 @@ function guardRemoval(ftp, check: () => void) {
   return guarded;
 }
 
+type FTPFileSystemOption = RFSOption & {
+  logger: Logger;
+};
+
 export default class FTPFileSystem extends RemoteFileSystem {
+  private readonly logger: Logger;
   private _supportMFMT: boolean = true;
+
+  constructor(pathResolver, option: FTPFileSystemOption) {
+    super(pathResolver, option);
+    this.logger = option.logger;
+  }
 
   static getFileType(type) {
     if (type === 'd') {
@@ -261,7 +271,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
     if (!this._supportMFMT) return;
 
     return this.atomicSetLastMod(fd.path, new Date(mtime * 1000)).catch(_ => {
-      logger.info('Don\'t Support MFMT');
+      this.logger.info('Don\'t Support MFMT');
       this._supportMFMT = false;
     });
   }
@@ -306,7 +316,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
       }
       this.ftp.abort(abortErr => {
         if (abortErr) {
-          logger.error(abortErr, 'fail to abort');
+          this.logger.error(abortErr, 'fail to abort');
         }
       });
     });
@@ -359,7 +369,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
 
       if (stat) {
         if (stat.type !== FileType.Directory) {
-          logger.error(`${dir} (type = ${stat.type})is not a directory`);
+          this.logger.error(`${dir} (type = ${stat.type})is not a directory`);
           throw new Error(`${dir} is not a valid directory path`);
         }
 

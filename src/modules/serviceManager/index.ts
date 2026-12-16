@@ -3,12 +3,14 @@ import * as path from 'path';
 import app from '../../app';
 import logger from '../../logger';
 import { simplifyPath, reportError } from '../../helper';
-import { UResource, FileService, TransferTask, TransferDirection } from '../../core';
+import { FileService, TransferTask, TransferDirection } from '../../core';
+import UResource from '../uResource';
 import { validateConfig } from '../config';
 import watcherService from '../fileWatcher';
 import { noteDownloaded } from '../autoUpload';
 import Trie from './trie';
 import { maskConfig } from '../../helper/mask';
+import { createCorePorts } from '../corePorts';
 
 const WIN_DRIVE_REGEX = /^([a-zA-Z]):/;
 const isWindows = process.platform === 'win32';
@@ -68,7 +70,7 @@ export function createFileService(config: any, workspace: string) {
   }
 
   const normalizedBasePath = getBasePath(config.context, workspace);
-  const service = new FileService(normalizedBasePath, workspace, config);
+  const service = new FileService(normalizedBasePath, workspace, config, createCorePorts());
 
   logger.info(`config at ${normalizedBasePath}`, maskConfig(config));
 

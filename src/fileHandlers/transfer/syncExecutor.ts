@@ -268,6 +268,7 @@ class Executor {
         transferOption: option,
         assertActive: this.canChange,
         onInactive: this.env.fileService.onInactive,
+        logger,
       }
     );
   }

@@ -58,6 +58,7 @@ import * as fs from 'fs';
 import { vol } from 'memfs';
 import * as path from 'path';
 import { FileService } from '../../core';
+import { createCorePorts } from '../../modules/corePorts';
 import { createRemoteIfNoneExist } from '../../core/remoteFs';
 import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
@@ -81,7 +82,7 @@ function createService(config = {}) {
     remoteTimeOffsetInHours: 0,
     concurrency: 1,
     ...config,
-  } as any);
+  } as any, createCorePorts());
 }
 
 beforeEach(() => {

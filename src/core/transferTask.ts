@@ -1,10 +1,9 @@
 import { Readable } from 'stream';
-import * as fileOperations from './fileBaseOperations';
 import { FileSystem, FileType } from './fs';
 import { ERROR_MSG_STREAM_INTERRUPT } from './fs/fileSystem';
 import { Task } from './scheduler';
 import EndEvent, { OnEnd } from './endEvent';
-import logger from '../logger';
+import { Logger } from './ports';
 
 let hasWarnedModifedTimePermission = false;
 
@@ -53,6 +52,37 @@ export interface TransferOption {
   exclusive?: boolean;
 }
 
+interface FileOption {
+  mode?: number;
+}
+
+function transferSymlink(
+  src: string,
+  des: string,
+  srcFs: FileSystem,
+  desFs: FileSystem,
+  option: FileOption,
+  // Throws when the link must not be created, just before its creation.
+  beforeCreate?: () => Promise<void>
+): Promise<void> {
+  return srcFs.readlink(src).then(async targetPath => {
+    if (beforeCreate) {
+      await beforeCreate();
+    }
+    return desFs.symlink(targetPath, des).catch(async err => {
+      // A link that exists already is a success only if it is the same link.
+      // SFTP uses `4` for any failure, not only for an existing file.
+      if (err.code === 4 || err.code === 'EEXIST') {
+        const existing = await desFs.readlink(des).catch(() => undefined);
+        if (existing === targetPath) {
+          return;
+        }
+      }
+      throw err;
+    });
+  });
+}
+
 function cancelledError(): Error {
   const err = new Error('Transfer Aborted') as Error & { code: string };
   err.code = ERROR_MSG_STREAM_INTERRUPT;
@@ -92,6 +122,7 @@ export default class TransferTask implements Task {
   private readonly _TransferOption: TransferOption;
   private readonly _assertActive?: () => void;
   private readonly _onInactive?: OnEnd;
+  private readonly _logger: Logger;
   private readonly _cancellation = new EndEvent();
   private _handle: Readable;
   private _cancelled: boolean;
@@ -108,6 +139,7 @@ export default class TransferTask implements Task {
       assertActive?: () => void;
       // Gives up the openings of the target that wait for their turn.
       onInactive?: OnEnd;
+      logger: Logger;
     }
   ) {
     this._srcFsPath = src.fsPath;
@@ -118,6 +150,7 @@ export default class TransferTask implements Task {
     this._transferDirection = option.transferDirection;
     this._assertActive = option.assertActive;
     this._onInactive = option.onInactive;
+    this._logger = option.logger;
     this.fileType = option.fileType;
   }
 
@@ -160,7 +193,7 @@ export default class TransferTask implements Task {
         }
         break;
       case FileType.SymbolicLink:
-        await fileOperations.transferSymlink(
+        await transferSymlink(
           src,
           target,
           srcFs,
@@ -170,7 +203,7 @@ export default class TransferTask implements Task {
         );
         break;
       default:
-        logger.warn(`Unsupported file type (type = ${this.fileType}). File ${src}`);
+        this._logger.warn(`Unsupported file type (type = ${this.fileType}). File ${src}`);
     }
   }
 
@@ -239,7 +272,7 @@ export default class TransferTask implements Task {
             .catch(error => {
               if (!hasWarnedModifedTimePermission) {
                 hasWarnedModifedTimePermission = true;
-                logger.warn(`Can't set modified time to the file because ${error.message}`);
+                this._logger.warn(`Can't set modified time to the file because ${error.message}`);
               }
             });
         }
@@ -268,7 +301,7 @@ export default class TransferTask implements Task {
     } finally {
       if (!isReplaced) {
         await this._targetFs.unlink(tempFsPath).catch(error => {
-          logger.warn(`Can't remove the temporary file ${tempFsPath}: ${error.message}`);
+          this._logger.warn(`Can't remove the temporary file ${tempFsPath}: ${error.message}`);
         });
       }
     }
@@ -360,7 +393,7 @@ export default class TransferTask implements Task {
         // one of this transfer.
         if (fd !== undefined) {
           await targetFs.close(fd).catch(closeError => {
-            logger.warn(`Can't close ${uploadTarget}: ${closeError.message}`);
+            this._logger.warn(`Can't close ${uploadTarget}: ${closeError.message}`);
           });
         }
         if (!handle.destroyed) {
@@ -391,7 +424,7 @@ export default class TransferTask implements Task {
       // Not waited for: the channel may no longer answer.
       const closeReadTarget = fd => {
         targetFs.close(fd).catch(closeError => {
-          logger.warn(`Can't close ${target}: ${closeError.message}`);
+          this._logger.warn(`Can't close ${target}: ${closeError.message}`);
         });
       };
       const openingFs = this._getOpeningTargetFs(assertGoesOn);
@@ -449,7 +482,7 @@ export default class TransferTask implements Task {
         throw cancelledError();
       }
       if (useTempFile) {
-        logger.info("uploading temp file: " + uploadTarget);
+        this._logger.info("uploading temp file: " + uploadTarget);
       }
       // Over FTP, the writing starts here and can wait for other commands.
       await this._getGuardedTargetFs().put(this._handle, uploadTarget, {
@@ -467,7 +500,7 @@ export default class TransferTask implements Task {
         } catch (error) {
           if (!hasWarnedModifedTimePermission) {
             hasWarnedModifedTimePermission = true;
-            logger.warn(
+            this._logger.warn(
               `Can't set modified time to the file because ${error.message}`
             );
           }
@@ -480,11 +513,11 @@ export default class TransferTask implements Task {
         // operation may write the same name.
         const publishFs = targetFs.guardedBy(() => {
           if (this._cancelled) {
-            logger.warn(`The upload was cancelled: ${uploadTarget} is kept and ${target} is unchanged`);
+            this._logger.warn(`The upload was cancelled: ${uploadTarget} is kept and ${target} is unchanged`);
             throw cancelledError();
           }
         });
-        logger.info("moving from: " + target + ".new" + " to: " + target);
+        this._logger.info("moving from: " + target + ".new" + " to: " + target);
         if(openSsh) {
           await publishFs.renameAtomic(uploadTarget, target);
         } else {

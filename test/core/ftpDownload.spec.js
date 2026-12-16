@@ -6,13 +6,14 @@ const { default: FileSystem } = require('../../src/core/fs/fileSystem');
 const { default: upath } = require('../../src/core/upath');
 const { default: TransferTask, TransferDirection } = require('../../src/core/transferTask');
 const { FileType } = require('../../src/core/fs');
+const { default: logger } = require('../../src/logger');
 
 // A file system whose client gives the downloads of `get`.
 function createFs(get) {
-  const client = new FTPFileSystem(upath, { clientOption: {} }).getClient();
+  const client = new FTPFileSystem(upath, { clientOption: {}, logger }).getClient();
   client.getFsClient = () => ({ get: jest.fn(get) });
   client._endClient = () => undefined;
-  return new FTPFileSystem(upath, { client });
+  return new FTPFileSystem(upath, { client, logger });
 }
 
 // Like the library, give the download, then let its content flow.
@@ -148,6 +149,7 @@ describe('FTP download', () => {
         fileType: FileType.File,
         transferDirection: TransferDirection.REMOTE_TO_LOCAL,
         transferOption: { perserveTargetMode: false },
+        logger,
       }
     );
 
@@ -169,6 +171,7 @@ describe('FTP download', () => {
           fileType: FileType.File,
           transferDirection: TransferDirection.REMOTE_TO_LOCAL,
           transferOption: { perserveTargetMode: false },
+          logger,
         }
       );
     }
@@ -202,6 +205,7 @@ describe('FTP download', () => {
           fileType: FileType.File,
           transferDirection: TransferDirection.REMOTE_TO_LOCAL,
           transferOption: { perserveTargetMode: false },
+          logger,
         }
       );
       const aborted = jest.spyOn(FileSystem, 'abortReadableStream');
