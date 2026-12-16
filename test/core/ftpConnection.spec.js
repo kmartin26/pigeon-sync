@@ -62,6 +62,7 @@ jest.mock('net', () => {
 });
 
 const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
+const { default: logger } = require('../../src/logger');
 
 const LISTING = '-rw-r--r-- 1 ftp ftp 1 Jan 01 00:00 a.txt\r\n';
 
@@ -205,7 +206,7 @@ async function connect(option = {}) {
   await settles(
     client.connect(
       { host: '127.0.0.1', port: 21, username: 'user', password: 'p', connectTimeout: 1000, ...option }, // DevSkim: ignore DS162092
-      { askForPasswd: async () => undefined }
+      { askForPasswd: async () => undefined, logger }
     )
   );
   return client.getFsClient();
@@ -518,7 +519,7 @@ describe('an FTP connection', () => {
         client
           .connect(
             { host: '127.0.0.1', port: 21, username: 'user', password: 'secret\r\nDELE b', connectTimeout: 1000 }, // DevSkim: ignore DS162092
-            { askForPasswd: async () => undefined }
+            { askForPasswd: async () => undefined, logger }
           )
           .then(() => undefined, err => err)
       );
