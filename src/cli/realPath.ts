@@ -30,10 +30,32 @@ function components(text: string): string[] {
   return names;
 }
 
-// Whether a path is one of the folders or files of `roots`, inside one, or on
-// the way to one.
-function onTheWay(fsPath: string, roots: string[] | undefined): boolean {
-  return roots === undefined || roots.some(root => isInside(fsPath, root) || isInside(root, fsPath));
+// Where a walk may look.
+export interface Allowed {
+  // Folders (real paths): a path in one of them, or on the way to one.
+  folders: string[];
+  // Paths: one of them, or a path on the way to one, but not what is under
+  // them. They are the paths that the walk of a path chosen by the user goes
+  // through (see `walkOf`), links included.
+  paths: string[];
+}
+
+function onTheWay(fsPath: string, allowed: Allowed | undefined): boolean {
+  return (
+    allowed === undefined ||
+    allowed.folders.some(folder => isInside(fsPath, folder) || isInside(folder, fsPath)) ||
+    allowed.paths.some(other => isInside(other, fsPath))
+  );
+}
+
+// The paths that the walk of a path goes through, and its real path: as
+// `Allowed.paths`, they let the walk of another path follow the same links (a
+// home folder, ~/.ssh or a workspace reached through a link).
+export function walkOf(target: string): { paths: string[]; real: RealPath } {
+  const paths: string[] = [];
+  const real = realPathOf(target, undefined, visited => paths.push(visited));
+  paths.push(real.path);
+  return { paths, real };
 }
 
 // The real path of an absolute path, as the system follows it: from the root,
@@ -43,11 +65,11 @@ function onTheWay(fsPath: string, roots: string[] | undefined): boolean {
 // `lstat`, `readlink` and the real path of folders are used: the content of a
 // file is never read, and the real path of a file is never asked to the system.
 //
-// With `roots` (real paths), no path that is neither in a root nor on the way to
-// one is looked at: the walk stops there, and the result is `outside`. A path
-// that a configuration chooses then never reaches an automounted or network
-// folder outside the allowed places.
-export function realPathOf(target: string, roots?: string[]): RealPath {
+// With `allowed`, no path that it does not allow is looked at: the walk stops
+// there, and the result is `outside`. A path that a configuration chooses then
+// never reaches an automounted or network folder outside the allowed places.
+// `onVisit` receives each path before it is looked at.
+export function realPathOf(target: string, allowed?: Allowed, onVisit?: (fsPath: string) => void): RealPath {
   if (!path.isAbsolute(target)) {
     throw new RealPathError('the path is not absolute');
   }
@@ -74,8 +96,11 @@ export function realPathOf(target: string, roots?: string[]): RealPath {
       continue;
     }
     const candidate = path.join(current, name);
-    if (!onTheWay(candidate, roots)) {
+    if (!onTheWay(candidate, allowed)) {
       return { path: candidate, exists: false, outside: true };
+    }
+    if (onVisit && exists) {
+      onVisit(candidate);
     }
     if (!exists) {
       current = candidate;

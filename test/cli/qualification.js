@@ -205,7 +205,10 @@ function allowedOpen(file) {
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
     return true;
   }
-  return file === LOG || file === path.join(HOME, '.ssh', 'config') || /^ws\d+$/.test(relative.split(path.sep)[0]);
+  const parts = relative.split(path.sep);
+  // The SSH config files of the homes made of links (see "links of the user").
+  const linkedHomeConfig = parts[0] === 'homes' && /^(ssh_)?config$/.test(parts[parts.length - 1]);
+  return file === LOG || file === path.join(HOME, '.ssh', 'config') || linkedHomeConfig || /^ws\d+$/.test(parts[0]);
 }
 
 // The checks that hold for every run.
@@ -633,6 +636,53 @@ function policy() {
       assert.deepStrictEqual(by(context).destination.chain, [{ host: 'box', port: 22, username: 'deploy' }], context);
       assert.deepStrictEqual(by(context).warnings.map(w => w.code), ['SSH_CONFIG_MISSING'], context);
     }
+  });
+
+  check('links of the user: home folder, ~/.ssh, ~/.ssh/config, workspace', () => {
+    // Homes made of links, outside the folder OUTSIDE: they are the choice of
+    // the user, not of the configuration, and are followed.
+    const homes = path.join(BASE, 'homes');
+    const sshConfig = 'Host alias-box\n  HostName real.example.test\n  Port 2200\n  User alias-user\n';
+    // ~/.ssh/config is a link to a dotfiles folder.
+    write(path.join(homes, 'dotfiles-home', 'dotfiles', 'ssh_config'), sshConfig);
+    fs.mkdirSync(path.join(homes, 'dotfiles-home', '.ssh'));
+    fs.symlinkSync(path.join(homes, 'dotfiles-home', 'dotfiles', 'ssh_config'), path.join(homes, 'dotfiles-home', '.ssh', 'config'));
+    // ~/.ssh is a link.
+    write(path.join(homes, 'linked-ssh', 'keys', 'config'), sshConfig);
+    write(path.join(homes, 'linked-ssh', 'keys', 'id_link'), '');
+    fs.chmodSync(path.join(homes, 'linked-ssh', 'keys', 'id_link'), 0o000);
+    fs.symlinkSync('keys', path.join(homes, 'linked-ssh', '.ssh'));
+    // The home folder itself is reached through a link.
+    fs.symlinkSync(path.join(homes, 'dotfiles-home'), path.join(homes, 'home-link'));
+
+    const folder = workspace(root => [
+      server({ context: 'alias', host: 'alias-box', username: undefined }),
+      server({ context: 'key', privateKeyPath: '~/.ssh/id_link' }),
+    ], { 'alias/x': '', 'key/x': '' });
+    for (const home of ['dotfiles-home', 'linked-ssh', 'home-link']) {
+      const doc = json(['targets', '--workspace', folder], { env: { HOME: path.join(homes, home), USERPROFILE: undefined } }).doc;
+      const by = context => target(doc, t => t.context === context);
+      assert.ok(by('alias').destination, `${home}: ${JSON.stringify(by('alias'))}`);
+      assert.deepStrictEqual(by('alias').destination.chain, [{ host: 'real.example.test', port: 2200, username: 'alias-user' }], home);
+      if (home === 'linked-ssh') {
+        assert.strictEqual(by('key').status, 'ok', home);
+      }
+    }
+
+    // A path of the configuration that goes through the workspace as the
+    // user named it (a link) is followed too.
+    const real = workspace(undefined, { 'sub/a': 'x', '.ignore-file': 'x\n' });
+    const alias = path.join(BASE, `alias-of-ws${workspaceCount}`);
+    fs.symlinkSync(real, alias);
+    write(
+      path.join(real, '.vscode', 'sftp.json'),
+      JSON.stringify(server({ context: path.join(alias, 'sub'), ignoreFile: path.join(alias, '.ignore-file') }))
+    );
+    const viaAlias = json(['targets', '--workspace', alias]);
+    assert.strictEqual(viaAlias.status, 0);
+    assert.strictEqual(viaAlias.doc.targets[0].localPath, path.join(real, 'sub'));
+    // Through its real path, the alias is not the workspace: refused.
+    assert.strictEqual(json(['targets', '--workspace', real]).doc.problems[0].code, 'ACCESS_REFUSED');
   });
 
   check('ignore files: in the workspace only', () => {

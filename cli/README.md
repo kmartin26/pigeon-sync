@@ -110,7 +110,7 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `USAGE` | 64 | Invalid command line. |
 | `NODE_UNSUPPORTED` | 1 | Node.js older than 22. |
 | `INTERNAL_ERROR` | 1 | Unexpected error (fixed message, `command` may be `null`). |
-| `WORKSPACE_NOT_FOUND` | 2 | The folder of `--workspace` does not exist or is not a folder. |
+| `WORKSPACE_NOT_FOUND` | 2 | The folder of `--workspace` does not exist or is not a folder, or the current folder cannot be read. |
 | `CONFIG_NOT_FOUND` | 2 | No `.vscode/sftp.json` found. |
 | `CONFIG_UNREADABLE` | 2 | The configuration file is outside the workspace, not a regular file, too large or unreadable. |
 | `CONFIG_INVALID_JSON` | 2 | The configuration is not valid JSON. |
@@ -159,9 +159,14 @@ There is no user setting for it in this version.
 | `hop` | One SSH hop at most | `HOP_CHAIN_UNSUPPORTED` |
 
 - Paths are compared by their real paths: each symbolic link is followed, and
-  a link that leads out of the allowed folder is refused. A path named by the
-  configuration is never looked at outside the allowed folders, so it cannot
-  reach an automounted or network folder.
+  a link that leads out of the allowed folder is refused.
+- A path named by the configuration is never looked at outside the allowed
+  folders, so it cannot reach an automounted or network folder. It may still
+  go through the links of your home folder, `~/.ssh`, `~/.ssh/config` and the
+  workspace as you named it (with `--workspace` or the current folder).
+- An absolute path of the configuration must name the workspace by its real
+  path or as you named it: another link to it, or another letter case on a
+  case-insensitive disk, is refused.
 - Files are opened without following a final link, and must be regular files:
   a FIFO or a device is refused.
 - Refusals name the folder or the file, except for private keys, agents and

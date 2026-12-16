@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { ConfigAccess, ConfigPorts, Logger } from '../core/ports';
 import { CliError, accessRefused } from './errors';
-import { isInside, RealPath, RealPathError, realPathOf } from './realPath';
+import { Allowed, isInside, RealPath, RealPathError, realPathOf, walkOf } from './realPath';
 import { readRegularFile, ReadRefused } from './safeRead';
 
 export interface CliWarning {
@@ -12,6 +12,9 @@ export interface CliWarning {
 export interface CliPortsOptions {
   // The real path of the workspace.
   workspace: string;
+  // The path of the workspace as the user reached it, before its links are
+  // resolved: a path of the configuration may go through it.
+  workspaceAlias?: string;
   // The home folder, as the core uses it for `~` (os.homedir()).
   home: string;
   // The environment of the process, as the core reads it for `agent: "$VAR"`.
@@ -20,6 +23,9 @@ export interface CliPortsOptions {
 
 export interface CliPorts {
   ports: ConfigPorts;
+  // Where a path named by the configuration may be looked at to find a folder
+  // of the workspace: in its real path, and on the way the user gave.
+  workspaceAllowed: Allowed;
   // The warnings recorded since the last call.
   takeWarnings(): CliWarning[];
 }
@@ -47,6 +53,25 @@ function warningOf(message: any): CliWarning {
 // widen it. See cli/README.md, "Security policy".
 export function createCliPorts(options: CliPortsOptions): CliPorts {
   const { workspace, home, env } = options;
+  // A path named by the configuration is looked at only where these allow it
+  // (see realPathOf): in the real folders, and along the walk of the paths
+  // that the user chose (the workspace as given, ~/.ssh, ~/.ssh/config), so
+  // that the links of the user are followed. The final checks still compare
+  // real paths.
+  const walk = (target: string) => {
+    try {
+      return walkOf(target);
+    } catch (error) {
+      if (error instanceof RealPathError) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
+  const aliasWalk = options.workspaceAlias ? walk(path.resolve(options.workspaceAlias)) : undefined;
+  const workspaceAllowed: Allowed = { folders: [workspace], paths: aliasWalk ? aliasWalk.paths : [] };
+  const sshFolderWalk = walk(path.join(home, '.ssh'));
+  const sshConfigWalk = walk(path.join(home, '.ssh', 'config'));
   const files = new Map<string, string>();
   const contents = new Map<string, string>();
   let warnings: CliWarning[] = [];
@@ -63,18 +88,20 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
     critical: record,
   };
 
-  const sshFolder = () => realPathOf(path.join(home, '.ssh')).path;
-  const defaultSshConfig = () => realPathOf(path.join(home, '.ssh', 'config')).path;
+  // The real paths of ~/.ssh and ~/.ssh/config; nothing when they cannot be
+  // checked.
+  const sshFolder = sshFolderWalk ? sshFolderWalk.real.path : undefined;
+  const defaultSshConfig = sshConfigWalk ? sshConfigWalk.real.path : undefined;
 
   // The real path of a target. `named` says how a refusal names it: with its
   // path, or without it (a key path).
-  function realTarget(target: string, label: string, named: boolean, roots: string[]): RealPath {
+  function realTarget(target: string, label: string, named: boolean, allowed: Allowed): RealPath {
     const name = named ? `${label} ${target}` : label;
     if (!path.isAbsolute(target)) {
       throw accessRefused(`The configuration names the ${name} by a relative path, which would depend on the current folder.`);
     }
     try {
-      return realPathOf(target, roots);
+      return realPathOf(target, allowed);
     } catch (error) {
       if (error instanceof RealPathError) {
         throw accessRefused(`The ${name} is refused: ${error.message}.`);
@@ -125,21 +152,24 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
         if (access.onPrecedingHop) {
           return;
         }
-        const real = realTarget(access.target, 'private key', false, [sshFolder()]);
-        if (!isInside(real.path, sshFolder())) {
+        const real = realTarget(access.target, 'private key', false, {
+          folders: sshFolder ? [sshFolder] : [],
+          paths: sshFolderWalk ? sshFolderWalk.paths : [],
+        });
+        if (!sshFolder || !isInside(real.path, sshFolder)) {
           throw accessRefused('The configuration names a private key outside ~/.ssh.');
         }
         return;
       }
       case 'context': {
-        const real = realTarget(access.target, 'context folder', true, [workspace]);
+        const real = realTarget(access.target, 'context folder', true, workspaceAllowed);
         if (!isInside(real.path, workspace)) {
           throw accessRefused(`The context folder ${access.target} is outside the workspace.`);
         }
         return;
       }
       case 'ignoreFile': {
-        const real = realTarget(access.target, 'ignore file', true, [workspace]);
+        const real = realTarget(access.target, 'ignore file', true, workspaceAllowed);
         if (!isInside(real.path, workspace)) {
           throw accessRefused(`The ignore file ${access.target} is outside the workspace.`);
         }
@@ -150,9 +180,11 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
         return;
       }
       case 'sshConfig': {
-        const defaultPath = defaultSshConfig();
-        const real = realTarget(access.target, 'SSH config file', true, [workspace, defaultPath]);
-        const isDefault = !real.outside && real.path === defaultPath;
+        const real = realTarget(access.target, 'SSH config file', true, {
+          folders: workspaceAllowed.folders,
+          paths: workspaceAllowed.paths.concat(sshConfigWalk ? sshConfigWalk.paths : []),
+        });
+        const isDefault = !real.outside && defaultSshConfig !== undefined && real.path === defaultSshConfig;
         if (!isDefault && !isInside(real.path, workspace)) {
           throw accessRefused(`The SSH config file ${access.target} is neither ~/.ssh/config nor in the workspace.`);
         }
@@ -172,6 +204,7 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
   }
 
   return {
+    workspaceAllowed,
     ports: {
       logger,
       // Never reached: the policy refuses `remote` first.

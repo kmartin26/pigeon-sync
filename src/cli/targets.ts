@@ -13,7 +13,7 @@ import {
 import { hasHops } from '../core/config/resolve';
 import { CliError } from './errors';
 import { CliPorts, CliWarning } from './policy';
-import { isInside, RealPathError, realPathOf } from './realPath';
+import { Allowed, isInside, RealPathError, realPathOf } from './realPath';
 
 export interface Destination {
   // "sha256:" and the SHA-256 of the JSON text of { protocol, chain, remotePath }.
@@ -109,9 +109,9 @@ function checkHop(hop: any, where: string) {
 // The real path of a local folder. A folder that the configuration names is
 // looked at only in the workspace (`roots`); the folder of --context is the
 // choice of the user.
-function realLocalPath(folder: string, roots?: string[]): string {
+function realLocalPath(folder: string, allowed?: Allowed): string {
   try {
-    return realPathOf(folder, roots).path;
+    return realPathOf(folder, allowed).path;
   } catch (error) {
     if (error instanceof RealPathError) {
       throw new CliError('ACCESS_REFUSED', `The context folder ${folder} is refused: ${error.message}.`);
@@ -162,7 +162,7 @@ function checkEntry(raw: any, index: number, workspace: string, cliPorts: CliPor
 
   // As the extension: the context is checked by the policy when there is one.
   const baseDir = resolveBaseDir(raw.context, workspace, cliPorts.ports.configAccess);
-  const localPath = realLocalPath(baseDir, [workspace]);
+  const localPath = realLocalPath(baseDir, cliPorts.workspaceAllowed);
   if (!isInside(localPath, workspace)) {
     throw new CliError('ACCESS_REFUSED', `The context folder ${baseDir} is outside the workspace.`);
   }

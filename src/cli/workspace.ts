@@ -8,6 +8,9 @@ import { readRegularFile, ReadRefused } from './safeRead';
 export interface Workspace {
   // The real path of the workspace folder.
   folder: string;
+  // The path of the workspace as the user reached it (--workspace or the
+  // current folder), before its links are resolved.
+  alias: string;
   // The path of its .vscode/sftp.json.
   configFile: string;
 }
@@ -55,8 +58,9 @@ function searchedFolders(start: string): string[] {
 // the root of its Git repository.
 export function findWorkspace(cwd: string, explicit: string | undefined): Workspace {
   if (explicit !== undefined) {
+    const alias = path.resolve(cwd, explicit);
     const folder = realFolder(
-      path.resolve(cwd, explicit),
+      alias,
       'WORKSPACE_NOT_FOUND',
       'The folder given with --workspace does not exist or is not a folder.'
     );
@@ -64,15 +68,21 @@ export function findWorkspace(cwd: string, explicit: string | undefined): Worksp
     if (!entryExists(configFile)) {
       throw new CliError('CONFIG_NOT_FOUND', `No configuration found: ${configFile} does not exist.`);
     }
-    return { folder, configFile };
+    return { folder, alias, configFile };
   }
 
   const start = realFolder(cwd, 'WORKSPACE_NOT_FOUND', 'The current folder cannot be read.');
   const folders = searchedFolders(start);
-  for (const folder of folders) {
+  for (let index = 0; index < folders.length; index += 1) {
+    const folder = folders[index];
     const configFile = path.join(folder, CONFIG_PATH);
     if (entryExists(configFile)) {
-      return { folder, configFile };
+      // The same number of parents from the current folder as the user gave it.
+      let alias = path.resolve(cwd);
+      for (let up = 0; up < index; up += 1) {
+        alias = path.dirname(alias);
+      }
+      return { folder, alias, configFile };
     }
   }
   const limit = folders[folders.length - 1];
@@ -94,7 +104,7 @@ export function readConfigFile(workspace: Workspace): string {
     new CliError('CONFIG_UNREADABLE', `The configuration ${configFile} cannot be read: ${reason}.`);
   let real;
   try {
-    real = realPathOf(configFile, [folder]);
+    real = realPathOf(configFile, { folders: [folder], paths: [] });
   } catch (error) {
     if (error instanceof RealPathError) {
       throw unreadable(error.message);

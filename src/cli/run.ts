@@ -57,7 +57,12 @@ function execute(run: RunEnvironment, json: boolean, named: (command: string) =>
   named(command);
   const workspace = findWorkspace(run.cwd, line.workspace);
   const text = readConfigFile(workspace);
-  const cliPorts = createCliPorts({ workspace: workspace.folder, home: run.home, env: run.env });
+  const cliPorts = createCliPorts({
+    workspace: workspace.folder,
+    workspaceAlias: workspace.alias,
+    home: run.home,
+    env: run.env,
+  });
   const evaluation = evaluate(
     workspace.configFile,
     text,

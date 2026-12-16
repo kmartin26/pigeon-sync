@@ -163,15 +163,15 @@ describe('real paths', () => {
     fs.symlinkSync(path.join(base, 'out', 'deep'), path.join(allowed, 'link'));
     // fs.lstatSync is already a spy (see guard).
     fs.lstatSync.mockClear();
-    expect(realPathOf(path.join(base, 'out', 'deep', 'x'), [allowed])).toEqual({
+    expect(realPathOf(path.join(base, 'out', 'deep', 'x'), { folders: [allowed], paths: [] })).toEqual({
       path: path.join(base, 'out'),
       exists: false,
       outside: true,
     });
-    expect(realPathOf(path.join(allowed, 'link', 'x'), [allowed])).toEqual(
+    expect(realPathOf(path.join(allowed, 'link', 'x'), { folders: [allowed], paths: [] })).toEqual(
       expect.objectContaining({ path: path.join(base, 'out'), outside: true })
     );
-    expect(realPathOf(path.join(allowed, 'in'), [allowed])).toEqual(
+    expect(realPathOf(path.join(allowed, 'in'), { folders: [allowed], paths: [] })).toEqual(
       expect.objectContaining({ path: path.join(allowed, 'in'), exists: true })
     );
     const looked = fs.lstatSync.mock.calls.map(call => call[0]);
