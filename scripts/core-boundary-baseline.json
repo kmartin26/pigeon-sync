@@ -1,13 +1,8 @@
 {
   "contaminated": [
-    ["src/core/fileService.ts", "src/app.ts"],
-    ["src/core/fileService.ts", "src/host.ts"],
-    ["src/core/index.ts", "src/app.ts"],
-    ["src/core/index.ts", "src/host.ts"]
+
   ],
   "edges": [
-    ["src/core/fileService.ts", "src/app.ts"],
-    ["src/core/fileService.ts", "src/host.ts"],
-    ["src/helper/paths.ts", "src/host.ts"]
+
   ]
 }
