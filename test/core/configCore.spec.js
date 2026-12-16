@@ -464,6 +464,28 @@ describe('destination identity', () => {
     ]);
   });
 
+  test('follows hops nested at any depth, and long lists of hops', async () => {
+    const DEPTH = 5000;
+    // Written as text: JSON.stringify would run out of stack in the test.
+    let deepest = '{"host":"deepest.example.test"}';
+    for (let level = 1; level < DEPTH; level++) {
+      deepest = `{"host":"h.example.test","hop":[${deepest},{}]}`;
+    }
+    const text = JSON.stringify(BASE).replace(/}$/, `,"hop":[${deepest},{}]}`);
+    vol.fromJSON({ [CONFIG_FILE]: text });
+    const [loaded] = await readConfigsFromFile(CONFIG_FILE);
+    const ports = createPorts();
+    const deep = resolve(loaded, ports);
+    // The root entry and the last entry, then for each level its entry and its
+    // last entry, and the deepest entry alone.
+    expect(destinationIdentity(deep).chain).toHaveLength(2 * DEPTH + 1);
+    expect(ports.accesses.slice(1)).toEqual([]);
+
+    const LENGTH = 150001;
+    const long = resolve(await load({ ...BASE, hop: [{ host: 'm.example.test', hop: new Array(LENGTH).fill({}) }, {}] }), createPorts());
+    expect(destinationIdentity(long).chain).toHaveLength(LENGTH + 3);
+  });
+
   test('applies the SSH config to the first connection only', async () => {
     const config = resolve(
       await load({ ...BASE, host: 'alias', username: undefined, hop: { host: 'alias' } }, {
@@ -495,6 +517,12 @@ describe('destination identity', () => {
       [{ hop: [{ host: 'h.example.test', username: { password: 'fake-secret' } }] }, 'Connection 2 of the config has an invalid "username".'],
       [{ hop: [{ host: { key: 'fake-secret' } }] }, 'Connection 2 of the config has an invalid "host".'],
       [{ hostname: { key: 'fake-secret' } }, 'Connection 1 of the config has an invalid "hostname".'],
+      // ssh2 would ignore these values, as it ignores an empty hostname.
+      [{ hostname: null }, 'Connection 1 of the config has an invalid "hostname".'],
+      [{ hostname: false }, 'Connection 1 of the config has an invalid "hostname".'],
+      [{ hostname: 0 }, 'Connection 1 of the config has an invalid "hostname".'],
+      [{ hop: [{ host: null }, {}] }, 'Connection 2 of the config has an invalid "host".'],
+      [{ hop: [{ host: 'a.example.test', port: false }, {}] }, 'Connection 2 of the config has an invalid "port".'],
       [{ hop: { host: 'h.example.test', port: null } }, 'Connection 2 of the config has an invalid "port".'],
       [{ hop: [{ host: 'a.example.test', hop: [{ host: 'n.example.test', port: ['fake-secret'] }, {}] }, {}] }, 'Connection 3 of the config has an invalid "port".'],
     ];

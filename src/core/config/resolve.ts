@@ -117,31 +117,46 @@ export interface Connection {
   forwarded: boolean;
 }
 
+// A copy of each entry, as the SSH client makes it.
+function copyEntries(entries: any[]): any[] {
+  return entries.map(entry => {
+    const copy = { ...entry };
+    if (copy.port === undefined) {
+      copy.port = 22;
+    }
+    return copy;
+  });
+}
+
 // The connections of a list of entries, with the rules of sshClient.ts
 // (`_doConnect`, `_loadPrivateKey`): each entry but the last connects through
 // its own client, which connects again without the forwarded socket. When such
 // an entry, after the first, has hops of its own, its client goes through them
-// too. The last entry uses the forwarded socket; its hops are ignored.
-function connectionsOf(entries: any[], nested: boolean): Connection[] {
-  const last = entries.length - 1;
+// too. The last entry uses the forwarded socket; its hops are ignored. The
+// lists are walked without recursion, whatever their depth.
+function connectionsOf(entries: any[]): Connection[] {
   const connections: Connection[] = [];
-  entries
-    .map(entry => ({ ...entry }))
-    .forEach((entry, index) => {
-      if (entry.port === undefined) {
-        entry.port = 22;
-      }
-      if (index > 0 && index < last && hasHops(entry.hop)) {
-        connections.push(...connectionsOf([entry].concat(entry.hop), true));
-        return;
-      }
-      connections.push({
-        entry,
-        onPrecedingHop: nested || index > 0,
-        connectsAgain: index < last,
-        forwarded: index === last,
-      });
+  const lists = [{ entries: copyEntries(entries), next: 0, nested: false }];
+  while (lists.length > 0) {
+    const list = lists[lists.length - 1];
+    if (list.next === list.entries.length) {
+      lists.pop();
+      continue;
+    }
+    const index = list.next++;
+    const entry = list.entries[index];
+    const last = list.entries.length - 1;
+    if (index > 0 && index < last && hasHops(entry.hop)) {
+      lists.push({ entries: copyEntries([entry].concat(entry.hop)), next: 0, nested: true });
+      continue;
+    }
+    connections.push({
+      entry,
+      onPrecedingHop: list.nested || index > 0,
+      connectsAgain: index < last,
+      forwarded: index === last,
     });
+  }
   return connections;
 }
 
@@ -151,7 +166,7 @@ export function connectionChain(config: { hop?: any }): Connection[] {
   if (!hasHops(config.hop)) {
     return [{ entry: config, onPrecedingHop: false, connectsAgain: false, forwarded: false }];
   }
-  return connectionsOf([config].concat(config.hop), false);
+  return connectionsOf([config].concat(config.hop));
 }
 
 function setConfigValue(config, key, value) {

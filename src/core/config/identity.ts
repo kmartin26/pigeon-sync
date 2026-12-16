@@ -56,13 +56,11 @@ function sshEndpoint({ entry, forwarded }: Connection, position: number): Destin
   if (forwarded) {
     return endpoint(optionalText(entry.host, position, 'host'), port(entry.port, position), entry, position);
   }
-  let host = 'localhost';
-  if (entry.hostname) {
-    host = optionalText(entry.hostname, position, 'hostname')!;
-  } else if (entry.host) {
-    host = optionalText(entry.host, position, 'host')!;
-  }
-  return endpoint(host, entry.port ? port(entry.port, position) : 22, entry, position);
+  // A value of an unexpected type is refused, even when ssh2 would ignore it.
+  const hostname = optionalText(entry.hostname, position, 'hostname');
+  const host = optionalText(entry.host, position, 'host');
+  const portValue = entry.port === undefined ? undefined : port(entry.port, position);
+  return endpoint(hostname || host || 'localhost', portValue || 22, entry, position);
 }
 
 // The destination of a config resolved by resolveServiceConfig, with the
