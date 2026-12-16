@@ -31,10 +31,12 @@ beforeEach(() => {
   jest.spyOn(SSHClient.prototype, '_initClient').mockImplementation(() => {
     const client = new EventEmitter();
     client.connect = jest.fn(option => {
-      client.host = option.host;
+      client.host = option.sock ? option.sock.toHost : option.hostname || option.host;
+      // The server that ssh2 reaches: the target of the forwarded socket, or
+      // the one it chooses in `connect` (ssh2/lib/client.js).
       connections.push({
-        host: option.host,
-        port: option.port,
+        host: option.sock ? option.sock.toHost : option.hostname || option.host || 'localhost',
+        port: option.sock ? option.sock.toPort : option.port || 22,
         username: option.username,
         agent: option.agent,
         // The socket forwarded by the preceding connection, if any.
@@ -45,7 +47,7 @@ beforeEach(() => {
     client.end = jest.fn();
     client.forwardOut = jest.fn((srcHost, srcPort, dstHost, dstPort, cb) => {
       forwards.push([client.host, dstHost]);
-      cb(null, Object.assign(new EventEmitter(), { from: client.host }));
+      cb(null, Object.assign(new EventEmitter(), { from: client.host, toHost: dstHost, toPort: dstPort }));
     });
     client.sftp = jest.fn(cb =>
       cb(
@@ -99,6 +101,14 @@ async function connect(resolved) {
   });
 }
 
+function observedChain() {
+  return connections.map(({ host, port, username }) => ({
+    host: host === undefined ? null : host,
+    port,
+    username: username === undefined ? null : username,
+  }));
+}
+
 const keyAccesses = accesses => accesses.filter(access => access.kind === 'privateKey');
 
 test('follows a chain of hops', async () => {
@@ -116,9 +126,7 @@ test('follows a chain of hops', async () => {
 
   await connect(resolved);
 
-  expect(destinationIdentity(resolved).chain).toEqual(
-    connections.map(({ host, port, username }) => ({ host, port, username }))
-  );
+  expect(destinationIdentity(resolved).chain).toEqual(observedChain());
   // Current behavior of the SSH client: the client of an intermediate hop
   // connects without the socket forwarded by the preceding connection.
   expect(forwards).toEqual([
@@ -195,7 +203,7 @@ test('follows the hops of an intermediate hop, and ignores those of the last one
 
   await connect(resolved);
 
-  const observed = connections.map(({ host, port, username }) => ({ host, port, username: username === undefined ? null : username }));
+  const observed = observedChain();
   expect(destinationIdentity(resolved).chain).toEqual(observed);
   expect(observed.map(c => c.host)).toEqual([
     'root.example.test',
@@ -227,4 +235,59 @@ test('follows the hops of an intermediate hop, and ignores those of the last one
     ['nested-end.example.test', 'nested.example.test'],
     ['end.example.test', 'nested-end.example.test'],
   ]);
+});
+
+test('names the server that each connection reaches, with or without a hostname', async () => {
+  const { resolved } = await resolve({
+    host: 'declared.example.test',
+    hostname: 'root.example.test',
+    username: 'u',
+    remotePath: '/r',
+    sshConfigPath: '/ssh_config',
+    hop: [
+      { host: 'middle-name.example.test', hostname: 'middle.example.test', port: 2022 },
+      {},
+      { host: 'end.example.test', hostname: 'unused.example.test', port: 2200 },
+    ],
+  });
+
+  await connect(resolved);
+
+  expect(destinationIdentity(resolved).chain).toEqual(observedChain());
+  expect(observedChain().map(c => [c.host, c.port])).toEqual([
+    ['root.example.test', 22],
+    ['middle.example.test', 2022],
+    ['localhost', 22],
+    ['end.example.test', 2200],
+  ]);
+});
+
+test('reads a null hop of an intermediate hop as an empty entry', async () => {
+  const { resolved, accesses } = await resolve({
+    host: 'root.example.test',
+    username: 'u',
+    remotePath: '/r',
+    sshConfigPath: '/ssh_config',
+    hop: [
+      { host: 'middle.example.test', hop: [null, { host: 'nested.example.test' }] },
+      { host: 'other.example.test', hop: [{ host: 'nested-other.example.test' }, null] },
+      { host: 'end.example.test' },
+    ],
+  });
+
+  await connect(resolved);
+
+  expect(destinationIdentity(resolved).chain).toEqual(observedChain());
+  expect(observedChain().map(c => c.host)).toEqual([
+    'root.example.test',
+    'middle.example.test',
+    'localhost',
+    'nested.example.test',
+    'other.example.test',
+    'nested-other.example.test',
+    // The target of `forwardOut` is the missing host of the null entry.
+    null,
+    'end.example.test',
+  ]);
+  expect(keyAccesses(accesses)).toEqual([]);
 });

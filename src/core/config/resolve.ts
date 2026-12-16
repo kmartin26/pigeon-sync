@@ -103,38 +103,53 @@ export function hasHops(hop): boolean {
 
 // One connection that the SSH client opens for a config.
 export interface Connection {
-  // The entry of the config: the root entry or a hop, as it is written.
+  // A copy of the entry of the config (the root entry or a hop), as the SSH
+  // client makes it: a missing port is 22.
   entry: any;
   // Whether `privateKeyPath` is read on the preceding connection, not here.
   onPrecedingHop: boolean;
   // Whether the client of this connection connects again through `connect()`.
   // It then reads the key on this machine when the key read so far is empty.
   connectsAgain: boolean;
+  // Whether the connection goes through the socket that the preceding
+  // connection forwards to the host and the port of the entry. Otherwise the
+  // connection is opened from this machine.
+  forwarded: boolean;
 }
 
 // The connections of a list of entries, with the rules of sshClient.ts
 // (`_doConnect`, `_loadPrivateKey`): each entry but the last connects through
-// its own client. When such an entry, after the first, has hops of its own,
-// its client goes through them too. The hops of the last entry are ignored.
+// its own client, which connects again without the forwarded socket. When such
+// an entry, after the first, has hops of its own, its client goes through them
+// too. The last entry uses the forwarded socket; its hops are ignored.
 function connectionsOf(entries: any[], nested: boolean): Connection[] {
   const last = entries.length - 1;
   const connections: Connection[] = [];
-  entries.forEach((entry, index) => {
-    if (index > 0 && index < last && hasHops(entry.hop)) {
-      connections.push(...connectionsOf([entry].concat(entry.hop), true));
-      return;
-    }
-    connections.push({ entry, onPrecedingHop: nested || index > 0, connectsAgain: index < last });
-  });
+  entries
+    .map(entry => ({ ...entry }))
+    .forEach((entry, index) => {
+      if (entry.port === undefined) {
+        entry.port = 22;
+      }
+      if (index > 0 && index < last && hasHops(entry.hop)) {
+        connections.push(...connectionsOf([entry].concat(entry.hop), true));
+        return;
+      }
+      connections.push({
+        entry,
+        onPrecedingHop: nested || index > 0,
+        connectsAgain: index < last,
+        forwarded: index === last,
+      });
+    });
   return connections;
 }
 
 // The connections that the SSH client opens for a config, in their order, the
-// last one to the server of the files. The list gives the order of the
-// connections, not the route that each one takes.
+// last one to the server of the files.
 export function connectionChain(config: { hop?: any }): Connection[] {
   if (!hasHops(config.hop)) {
-    return [{ entry: config, onPrecedingHop: false, connectsAgain: false }];
+    return [{ entry: config, onPrecedingHop: false, connectsAgain: false, forwarded: false }];
   }
   return connectionsOf([config].concat(config.hop), false);
 }

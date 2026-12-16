@@ -1,4 +1,4 @@
-import { connectionChain, hasHops } from './resolve';
+import { Connection, connectionChain } from './resolve';
 import { ServiceConfig } from './types';
 
 // One connection of the chain to a destination.
@@ -13,8 +13,8 @@ export interface DestinationEndpoint {
 // path, but it contains user names: do not log it.
 export interface DestinationIdentity {
   protocol: 'sftp' | 'ftp' | 'local';
-  // The connections in their order: the first one is opened from this
-  // machine, the last one serves the files. Empty for the local protocol.
+  // The servers of the connections, in their order: the last one serves the
+  // files. Empty for the local protocol.
   chain: DestinationEndpoint[];
   remotePath: string;
 }
@@ -35,36 +35,49 @@ function optionalText(value, position: number, field: string): string | null {
   return value;
 }
 
-function endpoint(entry, position: number, withHops: boolean): DestinationEndpoint {
-  // The SSH client gives the port 22 to every entry of a chain with hops.
-  const port = entry.port === undefined && withHops ? 22 : entry.port;
-  if (typeof port !== 'number' && typeof port !== 'string') {
+function port(value, position: number): number | string {
+  if (typeof value !== 'number' && typeof value !== 'string') {
     throw invalid(position, 'port');
   }
-  // The keys are always in this order, so the JSON text of two identical
-  // identities is the same.
-  return {
-    host: optionalText(entry.host, position, 'host'),
-    port,
-    username: optionalText(entry.username, position, 'username'),
-  };
+  return value;
+}
+
+// The keys are always in this order, so the JSON text of two identical
+// identities is the same.
+function endpoint(host: string | null, portValue: number | string, entry, position: number): DestinationEndpoint {
+  return { host, port: portValue, username: optionalText(entry.username, position, 'username') };
+}
+
+// The server that ssh2 reaches for a connection (ssh2/lib/client.js,
+// `connect`): from this machine, `hostname`, `host` or localhost, on `port`
+// or 22; through a forwarded socket, the host and the port given to
+// `forwardOut`.
+function sshEndpoint({ entry, forwarded }: Connection, position: number): DestinationEndpoint {
+  if (forwarded) {
+    return endpoint(optionalText(entry.host, position, 'host'), port(entry.port, position), entry, position);
+  }
+  let host = 'localhost';
+  if (entry.hostname) {
+    host = optionalText(entry.hostname, position, 'hostname')!;
+  } else if (entry.host) {
+    host = optionalText(entry.host, position, 'host')!;
+  }
+  return endpoint(host, entry.port ? port(entry.port, position) : 22, entry, position);
 }
 
 // The destination of a config resolved by resolveServiceConfig, with the
-// rules of the clients: the SSH client connects to the root entry, then
-// through each hop, nested hops included (connectionChain); the FTP client
-// ignores the hops. A host, a port or a user name of an unexpected type is
-// refused.
+// rules of the clients: the SSH client connects to the root entry, then to
+// each hop, nested hops included (connectionChain); the FTP client ignores the
+// hops. A host, a port or a user name of an unexpected type is refused.
 export function destinationIdentity(config: ServiceConfig): DestinationIdentity {
   const protocol = config.protocol as DestinationIdentity['protocol'];
   let chain: DestinationEndpoint[];
   if (protocol === 'local') {
     chain = [];
   } else if (protocol === 'sftp') {
-    const withHops = hasHops(config.hop);
-    chain = connectionChain(config).map(({ entry }, index) => endpoint(entry, index + 1, withHops));
+    chain = connectionChain(config).map((connection, index) => sshEndpoint(connection, index + 1));
   } else {
-    chain = [endpoint(config, 1, false)];
+    chain = [endpoint(optionalText(config.host, 1, 'host'), port(config.port, 1), config, 1)];
   }
   return {
     protocol,

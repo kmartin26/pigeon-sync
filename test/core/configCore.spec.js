@@ -427,8 +427,40 @@ describe('destination identity', () => {
     expect(destinationIdentity(asList).chain).toEqual([
       { host: 'server.example.test', port: 2200, username: 'user' },
       { host: 'a.example.test', port: '2222', username: null },
-      { host: null, port: 22, username: null },
+      // ssh2 connects to localhost without a host.
+      { host: 'localhost', port: 22, username: null },
       { host: 'c.example.test', port: 2022, username: 'c-user' },
+    ]);
+  });
+
+  test('names the server that ssh2 reaches', async () => {
+    const identity = async hostname => destinationIdentity(resolve(await load({ ...BASE, hostname }), createPorts()));
+
+    expect((await identity('first.example.test')).chain).toEqual([{ host: 'first.example.test', port: 22, username: 'user' }]);
+    expect((await identity('second.example.test')).chain).toEqual([{ host: 'second.example.test', port: 22, username: 'user' }]);
+    expect((await identity('')).chain).toEqual([{ host: 'server.example.test', port: 22, username: 'user' }]);
+  });
+
+  test('resolves a config with a null hop in the hops of a hop', async () => {
+    const hop = [{ host: 'a.example.test', hop: [null, {}] }, { host: 'b.example.test', hop: [null] }, {}];
+    const config = resolve(await load({ ...BASE, hop }), createPorts());
+
+    // As before: only the hops of the first level are completed.
+    expect(config.hop).toEqual([
+      { host: 'a.example.test', port: 22, hop: [null, {}] },
+      { host: 'b.example.test', port: 22, hop: [null] },
+      {},
+    ]);
+    expect(destinationIdentity(config).chain.map(c => c.host)).toEqual([
+      'server.example.test',
+      'a.example.test',
+      // Opened from this machine, without a host.
+      'localhost',
+      // Through a forwarded socket, to the missing host.
+      null,
+      'b.example.test',
+      null,
+      null,
     ]);
   });
 
@@ -462,6 +494,7 @@ describe('destination identity', () => {
     const cases = [
       [{ hop: [{ host: 'h.example.test', username: { password: 'fake-secret' } }] }, 'Connection 2 of the config has an invalid "username".'],
       [{ hop: [{ host: { key: 'fake-secret' } }] }, 'Connection 2 of the config has an invalid "host".'],
+      [{ hostname: { key: 'fake-secret' } }, 'Connection 1 of the config has an invalid "hostname".'],
       [{ hop: { host: 'h.example.test', port: null } }, 'Connection 2 of the config has an invalid "port".'],
       [{ hop: [{ host: 'a.example.test', hop: [{ host: 'n.example.test', port: ['fake-secret'] }, {}] }, {}] }, 'Connection 3 of the config has an invalid "port".'],
     ];
