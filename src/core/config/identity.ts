@@ -83,7 +83,9 @@ export function destinationIdentity(config: ServiceConfig): DestinationIdentity 
   } else if (protocol === 'sftp') {
     chain = connectionChain(config).map((connection, index) => sshEndpoint(connection, index + 1));
   } else {
-    chain = [endpoint(optionalText(config.host, 1, 'host'), port(config.port, 1), optionalText(config.username, 1, 'username'))];
+    // The FTP client sends `username` as `user`; the ftp package connects to
+    // `port` or 21 (ftp/lib/connection.js, `connect`).
+    chain = [endpoint(optionalText(config.host, 1, 'host'), port(config.port, 1) || 21, optionalText(config.username, 1, 'username'))];
   }
   return {
     protocol,

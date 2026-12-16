@@ -527,6 +527,9 @@ describe('destination identity', () => {
       remotePath: '/var/www/app',
     });
     expect(destinationIdentity(local)).toEqual({ protocol: 'local', chain: [], remotePath: '/srv/mirror' });
+    // The port 0 is valid in the config; the ftp package then uses 21.
+    const ftpZero = resolve(await load({ ...BASE, protocol: 'ftp', port: 0 }), createPorts());
+    expect(destinationIdentity(ftpZero).chain).toEqual([{ host: 'server.example.test', port: 21, username: 'user' }]);
   });
 
   test('refuses a host, a port or a user name of another type, without quoting it', async () => {
