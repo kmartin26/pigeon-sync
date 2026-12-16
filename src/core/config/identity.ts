@@ -4,8 +4,8 @@ import { ServiceConfig } from './types';
 // One connection of the chain to a destination.
 export interface DestinationEndpoint {
   host: string | null;
-  // As in the config: the hops are not validated, a port can be a string.
-  port: number | string;
+  // A number, whatever its form in the config (see `port`).
+  port: number;
   username: string | null;
 }
 
@@ -35,16 +35,30 @@ function optionalText(value, position: number, field: string): string | null {
   return value;
 }
 
-function port(value, position: number): number | string {
-  if (typeof value !== 'number' && typeof value !== 'string') {
+const DIGITS = /^[0-9]{1,5}$/;
+
+// The port of a connection, as a number: the same port written as a number or
+// as a string of digits gives the same identity. The clients convert other
+// strings in their own ways (ssh2 with `>>>` in ssh2/lib/protocol/utils.js,
+// `net` with `+port`: " 2222" or "0x8AE" give 2222), so the forms that are not
+// plainly a port from 1 to 65535 are refused. On a connection opened from this
+// machine, a missing port or the number 0 is the default port, as ssh2
+// (`cfg.port || 22`) and the ftp package (`port || 21`) use it; a forwarded
+// connection sends the port as it is, so 0 is refused there.
+function port(value, position: number, defaultPort?: number): number {
+  if (defaultPort !== undefined && (value === undefined || value === 0)) {
+    return defaultPort;
+  }
+  const number = typeof value === 'number' ? value : typeof value === 'string' && DIGITS.test(value) ? Number(value) : NaN;
+  if (!Number.isInteger(number) || number < 1 || number > 65535) {
     throw invalid(position, 'port');
   }
-  return value;
+  return number;
 }
 
 // The keys are always in this order, so the JSON text of two identical
 // identities is the same.
-function endpoint(host: string | null, portValue: number | string, username: string | null): DestinationEndpoint {
+function endpoint(host: string | null, portValue: number, username: string | null): DestinationEndpoint {
   return { host, port: portValue, username };
 }
 
@@ -67,8 +81,7 @@ function sshEndpoint({ entry, forwarded }: Connection, position: number): Destin
   // A value of an unexpected type is refused, even when ssh2 would ignore it.
   const hostname = optionalText(entry.hostname, position, 'hostname');
   const host = optionalText(entry.host, position, 'host');
-  const portValue = entry.port === undefined ? undefined : port(entry.port, position);
-  return endpoint(hostname || host || 'localhost', portValue || 22, sshUsername(entry, position));
+  return endpoint(hostname || host || 'localhost', port(entry.port, position, 22), sshUsername(entry, position));
 }
 
 // The destination of a config resolved by resolveServiceConfig, with the
@@ -85,7 +98,7 @@ export function destinationIdentity(config: ServiceConfig): DestinationIdentity 
   } else {
     // The FTP client sends `username` as `user`; the ftp package connects to
     // `port` or 21 (ftp/lib/connection.js, `connect`).
-    chain = [endpoint(optionalText(config.host, 1, 'host'), port(config.port, 1) || 21, optionalText(config.username, 1, 'username'))];
+    chain = [endpoint(optionalText(config.host, 1, 'host'), port(config.port, 1, 21), optionalText(config.username, 1, 'username'))];
   }
   return {
     protocol,
