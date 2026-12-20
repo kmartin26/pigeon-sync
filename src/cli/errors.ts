@@ -1,8 +1,10 @@
-// The exit codes of the command line interface. The codes 3 to 6 and 130 are
-// reserved for the commands that connect to a server, plan or transfer files.
+// The exit codes of the command line interface. The codes 4 to 6 and 130 are
+// reserved for the commands that plan or transfer files.
 export const EXIT_OK = 0;
 export const EXIT_INTERNAL = 1;
 export const EXIT_CONFIG = 2;
+// The network, the authentication, a host key or the trust store.
+export const EXIT_NETWORK = 3;
 export const EXIT_USAGE = 64;
 
 // An error of the command line interface: a stable code, a message written by
@@ -11,11 +13,15 @@ export const EXIT_USAGE = 64;
 export class CliError extends Error {
   readonly code: string;
   readonly exitCode: number;
+  // Fields that the JSON error document gives besides the code and the
+  // message. They name no secret.
+  readonly details?: object;
 
-  constructor(code: string, message: string, exitCode: number = EXIT_CONFIG) {
+  constructor(code: string, message: string, exitCode: number = EXIT_CONFIG, details?: object) {
     super(message);
     this.code = code;
     this.exitCode = exitCode;
+    this.details = details;
   }
 }
 

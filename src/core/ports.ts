@@ -73,10 +73,43 @@ export interface ConfigPorts {
   configAccess: ConfigAccessPolicy;
 }
 
+// The server of one SSH connection, as ssh2 reaches it: the configured name
+// (never the resolved address) and the port.
+export interface HostKeyEndpoint {
+  host: string;
+  port: number;
+}
+
+export type HostKeyVerdict =
+  | { trusted: true }
+  | {
+      trusted: false;
+      code: 'HOST_KEY_UNKNOWN' | 'HOST_KEY_CHANGED' | 'TRUST_STORE_INVALID';
+      // Names the server, the key type and fingerprint; never a secret.
+      message: string;
+    };
+
+// Decides whether the host key that a server presents is trusted. Called during
+// the key exchange of each SSH connection, before any authentication.
+export interface HostKeyVerifier {
+  verify(endpoint: HostKeyEndpoint, key: Buffer): HostKeyVerdict;
+}
+
+// Whether the SSH connections verify the host keys.
+export interface HostKeyPolicy {
+  // The verifier of a new SSH connection, or undefined when the host keys are
+  // not verified. Read each time a file service needs a connection.
+  verifier(): HostKeyVerifier | undefined;
+  // Called when an SSH connection opens without verification.
+  unverified?(): void;
+}
+
 // The services of a file service and of the connections that it opens.
 export interface ServicePorts extends ConfigPorts {
   secretPrompt: SecretPrompt;
   connectionIndicator: ConnectionIndicator;
   // The profile that a file service uses when none is given.
   activeProfile(): string | null;
+  // Without it, the host keys are not verified.
+  hostKeys?: HostKeyPolicy;
 }

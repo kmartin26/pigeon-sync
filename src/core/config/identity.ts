@@ -56,6 +56,17 @@ function port(value, position: number, defaultPort?: number): number {
   return number;
 }
 
+// The port of a connection as `destinationIdentity` normalizes it, or null when
+// it refuses the value. The verification of the host keys uses it, so that a
+// trusted key and a destination name the same server.
+export function normalizedPort(value, defaultPort?: number): number | null {
+  try {
+    return port(value, 0, defaultPort);
+  } catch (error) {
+    return null;
+  }
+}
+
 // The keys are always in this order, so the JSON text of two identical
 // identities is the same.
 function endpoint(host: string | null, portValue: number, username: string | null): DestinationEndpoint {

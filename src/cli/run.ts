@@ -23,6 +23,8 @@ export interface RunEnvironment {
   // The environment, as the core reads it (process.env).
   env: { [name: string]: string | undefined };
   nodeVersion: string;
+  // process.platform: it decides where the trust store is.
+  platform?: string;
 }
 
 export function isSupportedNode(version: string): boolean {
@@ -38,7 +40,7 @@ export function internalErrorOutput(json: boolean): Output {
 
 // `named` receives the command once the command line is read, for the error
 // documents.
-function execute(run: RunEnvironment, json: boolean, named: (command: string) => void): Output {
+async function execute(run: RunEnvironment, json: boolean, named: (command: string) => void): Promise<Output> {
   if (!isSupportedNode(run.nodeVersion)) {
     throw new CliError(
       'NODE_UNSUPPORTED',
@@ -56,6 +58,10 @@ function execute(run: RunEnvironment, json: boolean, named: (command: string) =>
   }
   const command = line.command!;
   named(command);
+  // Only `trust` loads its module, and ssh2 with it: the offline commands
+  // never load them.
+  const trust: typeof import('./trust') | undefined = command === 'trust' ? require('./trust') : undefined;
+  const trustRequest = trust ? trust.checkTrustOptions(line.trust!) : undefined;
   const workspace = findWorkspace(run.cwd, line.workspace, run.env.PWD);
   const text = readConfigFile(workspace);
   const cliPorts = createCliPorts({
@@ -71,16 +77,32 @@ function execute(run: RunEnvironment, json: boolean, named: (command: string) =>
     { context: line.context, profile: line.profile },
     cliPorts
   );
-  return reportOutput(json, { command, workspace: workspace.folder, configFile: workspace.configFile, evaluation });
+  if (trust) {
+    return trust.runTrust(trustRequest!, {
+      json,
+      workspace: workspace.folder,
+      configFile: workspace.configFile,
+      evaluation,
+      platform: run.platform || 'linux',
+      env: run.env,
+      home: run.home,
+    });
+  }
+  return reportOutput(json, {
+    command: command as 'config check' | 'targets',
+    workspace: workspace.folder,
+    configFile: workspace.configFile,
+    evaluation,
+  });
 }
 
-// Runs a command line. Never throws: an unexpected error gives the internal
+// Runs a command line. Never rejects: an unexpected error gives the internal
 // error output.
-export function run(environment: RunEnvironment): Output {
+export async function run(environment: RunEnvironment): Promise<Output> {
   const json = wantsJson(environment.argv);
   let command: string | null = null;
   try {
-    return execute(environment, json, name => {
+    return await execute(environment, json, name => {
       command = name;
     });
   } catch (error) {

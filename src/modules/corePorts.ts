@@ -3,6 +3,7 @@ import logger from '../logger';
 import { getUserSetting, promptForPassword } from '../host';
 import { SETTING_KEY_REMOTE } from '../constants';
 import { ServicePorts } from '../core/ports';
+import { createHostKeyPolicy } from './hostKeyPolicy';
 
 // The services that the extension gives to the core. Each one reads the module
 // that it uses when it is called, as the core did when it imported them: a
@@ -35,5 +36,7 @@ export function createCorePorts(): ServicePorts {
     configAccess: {
       check: () => undefined,
     },
+    // The sftp.hostKeyVerification setting, read for each new connection.
+    hostKeys: createHostKeyPolicy(),
   };
 }

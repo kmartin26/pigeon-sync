@@ -1,7 +1,7 @@
 import { parseArgs } from 'util';
 import { usageError } from './errors';
 
-export type Command = 'config check' | 'targets';
+export type Command = 'config check' | 'targets' | 'trust';
 
 export interface CommandLine {
   // `help`: the general help, or the help of `topic`.
@@ -11,6 +11,17 @@ export interface CommandLine {
   workspace?: string;
   context?: string;
   profile?: string;
+  // The options of `trust`, checked by trust.ts.
+  trust?: TrustOptions;
+}
+
+export interface TrustOptions {
+  hop?: string;
+  fingerprint?: string;
+  key?: string;
+  keyType?: string;
+  replace: boolean;
+  remove: boolean;
 }
 
 const OPTIONS = {
@@ -20,9 +31,17 @@ const OPTIONS = {
   workspace: { type: 'string' },
   context: { type: 'string' },
   profile: { type: 'string' },
+  hop: { type: 'string' },
+  fingerprint: { type: 'string' },
+  key: { type: 'string' },
+  'key-type': { type: 'string' },
+  replace: { type: 'boolean' },
+  remove: { type: 'boolean' },
 } as const;
 
 const SELECTION_OPTIONS = ['workspace', 'context', 'profile'];
+// The options that only `trust` takes.
+const TRUST_OPTIONS = ['hop', 'fingerprint', 'key', 'key-type', 'replace', 'remove'];
 
 // A name is quoted in a message only when it cannot hold a value.
 const SAFE_OPTION = /^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$/;
@@ -81,6 +100,9 @@ function commandOf(positionals: string[]): Command | null {
   if (first === 'targets' && positionals.length === 1) {
     return 'targets';
   }
+  if (first === 'trust' && positionals.length === 1) {
+    return 'trust';
+  }
   if (first === 'config') {
     if (positionals.length === 1) {
       throw usageError('The config command needs a subcommand: pigeon config check.');
@@ -89,7 +111,7 @@ function commandOf(positionals: string[]): Command | null {
       return 'config check';
     }
   }
-  if (first === 'targets' || (first === 'config' && second === 'check')) {
+  if (first === 'targets' || first === 'trust' || (first === 'config' && second === 'check')) {
     throw usageError('Too many arguments.');
   }
   const words = positionals.slice(0, 2).join(' ');
@@ -127,7 +149,8 @@ export function parseCommandLine(argv: string[]): CommandLine {
 
   const command = commandOf(positionals);
   const json = values.json === true;
-  const selection = SELECTION_OPTIONS.filter(name => values[name] !== undefined);
+  const selection = SELECTION_OPTIONS.concat(TRUST_OPTIONS).filter(name => values[name] !== undefined);
+  const trustOptions = TRUST_OPTIONS.filter(name => values[name] !== undefined);
 
   if (values.help) {
     if (json || values.version || selection.length > 0) {
@@ -144,6 +167,9 @@ export function parseCommandLine(argv: string[]): CommandLine {
   if (command === null) {
     throw usageError('No command given. Run pigeon --help to list the commands.');
   }
+  if (command !== 'trust' && trustOptions.length > 0) {
+    throw usageError(`The option --${trustOptions[0]} is an option of pigeon trust only.`);
+  }
   return {
     action: 'run',
     command,
@@ -151,5 +177,17 @@ export function parseCommandLine(argv: string[]): CommandLine {
     workspace: values.workspace,
     context: values.context,
     profile: values.profile,
+    ...(command === 'trust'
+      ? {
+          trust: {
+            hop: values.hop,
+            fingerprint: values.fingerprint,
+            key: values.key,
+            keyType: values['key-type'],
+            replace: values.replace === true,
+            remove: values.remove === true,
+          },
+        }
+      : {}),
   };
 }

@@ -12,6 +12,10 @@ jest.mock('../../src/host', () => ({
   getOpenTextDocuments: jest.fn(() => []),
   diffFiles: jest.fn(),
   promptForPassword: jest.fn(),
+  // The default of sftp.hostKeyVerification: "off".
+  getUserSetting: jest.fn(() => ({ inspect: () => undefined })),
+  showWarningMessage: jest.fn(() => Promise.resolve(undefined)),
+  executeCommand: jest.fn(),
 }));
 
 jest.mock('../../src/logger', () => {

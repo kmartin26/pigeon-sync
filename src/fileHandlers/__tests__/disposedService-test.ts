@@ -12,6 +12,10 @@ jest.mock('vscode', () => {
 
 jest.mock('../../host', () => ({
   getOpenTextDocuments: jest.fn(() => []),
+  // sftp.hostKeyVerification is not set: the host keys are not verified.
+  getUserSetting: jest.fn(() => ({ inspect: () => undefined })),
+  showWarningMessage: jest.fn(() => Promise.resolve(undefined)),
+  executeCommand: jest.fn(),
 }));
 
 jest.mock('../../logger', () => ({

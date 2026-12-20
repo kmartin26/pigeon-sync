@@ -19,19 +19,23 @@ export interface Report {
   evaluation: Evaluation;
 }
 
-function document(command: string | null, exitCode: number, fields: object): string {
+export function document(command: string | null, exitCode: number, fields: object): string {
   return toJson({ schemaVersion: SCHEMA_VERSION, command, ok: exitCode === EXIT_OK, exitCode, ...fields }) + '\n';
 }
 
 export function errorOutput(
   json: boolean,
   command: string | null,
-  error: { code: string; message: string; exitCode: number },
+  error: { code: string; message: string; exitCode: number; details?: object },
   hint?: string
 ): Output {
   if (json) {
+    const fields: any = { code: error.code, message: error.message };
+    if (error.details) {
+      fields.details = error.details;
+    }
     return {
-      stdout: document(command, error.exitCode, { error: { code: error.code, message: error.message } }),
+      stdout: document(command, error.exitCode, { error: fields }),
       stderr: '',
       exitCode: error.exitCode,
     };

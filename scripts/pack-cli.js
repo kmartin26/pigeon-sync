@@ -2,14 +2,15 @@
 // Packs the command line interface with npm pack, from a staging folder outside
 // the repository, then checks the archive.
 //
-//   node scripts/pack-cli.js [--out <folder>] [--install-check]
+//   node scripts/pack-cli.js [--out <folder>] [--install-check [--ssh-servers <file>]]
 //
 // Needs dist/cli.js, built by
 // `npx webpack --mode production --config webpack.cli.config.js`. The archive
 // goes to --out, or to a temporary folder. --install-check installs the archive
 // in a new temporary folder, offline and without scripts, and runs the
-// qualification of the command on the installed binary. Nothing is published and nothing outside the
-// temporary folders and --out is written.
+// qualification of the command on the installed binary, with the disposable SSH
+// servers of --ssh-servers when given (see test/cli/ssh-servers.js). Nothing is
+// published and nothing outside the temporary folders and --out is written.
 'use strict';
 
 const assert = require('assert');
@@ -43,12 +44,14 @@ function fail(message) {
 
 function options() {
   const args = process.argv.slice(2);
-  const result = { out: undefined, installCheck: false };
+  const result = { out: undefined, installCheck: false, sshServers: undefined };
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--out' && args[i + 1]) {
       result.out = path.resolve(args[(i += 1)]);
     } else if (args[i] === '--install-check') {
       result.installCheck = true;
+    } else if (args[i] === '--ssh-servers' && args[i + 1]) {
+      result.sshServers = path.resolve(args[(i += 1)]);
     } else {
       fail(`unknown argument ${args[i]}`);
     }
@@ -133,7 +136,7 @@ function checkArchive(file) {
   return entries;
 }
 
-function installCheck(archive, version) {
+function installCheck(archive, version, sshServers) {
   const work = temporary('pigeon-cli-install-');
   const prefix = path.join(work, 'prefix');
   fs.mkdirSync(prefix);
@@ -148,7 +151,9 @@ function installCheck(archive, version) {
   console.log(`installed in ${prefix}`);
   const qualification = spawnSync(
     process.execPath,
-    [path.join(ROOT, 'test', 'cli', 'qualification.js'), '--bin', bin, '--direct'],
+    [path.join(ROOT, 'test', 'cli', 'qualification.js'), '--bin', bin, '--direct'].concat(
+      sshServers ? ['--ssh-servers', sshServers] : []
+    ),
     { cwd: work, stdio: 'inherit' }
   );
   fs.rmSync(work, { recursive: true, force: true });
@@ -158,7 +163,10 @@ function installCheck(archive, version) {
 }
 
 function main() {
-  const { out, installCheck: install } = options();
+  const { out, installCheck: install, sshServers } = options();
+  if (sshServers && !install) {
+    fail('--ssh-servers needs --install-check');
+  }
   if (!fs.existsSync(BUNDLE)) {
     fail('dist/cli.js is missing: run npx webpack --mode production --config webpack.cli.config.js');
   }
@@ -188,7 +196,7 @@ function main() {
     .forEach(entry => console.log(`  ${entry.mode.toString(8).padStart(4, '0')} ${String(entry.content.length).padStart(8)} ${entry.name}`));
 
   if (install) {
-    installCheck(archive, packed.version);
+    installCheck(archive, packed.version, sshServers);
   }
   fs.rmSync(out ? work : stage, { recursive: true, force: true });
   if (!out) {

@@ -1,6 +1,6 @@
 import CustomError from '../customError';
 import EndEvent, { EndListener } from '../endEvent';
-import { Logger, SecretPrompt } from '../ports';
+import { HostKeyVerifier, Logger, SecretPrompt } from '../ports';
 
 export interface ConnectOption {
   // common
@@ -30,11 +30,15 @@ export interface ConnectOption {
 
 export enum ErrorCode {
   CONNECT_CANCELLED,
+  HOST_KEY_REFUSED,
 }
 
 export interface Config {
   askForPasswd: SecretPrompt;
   logger: Logger;
+  // Verifies the host key of each SSH connection, hops included. Without it,
+  // ssh2 accepts any host key.
+  hostKeyVerifier?: HostKeyVerifier;
 }
 
 export default abstract class RemoteClient {

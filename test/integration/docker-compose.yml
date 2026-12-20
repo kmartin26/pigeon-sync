@@ -10,6 +10,24 @@ services:
     platform: linux/amd64
     container_name: pigeon-sync-it-sftp
     ports: ['127.0.0.1:52222:22'] # DevSkim: ignore DS162092
+    # The configuration of the image, with a log of each SSH message received.
+    volumes: ['./sshd_config:/etc/ssh/sshd_config:ro']
+    networks:
+      servers:
+        ipv4_address: 172.30.52.10
+    command: tester:it-fake-password:1001:1001:upload
+
+  bastion:
+    # The first server of a chain of two SSH connections: it forwards to the
+    # sftp service by its address (a name is not resolved in its chroot).
+    image: atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475
+    platform: linux/amd64
+    container_name: pigeon-sync-it-bastion
+    ports: ['127.0.0.1:52223:22'] # DevSkim: ignore DS162092
+    volumes: ['./sshd_config.bastion:/etc/ssh/sshd_config:ro']
+    networks:
+      servers:
+        ipv4_address: 172.30.52.11
     command: tester:it-fake-password:1001:1001:upload
 
   ftp:
@@ -24,3 +42,9 @@ services:
       ADDRESS: 127.0.0.1 # DevSkim: ignore DS162092
       MIN_PORT: '52100'
       MAX_PORT: '52109'
+
+networks:
+  servers:
+    ipam:
+      config:
+        - subnet: 172.30.52.0/24

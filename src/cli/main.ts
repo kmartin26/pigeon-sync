@@ -55,15 +55,14 @@ function currentFolder(): string | undefined {
 }
 
 try {
-  write(
-    run({
-      argv,
-      cwd: currentFolder(),
-      home: os.homedir(),
-      env: process.env,
-      nodeVersion: process.version,
-    })
-  );
+  run({
+    argv,
+    cwd: currentFolder(),
+    home: os.homedir(),
+    env: process.env,
+    nodeVersion: process.version,
+    platform: process.platform,
+  }).then(write, onUnexpected);
 } catch (error) {
   onUnexpected();
 }

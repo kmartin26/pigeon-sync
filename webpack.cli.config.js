@@ -4,7 +4,7 @@
 
 // The bundle of the command line interface, dist/cli.js, separate from the
 // extension (webpack.config.js). It has no externals: every dependency is in
-// the bundle, and an import of `vscode` fails the build.
+// the bundle, ssh2 included, and an import of `vscode` fails the build.
 
 const path = require('path');
 const webpack = require('webpack');
@@ -38,6 +38,9 @@ const config = {
     ],
   },
   plugins: [
+    // ssh2 loads these native modules in a try/catch and uses its JavaScript
+    // code without them: the bundle has no native module.
+    new webpack.IgnorePlugin({ resourceRegExp: /^cpu-features$|sshcrypto\.node$/ }),
     new webpack.BannerPlugin({ banner: '#!/usr/bin/env node', raw: true, entryOnly: true }),
     new webpack.DefinePlugin({ PIGEON_CLI_VERSION: JSON.stringify(version) }),
   ],
