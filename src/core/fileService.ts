@@ -82,6 +82,15 @@ export class CancelledError extends Error {
   }
 }
 
+// Some files of a command were not transferred: their transfer failed, was
+// cancelled, or never started. The error of each failed transfer is shown when
+// it ends, so this one only tells the caller that the command did not succeed.
+export class TransferIncompleteError extends Error {
+  constructor(readonly notTransferred: number, readonly total: number) {
+    super(`${notTransferred} of ${total} file(s) not transferred`);
+  }
+}
+
 let id = 0;
 
 export default class FileService {

@@ -463,17 +463,22 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     expect(localSha256('next.bin')).toBe(remoteSha256('next.bin'));
   });
 
-  test('a sync whose remote file is gone ends with its error, and the next download is whole', async () => {
+  test('a sync whose remote file is gone fails with its error, and the next download is whole', async () => {
     writeLocal('gone.txt', 'local old', new Date('2019-01-01T00:00:00Z'));
     makeRemote('gone.txt', 'remote new');
+    makeRemote('other.txt', 'remote other');
     makeRemote('next.bin', MIB);
     const syncing = createService({ ignore: ['.vscode', 'index.html', 'sub', 'next.bin'] });
     const errors = transferErrors(syncing);
     removeAtNextGet(await syncing.getRemoteFileSystem(syncing.getConfig()), 'gone.txt');
 
-    await ends(sync2Local(ctx('', syncing)));
+    const running = sync2Local(ctx('', syncing));
+    await ends(running);
 
-    expect(errors).toEqual([expect.objectContaining({ code: GONE_CODE })]);
+    await expect(running).rejects.toThrow(TransferIncompleteError);
+    await expect(running).rejects.toThrow('1 of 2 file(s) not transferred');
+    expect(errors.filter(Boolean)).toEqual([expect.objectContaining({ code: GONE_CODE })]);
+    expect(localRead('other.txt')).toBe('remote other');
     // The local file is opened only once the remote one is.
     expect(localRead('gone.txt')).toBe('local old');
     await download(ctx('next.bin'));
@@ -528,6 +533,24 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
     await expect(running).rejects.toThrow(TransferIncompleteError);
     expect(errors).toEqual([expect.objectContaining({ code: GONE_CODE })]);
     expect(localRead('r.txt')).toBe('local old');
+  });
+
+  test('a sync to the remote whose local file is gone fails, and uploads the other file', async () => {
+    makeRemote('index.html', 'remote old');
+    writeLocal('index.html', 'local new', new Date('2024-01-01T00:00:00Z'));
+    writeLocal('other.txt', 'local other');
+    const syncing = createService({ ignore: ['.vscode', 'sub'] });
+    const errors = transferErrors(syncing);
+    beforeNextGet(syncing.getLocalFileSystem(), () => fs.rmSync(localPath('index.html')));
+
+    const running = sync2Remote(ctx('', syncing));
+    await ends(running);
+
+    await expect(running).rejects.toThrow(TransferIncompleteError);
+    await expect(running).rejects.toThrow('1 of 2 file(s) not transferred');
+    expect(errors.filter(Boolean)).toEqual([expect.objectContaining({ code: 'ENOENT' })]);
+    expect(remoteRead('index.html')).toBe('remote old');
+    expect(remoteRead('other.txt')).toBe('local other');
   });
 
   test('a sync to the remote whose local file is gone leaves the remote file, and deletes nothing', async () => {

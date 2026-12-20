@@ -4,6 +4,7 @@ import FileService, {
   CancellableOperation,
   CancelledError,
   InactiveServiceError,
+  TransferIncompleteError,
 } from '../../core/fileService';
 import { RemoteFileSystem } from '../../core/fs';
 import { createTempName } from '../../core/tempFile';
@@ -31,6 +32,9 @@ export type NotRunReason =
   | 'entry-changed';
 
 export interface SyncReport {
+  // The files and links to transfer, and those that were transferred.
+  transfers: { planned: number; succeeded: number };
+  // The deletions, from here on.
   planned: string[];
   succeeded: string[];
   // Tried and refused.
@@ -102,6 +106,7 @@ class Executor {
 
   constructor(private readonly plan: SyncPlan, private readonly env: SyncExecution) {
     this.report = {
+      transfers: { planned: plan.transfers.length, succeeded: 0 },
       planned: plan.deletions.map(d => d.fsPath),
       succeeded: [],
       failed: [],
@@ -233,12 +238,12 @@ class Executor {
   private async transfer(): Promise<boolean> {
     const { fileService, operation, concurrency } = this.env;
     const { transfers } = this.plan;
-    let succeeded = 0;
+    const counts = this.report.transfers;
     try {
       this.check();
       const scheduler = fileService.createTransferScheduler(concurrency, (err, task) => {
         if (!err && !task.isCancelled()) {
-          succeeded += 1;
+          counts.succeeded += 1;
         }
       });
       transfers.forEach(transfer => scheduler.add(this.createTask(transfer)));
@@ -246,7 +251,7 @@ class Executor {
     } catch (error) {
       throw new Phase('transfer-failed', error);
     }
-    return succeeded === transfers.length && !operation.isCancelled;
+    return counts.succeeded === transfers.length && !operation.isCancelled;
   }
 
   private createTask(transfer: PlannedTransfer): TransferTask {
@@ -588,12 +593,16 @@ function depth(fsPath: string): number {
 
 /**
  * Run a plan. Fails, after the transfers and the deletions that could start,
- * when a deletion is not done.
+ * when a deletion is not done, or else when a file is not transferred.
  */
 export async function executeSync(plan: SyncPlan, env: SyncExecution): Promise<SyncReport> {
   const report = await new Executor(plan, env).run();
-  const { failed, notRun } = report;
+  const { failed, notRun, transfers } = report;
   if (!failed.length && !notRun.length) {
+    // As for an upload or a download: each failed transfer is already shown.
+    if (transfers.succeeded < transfers.planned) {
+      throw new TransferIncompleteError(transfers.planned - transfers.succeeded, transfers.planned);
+    }
     return report;
   }
 

@@ -30,6 +30,7 @@ import { getOpenTextDocuments } from '../../../host';
 import logger from '../../../logger';
 import localFs from '../../../core/localFs';
 import RemoteFs from '../../../../test/helper/localRemoteFs';
+import { TransferIncompleteError } from '../../../helper';
 
 declare global {
   interface Array<T> {
@@ -818,6 +819,118 @@ describe('transfer algorithm', () => {
       });
     });
 
+    // A sync without deletions fails like an upload when a file is not
+    // transferred, once all its transfers were tried.
+    describe('incomplete transfers', () => {
+      function failOn(method: 'get' | 'put', failing: string) {
+        const original = (localFs as any)[method].bind(localFs);
+        return jest.spyOn(localFs, method).mockImplementation((...args: any[]) =>
+          args[method === 'get' ? 0 : 1] === failing
+            ? Promise.reject(new Error('Disk full'))
+            : original(...args)
+        );
+      }
+
+      function runWith(result: SyncPlan, service: FileService, remoteFs: FileSystem = localFs) {
+        const operation = service.startOperation();
+        return executeSync(result, { fileService: service, operation, remoteFs, concurrency: 1 }).finally(
+          () => operation.end()
+        );
+      }
+
+      test('a sync to the remote with a failed upload fails, and uploads the other files', async () => {
+        fillFs({ local: { a: file('a', 1), b: file('b', 1) }, remote: {} });
+        const result = await plan({});
+        failOn('put', path.join('/remote', 'b'));
+
+        const running = execute(result);
+        await expect(running).rejects.toThrow(TransferIncompleteError);
+        await expect(running).rejects.toMatchObject({
+          message: '1 of 2 file(s) not transferred',
+          notTransferred: 1,
+          total: 2,
+        });
+        expect(read('/remote/a')).toEqual('a');
+      });
+
+      test('a sync to local with a failed download fails, and keeps the local file', async () => {
+        fillFs({ local: { b: file('old b') }, remote: { a: file('$a', 1), b: file('$b', 1) } });
+        const result = await plan({}, { direction: R2L });
+        failOn('get', path.join('/remote', 'b'));
+
+        await expect(execute(result)).rejects.toThrow('1 of 2 file(s) not transferred');
+        expect(read('/local/a')).toEqual('$a');
+        expect(read('/local/b')).toEqual('old b');
+      });
+
+      test('a sync in both directions with a failed transfer fails', async () => {
+        fillFs({ local: { a: file('a', 2) }, remote: { b: file('$b', 2) } });
+        const result = await plan({ bothDiretions: true });
+        failOn('put', path.join('/remote', 'a'));
+
+        await expect(execute(result)).rejects.toThrow('1 of 2 file(s) not transferred');
+        expect(read('/local/b')).toEqual('$b');
+      });
+
+      test('a sync cancelled during its first transfer fails, and writes nothing', async () => {
+        fillFs({ local: { a: file('a', 1), b: file('b', 1), c: file('c', 1) }, remote: {} });
+        const result = await plan({});
+        const service = createService();
+        const get = localFs.get.bind(localFs);
+        jest.spyOn(localFs, 'get').mockImplementation((...args: any[]) => {
+          service.cancelTransferTasks();
+          return (get as any)(...args);
+        });
+        const put = jest.spyOn(localFs, 'put');
+
+        const running = runWith(result, service);
+        await expect(running).rejects.toThrow(TransferIncompleteError);
+        await expect(running).rejects.toMatchObject({ notTransferred: 3, total: 3 });
+        expect(put).not.toHaveBeenCalled();
+        expect(fs.readdirSync('/remote')).toEqual([]);
+      });
+
+      test('a sync cancelled before its transfers fails as cancelled, as before', async () => {
+        fillFs({ local: { a: file('a', 1) }, remote: {} });
+        const result = await plan({});
+        const service = createService();
+        const operation = service.startOperation();
+        service.cancelTransferTasks();
+
+        await expect(
+          executeSync(result, { fileService: service, operation, remoteFs: localFs, concurrency: 1 })
+        ).rejects.toThrow('The command was cancelled');
+        expect(exists('/remote/a')).toBe(false);
+      });
+
+      test('a sync cancelled once all its files are transferred succeeds', async () => {
+        fillFs({ local: { a: file('a', 1) }, remote: {} });
+        const result = await plan({});
+        const service = createService();
+        service.afterTransfer(() => service.cancelTransferTasks());
+
+        await expect(runWith(result, service)).resolves.toBeDefined();
+        expect(read('/remote/a')).toEqual('a');
+      });
+
+      test('a sync whose connection closes during its transfers fails', async () => {
+        fillFs({ local: { a: file('a', 1), b: file('b', 1) }, remote: {} });
+        const remoteFs = createRemoteFs();
+        const result = await plan({}, { remoteFs });
+        override(remoteFs, 'put', put => (input, fsPath, option) => {
+          if (fsPath === path.join('/remote', 'a')) {
+            (remoteFs as any).client.isClosed = true;
+            return Promise.reject(new Error('The connection was closed'));
+          }
+          return put(input, fsPath, option);
+        });
+
+        const running = runWith(result, createService(), remoteFs);
+        await expect(running).rejects.toThrow(TransferIncompleteError);
+        await expect(running).rejects.toMatchObject({ notTransferred: 2, total: 2 });
+      });
+    });
+
     describe('both directions', () => {
       test('each transfer reads and writes the file systems of its own direction', async () => {
         fillFs({
@@ -872,7 +985,7 @@ describe('transfer algorithm', () => {
         const result = await plan({ bothDiretions: true });
         fs.writeFileSync('/local/b', 'edited after the comparison');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(read('/local/b')).toEqual('edited after the comparison');
         expect(fs.readdirSync('/local')).toEqual(['b']);
       });
@@ -1030,7 +1143,7 @@ describe('transfer algorithm', () => {
         });
         const rename = jest.spyOn(localFs, 'rename');
 
-        await executeSync(result, { fileService: service, operation, remoteFs: localFs, concurrency: 1 });
+        await expect(executeSync(result, { fileService: service, operation, remoteFs: localFs, concurrency: 1 })).rejects.toThrow(TransferIncompleteError);
         expect(rename).not.toHaveBeenCalled();
         expect(read('/local/b')).toEqual('b');
         expect(fs.readdirSync('/local')).toEqual(['b']);
@@ -1052,7 +1165,7 @@ describe('transfer algorithm', () => {
           return (open as any)(...args);
         });
 
-        await execute(result, remoteFs);
+        await expect(execute(result, remoteFs)).rejects.toThrow(TransferIncompleteError);
         expect(read('/local/b')).toEqual('b');
         expect(fs.readdirSync('/local')).toEqual(['b']);
       });
@@ -1062,7 +1175,7 @@ describe('transfer algorithm', () => {
         const result = await plan({ bothDiretions: true });
         fs.writeFileSync('/local/c', 'created after the comparison');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(read('/local/c')).toEqual('created after the comparison');
         expect(fs.readdirSync('/local')).toEqual(['c']);
       });
@@ -1129,7 +1242,7 @@ describe('transfer algorithm', () => {
         fs.symlinkSync('/elsewhere', '/local/sub');
         const open = jest.spyOn(localFs, 'open');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         // Not even a temporary file is written there.
         expect(open.mock.calls.filter(([fsPath]) => fsPath.startsWith(path.join('/local', 'sub')))).toEqual([]);
         expect(fs.readdirSync('/elsewhere')).toEqual([]);
@@ -1150,7 +1263,7 @@ describe('transfer algorithm', () => {
           }
         });
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(read('/local/c')).toEqual('created after the checks');
         expect(fs.readdirSync('/local')).toEqual(['c']);
       });
@@ -1215,7 +1328,7 @@ describe('transfer algorithm', () => {
         const errors: string[] = [];
         service.afterTransfer(error => error && errors.push(error.message));
 
-        await execute(result, localFs, service);
+        await expect(execute(result, localFs, service)).rejects.toThrow(TransferIncompleteError);
         expect(fs.readdirSync('/local')).toEqual([]);
         expect(copyFile).not.toHaveBeenCalled();
         expect(errors).toEqual([expect.stringContaining('this file system has no hard links')]);
@@ -1232,7 +1345,7 @@ describe('transfer algorithm', () => {
           service.cancelTransferTasks();
         });
 
-        await executeSync(result, { fileService: service, operation, remoteFs: localFs, concurrency: 1 });
+        await expect(executeSync(result, { fileService: service, operation, remoteFs: localFs, concurrency: 1 })).rejects.toThrow(TransferIncompleteError);
         expect(read('/remote/a')).toEqual('old');
         expect(read('/remote/a.new')).toEqual('new');
       });
@@ -1248,7 +1361,7 @@ describe('transfer algorithm', () => {
           service.cancelTransferTasks();
         });
 
-        await executeSync(result, { fileService: service, operation, remoteFs: localFs, concurrency: 1 });
+        await expect(executeSync(result, { fileService: service, operation, remoteFs: localFs, concurrency: 1 })).rejects.toThrow(TransferIncompleteError);
         expect(read('/remote/a')).toEqual('new');
         expect(fs.existsSync('/remote/a.new')).toBe(false);
       });
@@ -1268,7 +1381,7 @@ describe('transfer algorithm', () => {
         const errors: string[] = [];
         service.afterTransfer(error => error && errors.push(error.message));
 
-        await execute(result, localFs, service);
+        await expect(execute(result, localFs, service)).rejects.toThrow(TransferIncompleteError);
         expect(errors).toEqual([`${path.join('/local', 'sub')} changed since the comparison`]);
         expect(fs.readdirSync('/elsewhere')).toEqual([]);
       });
@@ -1279,7 +1392,7 @@ describe('transfer algorithm', () => {
         fs.renameSync('/local/sub', '/moved');
         fs.symlinkSync('/elsewhere', '/local/sub');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(fs.readdirSync('/elsewhere')).toEqual([]);
       });
 
@@ -1289,7 +1402,7 @@ describe('transfer algorithm', () => {
         fs.unlinkSync('/local/a');
         fs.symlinkSync('/elsewhere/f', '/local/a');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(read('/elsewhere/f')).toEqual('outside');
       });
 
@@ -1339,7 +1452,7 @@ describe('transfer algorithm', () => {
         const result = await plan({ ignoreExisting: true }, { direction: R2L });
         fs.writeFileSync('/local/c', 'appeared');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(read('/local/c')).toEqual('appeared');
       });
 
@@ -1348,7 +1461,7 @@ describe('transfer algorithm', () => {
         const result = await plan({}, { direction: R2L });
         fs.writeFileSync('/local/a', 'changed');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(read('/local/a')).toEqual('changed');
       });
 
@@ -1360,7 +1473,7 @@ describe('transfer algorithm', () => {
         );
 
         try {
-          await execute(result);
+          await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         } finally {
           delete (localFs as any).get;
         }
@@ -1417,7 +1530,7 @@ describe('transfer algorithm', () => {
         const result = await plan({ bothDiretions: true });
         replaceWithSameSize('/local/a', 'OLD');
 
-        await execute(result);
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
         expect(read('/local/a')).toEqual('OLD');
       });
     });
@@ -1461,7 +1574,7 @@ describe('transfer algorithm', () => {
           const service = createService();
           const errors = errorsOf(service);
 
-          await execute(result, localFs, service);
+          await expect(execute(result, localFs, service)).rejects.toThrow(TransferIncompleteError);
           expect(errors).toEqual(['Connection reset']);
           expect(exists('/local/c')).toBe(false);
           expect(stream().destroyed).toBe(true);
@@ -1475,7 +1588,7 @@ describe('transfer algorithm', () => {
           const service = createService();
           const errors = errorsOf(service);
 
-          await execute(result, localFs, service);
+          await expect(execute(result, localFs, service)).rejects.toThrow(TransferIncompleteError);
           expect(errors).toEqual([`${path.join('/local', 'c')} was created since the comparison`]);
           expect(read('/local/c')).toEqual('appeared');
           expect(stream().destroyed).toBe(true);
@@ -1614,7 +1727,7 @@ describe('transfer algorithm', () => {
             replaceFolder('/local/sub');
             fs.writeFileSync('/local/sub/a', 'other');
 
-            await execute(result);
+            await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
             expect(read('/local/sub/a')).toEqual('other');
             expect(read('/local/sub-moved/a')).toEqual('old');
           }
@@ -1626,7 +1739,7 @@ describe('transfer algorithm', () => {
           replaceFolder('/local/sub');
           fs.writeFileSync('/local/sub/c', 'appeared');
 
-          await execute(result);
+          await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
           expect(read('/local/sub/c')).toEqual('appeared');
           expect(fs.readdirSync('/local/sub-moved')).toEqual(['x']);
         });
