@@ -79,10 +79,10 @@ function targetOf(args) {
     if (typeof first.path === 'string') {
       return null;
     }
-    return { host: typeof first.host === 'string' ? first.host : 'localhost', port: Number(first.port) };
+    return { host: typeof first.host === 'string' ? first.host : 'localhost', port: Number(first.port) }; // DevSkim: ignore DS162092
   }
   if (typeof first === 'number' || (typeof first === 'string' && /^[0-9]+$/.test(first))) {
-    return { host: typeof second === 'string' ? second : 'localhost', port: Number(first) };
+    return { host: typeof second === 'string' ? second : 'localhost', port: Number(first) }; // DevSkim: ignore DS162092
   }
   return null;
 }

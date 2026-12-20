@@ -336,7 +336,7 @@ describe('trust', () => {
   test.each([
     [['--hop', '3', '--fingerprint', fingerprint(keyA)], '--hop takes 1 or 2.'],
     [[], 'needs --fingerprint'],
-    [['--fingerprint', 'MD5:aa:bb'], 'The fingerprint must be'],
+    [['--fingerprint', 'MD5:aa:bb'], 'The fingerprint must be'], // DevSkim: ignore DS126858
     [['--fingerprint', fingerprint(keyA), '--remove'], '--remove takes no'],
     [['--remove', '--replace'], '--remove takes no'],
     [['--hop', '2', '--fingerprint', fingerprint(keyA)], '--hop 2 needs --key'],

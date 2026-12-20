@@ -1212,7 +1212,7 @@ function secrets() {
         '12 openat(AT_FDCWD, "/s/x", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)',
         '12 rename("/s/known_hosts.12.ab.tmp", "/s/known_hosts") = 0',
         '12 renameat2(AT_FDCWD, "/s/a", AT_FDCWD, "/s/b", 0) = -1 EXDEV (Invalid cross-device link)',
-        '12 connect(22, {sa_family=AF_INET, sin_port=htons(52222), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS',
+        '12 connect(22, {sa_family=AF_INET, sin_port=htons(52222), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS', // DevSkim: ignore DS162092
       ].join('\n')
     );
     const traced = readStrace();
@@ -1280,7 +1280,7 @@ function trustOffline() {
     for (const argv of [
       ['--hop', '3', '--fingerprint', keyA.fingerprint],
       [],
-      ['--fingerprint', 'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48'],
+      ['--fingerprint', 'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48'], // DevSkim: ignore DS126858
       ['--remove', '--fingerprint', keyA.fingerprint],
       ['--hop', '2', '--fingerprint', keyA.fingerprint],
       ['--fingerprint', keyA.fingerprint, `--key=ssh-ed25519 ${SENTINELS.argument}`],

@@ -23,7 +23,7 @@ export function isEncryptedKeyWithoutPassphrase(privateKey: string): boolean {
 // it.
 export function hostKeyEndpointOf(option: any): HostKeyEndpoint | null {
   const forwarded = option.sock !== undefined && option.sock !== null;
-  const host = forwarded ? option.host : option.hostname || option.host || 'localhost';
+  const host = forwarded ? option.host : option.hostname || option.host || 'localhost'; // DevSkim: ignore DS162092
   const port = forwarded ? normalizedPort(option.port) : normalizedPort(option.port, 22);
   if (typeof host !== 'string' || port === null || hostKeyEndpoint(host, port) === null) {
     return null;

@@ -141,7 +141,7 @@ describe('SSHClient host key verification', () => {
 
   test('with a verifier, the hostHash and the hostVerifier of the config are not used', async () => {
     const configVerifier = jest.fn(() => true);
-    const option = { host: 'ssh.example.com', ...auth, hostHash: 'md5', hostVerifier: configVerifier };
+    const option = { host: 'ssh.example.com', ...auth, hostHash: 'md5', hostVerifier: configVerifier }; // DevSkim: ignore DS126858
     const verifier = recordingVerifier();
     const { promise } = connect(option, verifier);
     await promise;
@@ -237,6 +237,6 @@ describe('SSHClient host key verification', () => {
     expect(hostKeyEndpointOf({ host: 'h', port: 0, sock })).toBeNull();
     expect(hostKeyEndpointOf({ port: 22, sock })).toBeNull();
     expect(hostKeyEndpointOf({ host: 'h', hostname: 'real', port: 0 })).toEqual({ host: 'real', port: 22 });
-    expect(hostKeyEndpointOf({})).toEqual({ host: 'localhost', port: 22 });
+    expect(hostKeyEndpointOf({})).toEqual({ host: 'localhost', port: 22 }); // DevSkim: ignore DS162092
   });
 });

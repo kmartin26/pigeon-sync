@@ -86,7 +86,7 @@ describe('fingerprints', () => {
       `SHA256:${fingerprint.slice(8)}`,
       `${fingerprint}A`,
       ` ${fingerprint}`,
-      'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48',
+      'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48', // DevSkim: ignore DS126858
       'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB',
     ]) {
       expect(parseFingerprint(text)).toBeNull();
@@ -98,7 +98,7 @@ describe('server names', () => {
   test('as OpenSSH writes them', () => {
     expect(hostKeyEndpoint('Example.COM', 22)).toBe('example.com');
     expect(hostKeyEndpoint('example.com', 2222)).toBe('[example.com]:2222');
-    expect(hostKeyEndpoint('127.0.0.1', 52222)).toBe('[127.0.0.1]:52222');
+    expect(hostKeyEndpoint('127.0.0.1', 52222)).toBe('[127.0.0.1]:52222'); // DevSkim: ignore DS162092
     expect(hostKeyEndpoint('::1', 22)).toBe('::1');
     expect(hostKeyEndpoint('fe80::1', 2222)).toBe('[fe80::1]:2222');
   });
@@ -171,8 +171,8 @@ describe('the format of the store', () => {
       return;
     }
     const file = path.join(base, 'known_hosts');
-    fs.writeFileSync(file, formatKnownHosts(withKeyAdded(parseKnownHosts(store), '[127.0.0.1]:52222', parseHostKeyText(ed25519.line))));
-    const found = execFileSync('ssh-keygen', ['-F', '[127.0.0.1]:52222', '-f', file]).toString();
+    fs.writeFileSync(file, formatKnownHosts(withKeyAdded(parseKnownHosts(store), '[127.0.0.1]:52222', parseHostKeyText(ed25519.line)))); // DevSkim: ignore DS162092
+    const found = execFileSync('ssh-keygen', ['-F', '[127.0.0.1]:52222', '-f', file]).toString(); // DevSkim: ignore DS162092
     expect(found).toContain(ed25519.base64);
     expect(execFileSync('ssh-keygen', ['-F', 'example.com', '-f', file]).toString()).toContain(ecdsa256.base64);
   });
