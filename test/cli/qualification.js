@@ -69,6 +69,8 @@ const failures = [];
 let passed = 0;
 let runs = 0;
 const opened = new Set();
+// The files that strace saw opened, apart from the records of watch.js.
+const openedBySystem = new Set();
 
 function realTemp(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -185,14 +187,42 @@ function readStrace() {
   fs.readFileSync(STRACE_LOG, 'utf8')
     .split('\n')
     .forEach(line => {
-      const match = /open(?:at2?)?\((?:[^,]*, )?"([^"]*)"/.exec(line);
+      const match = /open(?:at2?)?\((?:[^,]*, )?"((?:[^"\\]|\\.)*)"/.exec(line);
       if (match) {
         // A failed open is kept: a key in chmod 000 fails to open.
-        files.push({ file: match[1], failed: /= -1 /.test(line) });
+        files.push({ file: decodeStrace(match[1]), failed: /= -1 /.test(line), system: true });
       }
     });
   fs.unlinkSync(STRACE_LOG);
   return files;
+}
+
+// A string as strace writes it, in C: \\, \", \n…, \xHH and octal escapes
+// stand for bytes.
+function decodeStrace(text) {
+  const bytes = [];
+  const named = { n: 10, t: 9, r: 13, v: 11, f: 12, a: 7, b: 8, '\\': 92, '"': 34, "'": 39, '?': 63 };
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] !== '\\') {
+      bytes.push(...Buffer.from(text[index], 'utf8'));
+      continue;
+    }
+    index += 1;
+    const next = text[index];
+    if (next === 'x') {
+      bytes.push(parseInt(text.slice(index + 1, index + 3), 16));
+      index += 2;
+    } else if (/[0-7]/.test(next)) {
+      const octal = /^[0-7]{1,3}/.exec(text.slice(index))[0];
+      bytes.push(parseInt(octal, 8));
+      index += octal.length - 1;
+    } else if (next in named) {
+      bytes.push(named[next]);
+    } else {
+      throw new Error(`unknown escape \\${next} in the strace output`);
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function isUnder(file, folder) {
@@ -244,8 +274,34 @@ function namedFiles(root) {
   return files;
 }
 
-// The files under the fixtures that a run may open, even in vain.
-function allowedOpen(file) {
+function realOrSelf(file) {
+  try {
+    return fs.realpathSync.native(file);
+  } catch (error) {
+    return file;
+  }
+}
+
+// The folders whose configuration a run may read: the folder of --workspace,
+// or the current folder and its parents.
+function runRoots(argv, cwd) {
+  const index = argv.findIndex(value => value === '--workspace' || value.startsWith('--workspace='));
+  if (index !== -1) {
+    const value = argv[index].includes('=') ? argv[index].slice('--workspace='.length) : argv[index + 1];
+    return typeof value === 'string' ? [realOrSelf(path.resolve(cwd, value))] : [];
+  }
+  const roots = [];
+  for (let folder = realOrSelf(cwd); ; folder = path.dirname(folder)) {
+    roots.push(folder);
+    if (path.dirname(folder) === folder) {
+      return roots;
+    }
+  }
+}
+
+// The files under the fixtures that a run may open, even in vain: the files
+// that the configurations of the run name.
+function allowedOpen(file, roots) {
   const relative = path.relative(BASE, file);
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
     return true;
@@ -253,10 +309,12 @@ function allowedOpen(file) {
   const parts = relative.split(path.sep);
   // The SSH config files of the homes made of links (see "links of the user").
   const linkedHomeConfig = parts[0] === 'homes' && /^(ssh_)?config$/.test(parts[parts.length - 1]);
-  if (/^ws\d+$/.test(parts[0])) {
-    return namedFiles(path.join(BASE, parts[0])).has(file);
-  }
-  return file === LOG || file === path.join(HOME, '.ssh', 'config') || linkedHomeConfig;
+  return (
+    file === LOG ||
+    file === path.join(HOME, '.ssh', 'config') ||
+    linkedHomeConfig ||
+    roots.some(root => isUnder(root, BASE) && namedFiles(root).has(file))
+  );
 }
 
 // The real path of the folder that holds a path, from its nearest existing
@@ -303,14 +361,15 @@ function checkEveryRun(result) {
   const reads = result.watch
     .filter(entry => entry.kind === 'fs' && /open|readFile|createReadStream/.test(entry.name))
     .map(entry => ({ file: entry.path, failed: false }));
-  reads.concat(result.syscalls).forEach(({ file: name, failed }) => {
+  const roots = runRoots(result.argv, result.cwd);
+  reads.concat(result.syscalls).forEach(({ file: name, failed, system }) => {
     const file = path.resolve(result.cwd, name);
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
     assert.ok(!file.includes(SENTINELS.keyFolder), `${context}: opened ${file}`);
     assert.ok(!isUnder(file, OUTSIDE), `${context}: opened ${file}, outside the workspace`);
-    assert.ok(allowedOpen(file), `${context}: opened ${file}, outside the allowed files`);
+    assert.ok(allowedOpen(file, roots), `${context}: opened ${file}, outside the allowed files`);
     if (!failed) {
-      opened.add(file);
+      (system ? openedBySystem : opened).add(file);
     }
   });
   // Nothing outside the allowed folders is even looked at (lstat, stat,
@@ -434,6 +493,42 @@ function discovery() {
     const result = json(['targets'], { cwd: path.join(outer, 'repo', 'sub') });
     assert.strictEqual(result.status, 2);
     assert.strictEqual(result.doc.error.code, 'CONFIG_NOT_FOUND');
+  });
+
+  check('a configuration that cannot be checked stops the search', () => {
+    const root = workspace([server()], { '.git/HEAD': 'ref: refs/heads/main\n', 'sub/.vscode/sftp.json': JSON.stringify(server()) });
+    const locked = path.join(root, 'sub', '.vscode');
+    fs.chmodSync(locked, 0o000);
+    try {
+      const doc = json(['targets'], { cwd: path.join(root, 'sub') }).doc;
+      assert.strictEqual(doc.error && doc.error.code, 'CONFIG_UNREADABLE', JSON.stringify(doc));
+    } finally {
+      fs.chmodSync(locked, 0o755);
+    }
+  });
+
+  check('the current folder through a link: only an alias of the workspace is kept', () => {
+    // A link to a subfolder of the repository: the parent of the link is not
+    // the workspace, and is never walked.
+    const root = workspace(undefined, { '.git/HEAD': 'ref: refs/heads/main\n', 'sub/x': '', '.ignore-file': 'x\n' });
+    const elsewhere = path.join(BASE, `elsewhere-${workspaceCount}`);
+    fs.mkdirSync(elsewhere);
+    const toSub = path.join(elsewhere, 'to-sub');
+    fs.symlinkSync(path.join(root, 'sub'), toSub);
+    write(path.join(root, '.vscode', 'sftp.json'), JSON.stringify(server({ context: 'sub', ignoreFile: path.join(elsewhere, '.ignore-file') })));
+    const viaSub = json(['targets'], { cwd: toSub, env: { PWD: toSub } });
+    assert.strictEqual(viaSub.doc.workspace, root);
+    assert.strictEqual(viaSub.doc.targets[0].error.code, 'ACCESS_REFUSED', JSON.stringify(viaSub.doc));
+    viaSub.watch
+      .filter(entry => entry.kind === 'fs' && entry.path === elsewhere && !/^fs\.statSync$/.test(entry.name))
+      .forEach(entry => assert.fail(`${entry.name} on ${elsewhere}, which is not the workspace`));
+    // A link to the repository itself: its parents lead to the workspace, and
+    // the configuration may name it through the link.
+    const toRoot = path.join(elsewhere, 'to-root');
+    fs.symlinkSync(root, toRoot);
+    write(path.join(root, '.vscode', 'sftp.json'), JSON.stringify(server({ context: 'sub', ignoreFile: path.join(toRoot, '.ignore-file') })));
+    const viaRoot = json(['targets'], { cwd: path.join(toRoot, 'sub'), env: { PWD: path.join(toRoot, 'sub') } });
+    assert.strictEqual(viaRoot.status, 0, JSON.stringify(viaRoot.doc));
   });
 
   check('outside a Git repository, searches the current folder only', () => {
@@ -907,7 +1002,20 @@ function secrets() {
   });
 
   check('the configuration files are read (control of the trace)', () => {
-    assert.ok([...opened].some(file => file.endsWith(path.join('.vscode', 'sftp.json'))), 'no sftp.json in the trace');
+    const config = file => file.endsWith(path.join('.vscode', 'sftp.json'));
+    assert.ok([...opened].some(config), 'no sftp.json in the trace of watch.js');
+    if (STRACE) {
+      assert.ok([...openedBySystem].some(config), 'no sftp.json in the trace of strace');
+      // The name with a backslash of "ignore files", decoded.
+      assert.ok([...openedBySystem].some(file => file.endsWith(path.join('ignore', 'back\\slash'))), 'no ignore/back\\slash in the trace of strace');
+    }
+  });
+
+  check('the strace decoder reads the escapes of C', () => {
+    assert.strictEqual(decodeStrace('/a/back\\\\slash'), '/a/back\\slash');
+    assert.strictEqual(decodeStrace('/a/\\"q\\"'), '/a/"q"');
+    assert.strictEqual(decodeStrace('/a/\\303\\251t\\xc3\\xa9'), '/a/\u00e9t\u00e9');
+    assert.strictEqual(decodeStrace('/a/\\n'), '/a/\n');
   });
 }
 

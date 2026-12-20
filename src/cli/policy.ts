@@ -69,7 +69,9 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
     }
   };
   const aliasWalk = options.workspaceAlias ? walk(path.resolve(options.workspaceAlias)) : undefined;
-  const workspaceAllowed: Allowed = { folders: [workspace], paths: aliasWalk ? aliasWalk.paths : [] };
+  // An alias is kept only if it leads to the workspace.
+  const aliasPaths = aliasWalk && aliasWalk.real.exists && aliasWalk.real.path === workspace ? aliasWalk.paths : [];
+  const workspaceAllowed: Allowed = { folders: [workspace], paths: aliasPaths };
   const sshFolderWalk = walk(path.join(home, '.ssh'));
   const sshConfigWalk = walk(path.join(home, '.ssh', 'config'));
   const files = new Map<string, string>();

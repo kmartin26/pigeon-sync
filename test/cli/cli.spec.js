@@ -9,6 +9,7 @@ const { parseCommandLine, wantsJson } = require('../../src/cli/args');
 const { printable, toJson } = require('../../src/cli/text');
 const { realPathOf, isInside, RealPathError } = require('../../src/cli/realPath');
 const { isSupportedNode, internalErrorOutput, run } = require('../../src/cli/run');
+const { createCliPorts } = require('../../src/cli/policy');
 
 // The real home folder, taken before any mock, and the repository, which Jest
 // reads from.
@@ -215,6 +216,19 @@ describe('real paths', () => {
     expect(isInside('/a/b/c', '/a/b')).toBe(true);
     expect(isInside('/a/bc', '/a/b')).toBe(false);
     expect(isInside('/a', '/a/b')).toBe(false);
+  });
+});
+
+describe('policy', () => {
+  test('keeps an alias of the workspace only when it leads to the workspace', () => {
+    const workspace = path.join(base, 'ws');
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.mkdirSync(path.join(base, 'other'));
+    fs.symlinkSync(workspace, path.join(base, 'alias'));
+    const allowed = alias => createCliPorts({ workspace, workspaceAlias: alias, home: path.join(base, 'home'), env: {} }).workspaceAllowed;
+    expect(allowed(path.join(base, 'alias')).paths).toEqual(expect.arrayContaining([path.join(base, 'alias'), workspace]));
+    expect(allowed(path.join(base, 'other')).paths).toEqual([]);
+    expect(allowed(path.join(base, 'missing')).paths).toEqual([]);
   });
 });
 

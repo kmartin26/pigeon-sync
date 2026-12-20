@@ -78,8 +78,25 @@ function hasConfig(folder: string): boolean {
     return false;
   }
   // The real path of .vscode, in the folder: its entry is looked at without
-  // following a link.
-  return entryExists(path.join(vscode.path, path.basename(CONFIG_PATH)));
+  // following a link. Only a missing entry is no configuration: another error
+  // makes the reading fail, rather than the search go on to a parent folder.
+  try {
+    fs.lstatSync(path.join(vscode.path, path.basename(CONFIG_PATH)));
+    return true;
+  } catch (error) {
+    return error.code !== 'ENOENT' && error.code !== 'ENOTDIR';
+  }
+}
+
+// Whether two paths lead to the same folder.
+function sameFolder(one: string, other: string): boolean {
+  try {
+    const first = fs.statSync(one);
+    const second = fs.statSync(other);
+    return first.dev === second.dev && first.ino === second.ino;
+  } catch (error) {
+    return false;
+  }
 }
 
 // The current folder as the user reached it: $PWD, when it names the same
@@ -134,11 +151,17 @@ export function findWorkspace(cwd: string | undefined, explicit: string | undefi
     const folder = folders[index];
     if (hasConfig(folder)) {
       // The same number of parents from the current folder as the user
-      // reached it.
-      let alias = path.resolve(logicalFolder(cwd, pwd));
-      for (let up = 0; up < index; up += 1) {
-        alias = path.dirname(alias);
-      }
+      // reached it. The parent of a link is not the parent of its target:
+      // an alias that does not lead to the workspace is not kept.
+      const up = (start: string) => {
+        let alias = path.resolve(start);
+        for (let count = 0; count < index; count += 1) {
+          alias = path.dirname(alias);
+        }
+        return alias;
+      };
+      const logical = up(logicalFolder(cwd, pwd));
+      const alias = logical === up(cwd) || sameFolder(logical, folder) ? logical : up(cwd);
       return { folder, alias, configFile: path.join(folder, CONFIG_PATH) };
     }
   }
