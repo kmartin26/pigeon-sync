@@ -142,7 +142,7 @@ sftp.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 10.0.0.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 ```
 
-- Add a key with the command line interface (`pigeon trust`, which checks the fingerprint that you give), or by hand, after you check the fingerprint from another channel. On macOS and Linux, the folder must have the mode 700 and the file 600, the folders above them must not be writable by other users, and the symbolic links on the way must belong to you or to root; a store that cannot be read or holds an invalid line refuses every connection.
+- Add a key with the command line interface (`pigeon trust`, which checks the fingerprint that you give), or by hand, after you check the fingerprint from another channel. On macOS and Linux, the folder must have the mode 700 and the file 600, the folders above them must not be writable by other users, and the symbolic links on the way must belong to you or to root; on macOS, no access control list may let another user or a group change the file or these folders; a store that cannot be read or holds an invalid line refuses every connection.
 - A server is named as the configuration names it: the `host` (or the `HostName` of the SSH config), lowercase, with its port. In a `hop`, the server is named by the `host` and `port` that the previous server forwards to. The name is not resolved, and its address is not compared.
 - The store keeps one key per server and key type. When the server presents a key of a type that is not trusted, the message lists the trusted types: restrict `algorithms.serverHostKey` to one of them, or trust the presented key.
 - `~/.ssh/known_hosts` is not read. **SFTP: Open SSH in Terminal** runs `ssh`, which uses its own `known_hosts` and does not depend on this setting.

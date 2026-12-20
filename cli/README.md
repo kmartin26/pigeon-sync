@@ -136,7 +136,11 @@ With `--json`, the document has `target` (`entry`, `name`, `profile`,
   the folders that hold a symbolic link on the way and the folders of its
   target, must belong to you or to root and must not be writable by other users (a folder of root with the
   sticky bit, such as `/tmp`, is accepted), as `sshd` requires for its own
-  files. Each symbolic link on the way must also belong to you or to root. This is checked even when the store does not exist yet, before any
+  files. Each symbolic link on the way must also belong to you or to root. On
+  macOS, the access control lists of the file and of these folders are
+  checked too (with `/bin/ls -lde`, the only program that the command
+  starts, and only to read the trust store): an entry that lets another user
+  or a group change them, or what a folder creates, is refused. This is checked even when the store does not exist yet, before any
   connection. Missing folders are created with the mode 700, and the store is
   then used at its real path. Otherwise the
   store cannot be used (`TRUST_STORE_INVALID`, exit code 3), and nothing

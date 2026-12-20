@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
+import { aclRefusal } from './acl';
 import { KnownHosts, KnownHostsError, formatKnownHosts, parseKnownHosts } from './knownHosts';
 
 // The trust store: the host keys that the user trusts, in a file of the user's
@@ -63,7 +64,16 @@ function lstatOrNull(file: string): fs.Stats | null {
   }
 }
 
-function checkOwnerAndMode(file: string, stats: fs.Stats, what: string, mode: string) {
+// macOS: an entry of the access control list of `target` that lets another
+// user change it (see acl.ts).
+function checkAcl(file: string, target: string, what: string) {
+  const refusal = aclRefusal(target);
+  if (refusal !== null) {
+    throw invalid(file, `${what}: ${refusal}`);
+  }
+}
+
+function checkOwnerAndMode(file: string, target: string, stats: fs.Stats, what: string, mode: string) {
   if (!POSIX) {
     return;
   }
@@ -73,6 +83,7 @@ function checkOwnerAndMode(file: string, stats: fs.Stats, what: string, mode: st
   if ((stats.mode & 0o077) !== 0) {
     throw invalid(file, `other users have access to the ${what} (its mode must be ${mode})`);
   }
+  checkAcl(file, target, `the ${what}`);
 }
 
 // A folder above the folder of the store, as sshd checks them (StrictModes):
@@ -87,6 +98,7 @@ function checkAbove(file: string, folder: string, stats: { uid: number; mode: nu
   if (!owner || (writable && !sticky)) {
     throw invalid(file, `the folder ${folder} can be changed by other users`);
   }
+  checkAcl(file, folder, `the folder ${folder}`);
 }
 
 const MAX_LINKS = 40;
@@ -171,24 +183,24 @@ function resolveStore(file: string): Resolved {
   };
 }
 
-function checkFolder(file: string, stats: fs.Stats) {
+function checkFolder(file: string, folder: string, stats: fs.Stats) {
   if (stats.isSymbolicLink()) {
     throw invalid(file, 'its folder is a symbolic link');
   }
   if (!stats.isDirectory()) {
     throw invalid(file, 'its folder is not a folder');
   }
-  checkOwnerAndMode(file, stats, 'folder', '700');
+  checkOwnerAndMode(file, folder, stats, 'folder', '700');
 }
 
-function checkFile(file: string, stats: fs.Stats) {
+function checkFile(file: string, real: string, stats: fs.Stats) {
   if (stats.isSymbolicLink()) {
     throw invalid(file, 'it is a symbolic link');
   }
   if (!stats.isFile()) {
     throw invalid(file, 'it is not a regular file');
   }
-  checkOwnerAndMode(file, stats, 'file', '600');
+  checkOwnerAndMode(file, real, stats, 'file', '600');
   if (stats.size > MAX_SIZE) {
     throw invalid(file, 'it is larger than 1 MiB');
   }
@@ -273,12 +285,12 @@ function readStoreOnce(file: string, locate: () => string | null): KnownHosts {
     if (folderStats === null) {
       return parseKnownHosts('');
     }
-    checkFolder(file, folderStats);
+    checkFolder(file, path.dirname(real), folderStats);
     const stats = lstatOrNull(real);
     if (stats === null) {
       return parseKnownHosts('');
     }
-    checkFile(file, stats);
+    checkFile(file, real, stats);
     return parseKnownHosts(readContent(real, stats));
   } catch (error) {
     if (error instanceof TrustStoreError || error instanceof StoreReplaced) {
@@ -339,10 +351,10 @@ function ensureFolder(file: string): string {
   if (created && POSIX && !stats.isSymbolicLink() && stats.isDirectory()) {
     // The umask may have removed bits of the owner.
     fs.chmodSync(folder, 0o700);
-    checkFolder(file, fs.lstatSync(folder));
+    checkFolder(file, folder, fs.lstatSync(folder));
     return real;
   }
-  checkFolder(file, stats);
+  checkFolder(file, folder, stats);
   return real;
 }
 

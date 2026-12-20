@@ -5,7 +5,9 @@
 // - every call of a function that opens a network connection, resolves a name
 //   or starts a process; the call fails, except a connection to an address of
 //   PIGEON_WATCH_ALLOW (`host:port`, separated by commas), which is recorded
-//   and made;
+//   and made, and, on macOS, `/bin/ls -lde -- <absolute path>` by
+//   execFileSync (the check of the access control lists of the trust store),
+//   which is recorded and run;
 // - the loading of ssh2, seen by its first call of crypto.getCiphers;
 // - every call of a function of `fs` that takes a path (open, read, stat,
 //   real path, link, access), with the path;
@@ -138,9 +140,31 @@ blockDns(dns.promises.Resolver.prototype, 'dns.promises.Resolver');
   block(https, name, `https.${name}`);
 });
 block(dgram, 'createSocket', 'dgram.createSocket');
+const execFileSync = childProcess.execFileSync;
 ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'].forEach(name => {
   block(childProcess, name, `child_process.${name}`);
 });
+// The only process allowed: the list of the access control list of a path, on
+// macOS. The qualification checks which paths.
+const listAcl = function listAcl(file, args, options) {
+  if (
+    process.platform === 'darwin' &&
+    file === '/bin/ls' &&
+    Array.isArray(args) &&
+    args.length === 3 &&
+    args[0] === '-lde' &&
+    args[1] === '--' &&
+    typeof args[2] === 'string' &&
+    args[2].startsWith('/')
+  ) {
+    record({ kind: 'process', file, args });
+    return execFileSync.call(this, file, args, options);
+  }
+  record({ kind: 'blocked', name: 'child_process.execFileSync' });
+  throw new Error('child_process.execFileSync is blocked by the qualification');
+};
+listAcl.blockedByQualification = true;
+childProcess.execFileSync = listAcl;
 
 // The functions of `fs` that take a path as their first argument.
 const PATH_FUNCTIONS = [

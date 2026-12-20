@@ -83,6 +83,9 @@ const STORE_FOLDER =
     ? path.join(HOME, 'Library', 'Application Support', 'pigeon-sync')
     : path.join(HOME, '.config', 'pigeon-sync');
 const STORE = path.join(STORE_FOLDER, 'known_hosts');
+// The trust store at its real path (BASE may be reached through a link, as
+// /var -> /private/var on macOS).
+const REAL_STORE = path.join(fs.realpathSync.native(BASE), path.relative(BASE, STORE));
 
 const outputs = [];
 const failures = [];
@@ -431,6 +434,19 @@ function checkEveryRun(result) {
   if (!isTrust) {
     assert.deepStrictEqual(result.watch.filter(entry => entry.kind === 'ssh2'), [], `${context}: ssh2 loaded`);
   }
+  // The only process: on macOS, `/bin/ls -lde --` for the access control list
+  // of the trust store, of its folder or of a folder above it, and only for
+  // pigeon trust, the only command that reads the store.
+  result.watch
+    .filter(entry => entry.kind === 'process')
+    .forEach(entry => {
+      const target = entry.args[2];
+      assert.ok(isTrust && process.platform === 'darwin', `${context}: process ${entry.file} ${entry.args.join(' ')}`);
+      assert.ok(
+        target === REAL_STORE || REAL_STORE.startsWith(target === '/' ? '/' : `${target}/`),
+        `${context}: access control list of ${target}`
+      );
+    });
   // Each attempt counts: two connections to the same server are two.
   const connections = result.watch.filter(entry => entry.kind === 'connect').map(entry => entry.address);
   const mayConnect = isTrust && !result.argv.includes('--key') && !result.argv.some(arg => arg.startsWith('--key=')) && !result.argv.includes('--remove');
@@ -1271,6 +1287,13 @@ function trustOffline() {
     assert.strictEqual(fs.statSync(STORE).mode & 0o777, 0o600);
     assert.strictEqual(fs.statSync(STORE_FOLDER).mode & 0o777, 0o700);
     assert.deepStrictEqual(fs.readdirSync(STORE_FOLDER), ['known_hosts']);
+    if (process.platform === 'darwin') {
+      // The access control lists of the folder of the store and of the
+      // folders above it are checked.
+      const listed = added.watch.filter(entry => entry.kind === 'process').map(entry => entry.args[2]);
+      assert.ok(listed.includes(path.dirname(REAL_STORE)), `access control lists checked: ${listed.join(', ')}`);
+      assert.ok(listed.includes('/'), `access control lists checked: ${listed.join(', ')}`);
+    }
     assert.strictEqual(trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line]).doc.status, 'already-trusted');
   });
 
@@ -1355,6 +1378,14 @@ function trustOffline() {
       },
       () => makeStore(valid, { fileMode: 0o000 }),
     ];
+    if (process.platform === 'darwin') {
+      // A store in 600 that other users can still change, through its access
+      // control list.
+      cases.push(() => {
+        makeStore(valid);
+        spawnSync('/bin/chmod', ['+a', 'everyone allow write', STORE]);
+      });
+    }
     cases.forEach((prepare, index) => {
       prepare();
       const before = fs.existsSync(STORE) ? fs.lstatSync(STORE).mtimeMs : null;

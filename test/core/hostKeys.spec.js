@@ -22,6 +22,8 @@ const {
   TrustStoreError,
   createStoreVerifier,
 } = require('../../src/core/hostKeys');
+const { parseAclEntries, entryForOthers } = require('../../src/core/hostKeys/acl');
+const childProcess = require('child_process');
 
 // Keys are generated at test time, so no key is committed.
 function publicKey(type, bits) {
@@ -461,6 +463,98 @@ describe('reading the store', () => {
     replaced = 1;
     refusal(/changed while it was read/);
     expect(replaced).toBe(3);
+  });
+
+  // macOS: the access control lists, which the mode does not show.
+  const onMac = process.platform === 'darwin' ? test : test.skip;
+  const me = os.userInfo().username;
+  const addAce = (target, ace) => execFileSync('/bin/chmod', ['+a', ace, target]);
+
+  onMac('an access control list that lets other users change the file: refused', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    addAce(file, 'everyone allow write');
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    refusal(/the file: its access control list lets group:everyone change it/);
+  });
+
+  onMac('an access control list that lets other users add a file to the folder: refused', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    addAce(folder, 'staff allow add_file');
+    refusal(/the folder: its access control list lets group:staff change it/);
+  });
+
+  onMac('a folder above whose access control list lets other users change it, or what it creates: refused, nothing created', () => {
+    const config = path.dirname(folder);
+    fs.mkdirSync(config, { mode: 0o700 });
+    // Applies only to what the folder creates (only_inherit).
+    addAce(config, 'everyone allow writeattr,directory_inherit,only_inherit');
+    expect(() => readTrustStore(file)).toThrow(`the folder ${config}: its access control list lets group:everyone change it`);
+    expect(() => updateTrustStore(file, store => ({ store: withKeyAdded(store, 'example.com', parseHostKeyText(ed25519.line)), result: 'added' }))).toThrow(
+      `the folder ${config}: its access control list lets group:everyone change it`
+    );
+    expect(fs.readdirSync(config)).toEqual([]);
+  });
+
+  onMac('an entry that denies, or that allows the user: accepted', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    addAce(folder, 'everyone deny delete');
+    addAce(file, `user:${me} allow write`);
+    try {
+      expect(readTrustStore(file).lines).toHaveLength(1);
+    } finally {
+      // The deny entry would keep the folder from being removed.
+      execFileSync('/bin/chmod', ['-N', folder]);
+    }
+  });
+
+  test('macOS: an access control list that cannot be read is a refusal; other systems start no process', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const ls = jest.spyOn(childProcess, 'execFileSync');
+    try {
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      ls.mockImplementation(() => {
+        throw new Error('ls failed');
+      });
+      refusal(/its access control list cannot be read/);
+      ls.mockImplementation(() => 'drwx------  2 me  staff  64 Dec 20 19:25 x\n 0: something unexpected\n');
+      refusal(/its access control list cannot be read/);
+      expect(ls).toHaveBeenCalledWith('/bin/ls', ['-lde', '--', '/'], expect.objectContaining({ env: { LC_ALL: 'C' } }));
+      ls.mockClear();
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      expect(readTrustStore(file).lines).toHaveLength(1);
+      expect(ls).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  test('the entries of an access control list', () => {
+    const output = [
+      '-rw-------+ 1 me  staff  0 Dec 20 19:23 /tmp/f',
+      ' 0: group:everyone deny delete',
+      ' 1: user:me inherited allow read,write,append',
+      ' 2: group:staff allow read,readattr',
+      ' 3: group:admin allow list,add_file,file_inherit,only_inherit',
+      '',
+    ].join('\n');
+    const entries = parseAclEntries(output);
+    expect(entries).toEqual([
+      { principal: 'group:everyone', allow: false, rights: ['delete'] },
+      { principal: 'user:me', allow: true, rights: ['read', 'write', 'append'] },
+      { principal: 'group:staff', allow: true, rights: ['read', 'readattr'] },
+      { principal: 'group:admin', allow: true, rights: ['list', 'add_file', 'file_inherit', 'only_inherit'] },
+    ]);
+    // Read rights for others, deny entries, the user and root: accepted.
+    expect(entryForOthers(entries.slice(0, 3), 'me')).toBeUndefined();
+    expect(entryForOthers([{ principal: 'user:root', allow: true, rights: ['write'] }], 'me')).toBeUndefined();
+    // A right to change, even only for what a folder creates: refused.
+    expect(entryForOthers(entries, 'me')).toEqual(entries[3]);
+    expect(entryForOthers(entries.slice(1, 2), 'someone')).toEqual(entries[1]);
+    // No ACL: the line of the file only.
+    expect(parseAclEntries('-rw-------  1 me  staff  0 Dec 20 19:23 /tmp/f\n')).toEqual([]);
+    expect(() => parseAclEntries('')).toThrow();
+    expect(() => parseAclEntries('-rw------- f\nnot an entry\n')).toThrow();
   });
 
   test('a loop of symbolic links: refused', () => {
