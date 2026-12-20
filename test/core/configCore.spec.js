@@ -426,11 +426,37 @@ describe('destination identity', () => {
     ]);
     expect(destinationIdentity(asList).chain).toEqual([
       { host: 'server.example.test', port: 2200, username: 'user' },
-      { host: 'a.example.test', port: '2222', username: null },
+      // A port written as a string of digits is the same port.
+      { host: 'a.example.test', port: 2222, username: null },
       // ssh2 connects to localhost without a host.
       { host: 'localhost', port: 22, username: null },
       { host: 'c.example.test', port: 2022, username: 'c-user' },
     ]);
+  });
+
+  test('gives the same identity to the forms of a port, and refuses the ambiguous ones', async () => {
+    const identity = async raw => destinationIdentity(resolve(await load({ ...BASE, ...raw }), createPorts()));
+    const hop = port => ({ hop: { host: 'target.example.test', username: 'deploy', port } });
+
+    expect(await identity(hop('2222'))).toEqual(await identity(hop(2222)));
+    expect((await identity(hop('02222'))).chain[1].port).toBe(2222);
+    expect((await identity(hop(65535))).chain[1].port).toBe(65535);
+    // A hop of the middle of a chain is opened from this machine: 0 is 22 there,
+    // as in ssh2.
+    expect((await identity({ hop: [{ host: 'a.example.test', port: 0 }, {}] })).chain[1].port).toBe(22);
+    // The root entry: the number 0 is the default port, as for ssh2.
+    expect((await identity({ port: 0 })).chain[0].port).toBe(22);
+
+    // A forwarded hop sends its port as it is; strings that the clients would
+    // convert in their own ways are refused.
+    for (const value of [0, '0', -1, 65536, 22.5, '', ' 2222', '2222 ', '0x8AE', '1e3', '2222.0', '+22', '123456', NaN]) {
+      await expect(identity(hop(value))).rejects.toThrow(new Error('Connection 2 of the config has an invalid "port".'));
+    }
+    const middle = port => ({ hop: [{ host: 'a.example.test', port }, {}] });
+    expect((await identity(middle('2022'))).chain[1].port).toBe(2022);
+    for (const value of ['', 'abc', -22, 70000]) {
+      await expect(identity(middle(value))).rejects.toThrow(new Error('Connection 2 of the config has an invalid "port".'));
+    }
   });
 
   test('names the server that ssh2 reaches', async () => {

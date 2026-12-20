@@ -41,3 +41,35 @@ jobs:
 
       - name: Audit production dependencies
         run: npm audit --omit=dev
+
+  cli:
+    name: Command line interface
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build the command line interface
+        run: npx webpack --mode production --config webpack.cli.config.js
+
+      - name: Qualify the built command
+        run: node test/cli/qualification.js
+
+      - name: Install strace
+        run: sudo apt-get update && sudo apt-get install -y strace
+
+      - name: Qualify the built command under strace
+        run: node test/cli/qualification.js --strace
+
+      - name: Pack, install and qualify the package
+        run: node scripts/pack-cli.js --install-check

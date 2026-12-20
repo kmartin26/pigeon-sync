@@ -60,6 +60,7 @@ the Node.js runtime bundled with the minimum supported VS Code version;
 | Protocol clients, filesystems, and scheduling | `src/core/` |
 | Transfer and synchronization behavior | `src/fileHandlers/` |
 | Remote Explorer and editor integration | `src/modules/remoteExplorer/`, `src/host.ts`, `src/ui/` |
+| Command line interface | `src/cli/`, `cli/`, `webpack.cli.config.js` |
 | Automated tests and mocks | `test/`, `src/**/__tests__/`, `__mocks__/` |
 | User documentation | `README.md`, `FAQ.md`, `docs/` |
 
@@ -203,6 +204,31 @@ The check is static, with these limits:
   followed when a file imports them, but are not checked on their own.
 - `require()` and `import()` are followed only with a literal argument.
   `require.context` and JSON files are not followed.
+
+### Build and check the command line interface
+
+The command line interface is a separate package, with its own manifest and
+version in [cli/package.json](cli/package.json). It reuses `src/core/` and must
+not depend on `vscode`. Its webpack build bundles it, with its dependencies, in
+`dist/cli.js`; that file is not part of the VSIX.
+
+```sh
+npx webpack --mode production --config webpack.cli.config.js
+node test/cli/qualification.js
+node scripts/pack-cli.js --install-check
+```
+
+`test/cli/qualification.js` runs the built command as a black box, in
+temporary folders with a temporary `HOME`, and checks its outputs, exit codes,
+file accesses and the absence of network and process calls. On Linux, add
+`--strace` to also check the files opened by each process. `--bin <file>` tests
+another build, such as an installed `pigeon`.
+
+`scripts/pack-cli.js` packs the command with `npm pack` from a staging folder,
+checks the files of the archive, and with `--install-check` installs it offline
+in a temporary folder and runs the qualification on the installed binary. Add
+`--out <folder>` to keep the archive. It never publishes the package. The unit
+tests of the command, in `test/cli/`, run with `npm test`.
 
 ### Run the extension manually
 

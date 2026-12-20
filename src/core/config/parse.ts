@@ -55,6 +55,13 @@ function mergedDefault(config) {
   };
 }
 
+// The values of an entry of sftp.json once the defaults are applied, as
+// readConfigsFromFile gives them. For a program that reads the file itself and
+// checks the shape of each entry first.
+export function withConfigDefaults(config: object): any {
+  return mergedDefault(config);
+}
+
 export function getConfigPath(basePath) {
   return path.join(basePath, CONFIG_PATH);
 }
