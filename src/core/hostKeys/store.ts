@@ -99,16 +99,24 @@ function checkLinkOwner(file: string, link: string, stats: fs.Stats) {
 }
 
 // The store at its real path, once each folder that leads to its folder is
-// checked, whether the store exists or not. The path is resolved one component
+// checked, whether the store exists or not. `missing` lists the folders that
+// do not exist yet, from the first one: they are below `parent`, the last
+// folder checked, and were never checked themselves. The path is resolved one component
 // at a time from the root, as the system does: each folder traversed is
 // checked, including the folders that hold a symbolic link on the way and the
 // folders of its target. Every later operation uses the real path, so that a
 // link that changes afterwards does not move them, and no other user can
 // replace a folder between its check and its use. Node.js has no openat(): the
 // checked folders cannot be held open.
-function realStore(file: string): string {
+interface Resolved {
+  real: string;
+  parent: string;
+  missing: string[];
+}
+
+function resolveStore(file: string): Resolved {
   if (!POSIX) {
-    return file;
+    return { real: file, parent: path.dirname(path.dirname(file)), missing: [] };
   }
   const config = path.resolve(path.dirname(path.dirname(file)));
   let pending = config.split('/');
@@ -156,7 +164,11 @@ function realStore(file: string): string {
     checkAbove(file, next, stats);
     current = next;
   }
-  return path.join(current, ...missing, path.basename(path.dirname(file)), path.basename(file));
+  return {
+    real: path.join(current, ...missing, path.basename(path.dirname(file)), path.basename(file)),
+    parent: current,
+    missing,
+  };
 }
 
 function checkFolder(file: string, stats: fs.Stats) {
@@ -187,7 +199,7 @@ function readContent(file: string, expected: fs.Stats): string {
   try {
     const stats = fs.fstatSync(fd);
     if (!stats.isFile() || stats.dev !== expected.dev || stats.ino !== expected.ino) {
-      throw invalid(file, 'it changed while it was read');
+      throw new StoreReplaced();
     }
     const buffer = Buffer.alloc(MAX_SIZE + 1);
     let length = 0;
@@ -216,14 +228,47 @@ function readContent(file: string, expected: fs.Stats): string {
 // that lets other users in, another owner, an error of the file system, or a
 // line that is not a plain server name with a supported key.
 export function readTrustStore(file: string): KnownHosts {
-  return readStoreAt(file, () => realStore(file));
+  // A folder that is missing above the store means an empty store: the
+  // resolution stops there, and nothing below it is examined, even if it
+  // appears meanwhile.
+  return readStoreAt(file, () => {
+    const resolved = resolveStore(file);
+    return resolved.missing.length > 0 ? null : resolved.real;
+  });
 }
 
-// Reads the store at the real path that `locate` gives; the messages name the
-// store as the caller named it.
-function readStoreAt(file: string, locate: () => string): KnownHosts {
+// Signals that the store was replaced between its lstat and its open, as the
+// rename of a change made at the same time does.
+class StoreReplaced extends Error {}
+
+// Reads the store at the real path that `locate` gives, or an empty store when
+// it gives null; the messages name the store as the caller named it. A store
+// replaced while it is read (the rename of a change) is read again once, with
+// the same checks.
+function readStoreAt(file: string, locate: () => string | null): KnownHosts {
+  try {
+    return readStoreOnce(file, locate);
+  } catch (error) {
+    if (!(error instanceof StoreReplaced)) {
+      throw error;
+    }
+  }
+  try {
+    return readStoreOnce(file, locate);
+  } catch (error) {
+    if (error instanceof StoreReplaced) {
+      throw invalid(file, 'it changed while it was read');
+    }
+    throw error;
+  }
+}
+
+function readStoreOnce(file: string, locate: () => string | null): KnownHosts {
   try {
     const real = locate();
+    if (real === null) {
+      return parseKnownHosts('');
+    }
     const folderStats = lstatOrNull(path.dirname(real));
     if (folderStats === null) {
       return parseKnownHosts('');
@@ -236,7 +281,7 @@ function readStoreAt(file: string, locate: () => string): KnownHosts {
     checkFile(file, stats);
     return parseKnownHosts(readContent(real, stats));
   } catch (error) {
-    if (error instanceof TrustStoreError) {
+    if (error instanceof TrustStoreError || error instanceof StoreReplaced) {
       throw error;
     }
     if (error instanceof KnownHostsError) {
@@ -251,16 +296,30 @@ function readStoreAt(file: string, locate: () => string): KnownHosts {
 // the store. Only a folder created here gets its mode set; an existing folder
 // is checked, never changed.
 function ensureFolder(file: string): string {
-  // The folders above are checked before any of them is created, and again
-  // once they all exist.
-  const planned = realStore(file);
-  // The XDG specification asks for 0700 on a configuration folder that is
-  // created.
-  fs.mkdirSync(path.dirname(path.dirname(planned)), { recursive: true, mode: 0o700 });
-  const real = realStore(planned);
-  if (real !== planned) {
-    throw invalid(file, 'its folder moved while it was created');
+  // The missing folders above are created one at a time, each in a folder
+  // just checked, and the path is resolved again after each one: a folder
+  // that appears meanwhile is checked before anything is created below it.
+  if (!POSIX) {
+    fs.mkdirSync(path.dirname(path.dirname(file)), { recursive: true });
   }
+  let resolved = resolveStore(file);
+  const limit = resolved.missing.length + MAX_LINKS;
+  for (let created = 0; resolved.missing.length > 0; created += 1) {
+    if (created >= limit) {
+      throw invalid(file, 'its folder moved while it was created');
+    }
+    try {
+      // The XDG specification asks for 0700 on a configuration folder that
+      // is created.
+      fs.mkdirSync(path.join(resolved.parent, resolved.missing[0]), { mode: 0o700 });
+    } catch (error) {
+      if (!error || error.code !== 'EEXIST') {
+        throw error;
+      }
+    }
+    resolved = resolveStore(file);
+  }
+  const real = resolved.real;
   const folder = path.dirname(real);
   let created = false;
   if (lstatOrNull(folder) === null) {

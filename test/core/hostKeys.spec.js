@@ -392,6 +392,77 @@ describe('reading the store', () => {
     expect(readTrustStore(throughLink).lines).toHaveLength(1);
   });
 
+  // Runs `create` when the folder `target` is first looked up, then reports
+  // it missing: as if it appeared just after the lookup.
+  function appearsAfterLookup(target, create) {
+    const lstat = fs.lstatSync;
+    let done = false;
+    jest.spyOn(fs, 'lstatSync').mockImplementation((name, options) => {
+      if (name === target && !done) {
+        done = true;
+        create();
+        throw Object.assign(new Error(`ENOENT: ${name}`), { code: 'ENOENT' });
+      }
+      return lstat(name, options);
+    });
+  }
+
+  test('a folder above the store that appears after its lookup: the store is empty, nothing below it is read', () => {
+    const config = path.dirname(folder);
+    appearsAfterLookup(config, () => {
+      // A folder that other users can change, with a valid store below it.
+      fs.mkdirSync(config, { mode: 0o777 });
+      fs.chmodSync(config, 0o777);
+      writeStore(`example.com ${ed25519.line}\n`);
+    });
+    expect(readTrustStore(file).lines).toEqual([]);
+    jest.restoreAllMocks();
+    refusal(/can be changed by other users/);
+  });
+
+  test('a folder above the store that appears while the folders are created: checked before anything is created below it', () => {
+    const open = path.join(base, 'open');
+    const above = path.join(base, 'a');
+    const deep = path.join(above, 'b', 'pigeon-sync', 'known_hosts');
+    appearsAfterLookup(above, () => {
+      // A link of the user to a folder that other users can change.
+      fs.mkdirSync(open, { mode: 0o777 });
+      fs.chmodSync(open, 0o777);
+      fs.symlinkSync(open, above);
+    });
+    expect(() => updateTrustStore(deep, store => ({ store: withKeyAdded(store, 'example.com', parseHostKeyText(ed25519.line)), result: 'added' }))).toThrow(`the folder ${open} can be changed by other users`);
+    expect(fs.readdirSync(open)).toEqual([]);
+  });
+
+  test('a store replaced while it is read (a change made at the same time): read again once', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    const openSync = fs.openSync;
+    let replaced = 0;
+    const replace = () => {
+      replaced += 1;
+      const temporary = `${file}.${replaced}.tmp`;
+      fs.writeFileSync(temporary, `example.com ${ed25519.line}\nother${replaced}.example.com ${rsa.line}\n`, { mode: 0o600 });
+      fs.renameSync(temporary, file);
+    };
+    let always = false;
+    jest.spyOn(fs, 'openSync').mockImplementation((name, ...rest) => {
+      if (name === file && (always || replaced === 0)) {
+        replace();
+      }
+      return openSync(name, ...rest);
+    });
+    // Replaced once: the store is read again, and the new content is used.
+    const store = readTrustStore(file);
+    expect(replaced).toBe(1);
+    expect(keysOf(store, 'example.com')).toHaveLength(1);
+    expect(keysOf(store, 'other1.example.com')).toHaveLength(1);
+    // Replaced at each read: refused after the second read.
+    always = true;
+    replaced = 1;
+    refusal(/changed while it was read/);
+    expect(replaced).toBe(3);
+  });
+
   test('a loop of symbolic links: refused', () => {
     fs.mkdirSync(base, { recursive: true });
     fs.symlinkSync(path.join(base, 'loop-b'), path.join(base, 'loop-a'));
