@@ -126,6 +126,8 @@ async function sliceOf<T>(containers: string[], action: (settle: () => Promise<v
 }
 
 const AUTHENTICATION = [5, 50];
+// The lines of the ssh2 trace for a service or an authentication request sent.
+const SENT_AUTHENTICATION = /^Outbound: Sending (SERVICE_REQUEST|USERAUTH_REQUEST)/;
 const authenticated = (session: Session) => AUTHENTICATION.some(type => session.packets.includes(type));
 
 // A connection that ended after the key exchange, without any service request
@@ -261,11 +263,20 @@ describe('one SSH connection', () => {
       await waitForSftp();
       const regenerated = serverKey(SFTP.container);
       expect(regenerated).not.toEqual(trusted);
-      const { result, sessions } = await withControl([SFTP.container], () => connect(direct(), file), SFTP.port, regenerated);
+      // The trace of ssh2 on the client side, with the messages it sends.
+      const trace: string[] = [];
+      const { result, sessions } = await withControl(
+        [SFTP.container],
+        () => connect({ ...direct(), debug: (line: string) => trace.push(line) }, file),
+        SFTP.port,
+        regenerated
+      );
       expect(result.error).toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED });
       expect(result.error.message).toContain('has changed');
       expect(result.error.message).toContain(serverFingerprint(SFTP.container));
       expectRefusedThenControl(sessions[0]);
+      expect(trace).toContain('Host denied (verification failed)');
+      expect(trace.filter(line => SENT_AUTHENTICATION.test(line))).toEqual([]);
     } finally {
       execFileSync('docker', [
         'exec', SFTP.container, 'sh', '-c',
@@ -274,13 +285,18 @@ describe('one SSH connection', () => {
       await waitForSftp();
     }
     expect(serverKey(SFTP.container)).toEqual(trusted);
+    // The control of the client trace: the same connection with the restored
+    // key sends the requests that the refused one did not.
+    const trace: string[] = [];
     const { result, sessions } = await sliceOf([SFTP.container], async () => {
-      const outcome = await connect(direct(), file);
+      const outcome = await connect({ ...direct(), debug: (line: string) => trace.push(line) }, file);
       outcome.client.end();
       return outcome;
     });
     expect(result.error).toBeUndefined();
     expect(authenticated(sessions[0][0])).toBe(true);
+    expect(trace).not.toContain('Host denied (verification failed)');
+    expect(trace.filter(line => SENT_AUTHENTICATION.test(line)).length).toBeGreaterThanOrEqual(2);
   });
 });
 

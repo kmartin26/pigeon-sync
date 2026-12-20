@@ -163,11 +163,21 @@ describe('SSHClient host key verification', () => {
       code: ErrorCode.HOST_KEY_REFUSED,
       message: 'The host key of b.internal:2201 has changed.',
     });
-    // No connection after the refused one. The client of the hop ends; the
-    // client of the chain rejects (remoteFs then closes it), as for any error
-    // of a hop.
+    // No connection after the refused one, and the client of the chain ends
+    // with the refusal.
     expect(connects).toHaveLength(2);
-    expect(ended).toHaveLength(0);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED, message: 'The host key of b.internal:2201 has changed.' });
+  });
+
+  test('a refused first server of a chain of two: the chain ends with the refusal, the second is never reached', async () => {
+    const verifier = recordingVerifier(() => ({ trusted: false, code: 'HOST_KEY_UNKNOWN', message: 'unknown bastion' }));
+    const { promise, ended } = connect({ host: 'bastion.example.com', ...auth, hop: { host: '10.0.0.5', ...auth } }, verifier);
+    await expect(promise).rejects.toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED, message: 'unknown bastion' });
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED, message: 'unknown bastion' });
+    expect(connects).toHaveLength(1);
+    expect(forwards).toEqual([]);
   });
 
   test('a refused key of the server of the files', async () => {

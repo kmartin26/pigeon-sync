@@ -319,11 +319,12 @@ describe('reading the store', () => {
     fs.chmodSync(config, 0o755);
     expect(readTrustStore(file).lines).toHaveLength(1);
     // A folder above it, owned by another user.
+    const as = (target, stats) =>
+      target === base ? Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { uid: process.getuid() + 1 }) : stats;
     const stat = fs.statSync;
-    jest.spyOn(fs, 'statSync').mockImplementation((target, options) => {
-      const stats = stat(target, options);
-      return { mode: stats.mode, uid: target === base ? process.getuid() + 1 : stats.uid };
-    });
+    const lstat = fs.lstatSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((target, options) => as(target, stat(target, options)));
+    jest.spyOn(fs, 'lstatSync').mockImplementation((target, options) => as(target, lstat(target, options)));
     refusal(new RegExp(`the folder ${base} can be changed by other users`));
   });
 
@@ -334,6 +335,45 @@ describe('reading the store', () => {
     refusal(new RegExp(`the folder ${config} can be changed by other users`));
     fs.chmodSync(config, 0o755);
     expect(readTrustStore(file).lines).toEqual([]);
+  });
+
+  test('two links in a row: the folder that holds the second one is checked', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    // safe/first -> shared/second -> config; shared is on neither the path as
+    // named nor the real path.
+    const safe = path.join(base, 'safe');
+    const shared = path.join(base, 'shared2');
+    fs.mkdirSync(safe);
+    fs.mkdirSync(shared);
+    fs.symlinkSync(path.join(base, 'config'), path.join(shared, 'second'));
+    fs.symlinkSync(path.join(shared, 'second'), path.join(safe, 'first'));
+    const throughLinks = path.join(safe, 'first', 'pigeon-sync', 'known_hosts');
+    expect(readTrustStore(throughLinks).lines).toHaveLength(1);
+    fs.chmodSync(shared, 0o777);
+    try {
+      let caught;
+      try {
+        readTrustStore(throughLinks);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(TrustStoreError);
+      expect(caught.message).toContain(`the folder ${shared} can be changed by other users`);
+      // A relative link resolves from the folder that holds it.
+      fs.unlinkSync(path.join(safe, 'first'));
+      fs.symlinkSync('../shared2/second', path.join(safe, 'first'));
+      expect(() => readTrustStore(throughLinks)).toThrow(`the folder ${shared} can be changed by other users`);
+    } finally {
+      fs.chmodSync(shared, 0o755);
+    }
+    expect(readTrustStore(throughLinks).lines).toHaveLength(1);
+  });
+
+  test('a loop of symbolic links: refused', () => {
+    fs.mkdirSync(base, { recursive: true });
+    fs.symlinkSync(path.join(base, 'loop-b'), path.join(base, 'loop-a'));
+    fs.symlinkSync(path.join(base, 'loop-a'), path.join(base, 'loop-b'));
+    expect(() => readTrustStore(path.join(base, 'loop-a', 'pigeon-sync', 'known_hosts'))).toThrow(/too many symbolic links/);
   });
 
   test('a link to a safe folder, placed in a folder that other users can change: refused', () => {

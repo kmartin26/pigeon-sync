@@ -164,7 +164,15 @@ export default class SSHClient extends RemoteClient {
         const { limitOpenFilesOnRemote, ...hopOption } = curOpt;
         const client = new SSHClient(hopOption);
         this.hoppingClients.push(client);
-        await client.connect({ ...hopOption, sock }, config);
+        try {
+          await client.connect({ ...hopOption, sock }, config);
+        } catch (error) {
+          // A refused host key ends the whole chain with the refusal.
+          if (error instanceof CustomError && (error.code as unknown) === ErrorCode.HOST_KEY_REFUSED) {
+            this.end(error);
+          }
+          throw error;
+        }
         // Without this hop, the next ones cannot be reached.
         client.onDisconnected(() => this.end());
         if (client._isEnded) {

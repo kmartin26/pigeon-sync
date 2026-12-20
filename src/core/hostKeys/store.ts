@@ -89,42 +89,64 @@ function checkAbove(file: string, folder: string, stats: { uid: number; mode: nu
   }
 }
 
-function eachFolderUp(folder: string, visit: (folder: string) => void) {
-  for (let current = folder; ; current = path.dirname(current)) {
-    visit(current);
-    if (path.dirname(current) === current) {
-      return;
-    }
-  }
-}
+const MAX_LINKS = 40;
 
-// The store at its real path, once the folders above its folder are checked,
-// whether they exist or not: each existing folder of the path as given (a
-// symbolic link there is checked through the folder that holds it, and its
-// target below), and each folder of its real path. Every later operation uses
-// the real path, so that a link that changes afterwards does not move them, and
-// no other user can replace a folder between its check and its use. Node.js has
-// no openat(): the checked folders cannot be held open.
+// The store at its real path, once each folder that leads to its folder is
+// checked, whether the store exists or not. The path is resolved one component
+// at a time from the root, as the system does: each folder traversed is
+// checked, including the folders that hold a symbolic link on the way and the
+// folders of its target. Every later operation uses the real path, so that a
+// link that changes afterwards does not move them, and no other user can
+// replace a folder between its check and its use. Node.js has no openat(): the
+// checked folders cannot be held open.
 function realStore(file: string): string {
   if (!POSIX) {
     return file;
   }
   const config = path.resolve(path.dirname(path.dirname(file)));
-  let existing = config;
-  const missing: string[] = [];
-  while (lstatOrNull(existing) === null && path.dirname(existing) !== existing) {
-    missing.unshift(path.basename(existing));
-    existing = path.dirname(existing);
-  }
-  eachFolderUp(existing, folder => {
-    const stats = fs.lstatSync(folder);
-    if (!stats.isSymbolicLink()) {
-      checkAbove(file, folder, stats);
+  let pending = config.split('/');
+  let current = '/';
+  checkAbove(file, current, fs.statSync(current));
+  let links = 0;
+  let missing: string[] = [];
+  while (pending.length > 0) {
+    const name = pending.shift()!;
+    if (name === '' || name === '.') {
+      continue;
     }
-  });
-  const real = fs.realpathSync(existing);
-  eachFolderUp(real, folder => checkAbove(file, folder, fs.statSync(folder)));
-  return path.join(real, ...missing, path.basename(path.dirname(file)), path.basename(file));
+    if (name === '..') {
+      // The parent of a checked folder was checked before it.
+      current = path.dirname(current);
+      continue;
+    }
+    const next = path.join(current, name);
+    const stats = lstatOrNull(next);
+    if (stats === null) {
+      missing = [name, ...pending].filter(part => part !== '' && part !== '.');
+      if (missing.includes('..')) {
+        throw invalid(file, `the folder ${next} does not exist`);
+      }
+      break;
+    }
+    if (stats.isSymbolicLink()) {
+      links += 1;
+      if (links > MAX_LINKS) {
+        throw invalid(file, 'its path has too many symbolic links');
+      }
+      const target = fs.readlinkSync(next);
+      if (path.isAbsolute(target)) {
+        current = '/';
+      }
+      pending = target.split('/').concat(pending);
+      continue;
+    }
+    if (!stats.isDirectory()) {
+      throw invalid(file, `${next} is not a folder`);
+    }
+    checkAbove(file, next, stats);
+    current = next;
+  }
+  return path.join(current, ...missing, path.basename(path.dirname(file)), path.basename(file));
 }
 
 function checkFolder(file: string, stats: fs.Stats) {

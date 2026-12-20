@@ -420,6 +420,33 @@ describe('trust', () => {
     }
   });
 
+  test('--replace on a store without a key for the server: replaced', async () => {
+    const result = await trust(['--fingerprint', fingerprint(keyA), '--key', keyA, '--replace']);
+    expect(result.doc.status).toBe('replaced');
+    expect(fs.readFileSync(store(), 'utf8')).toContain(keyA.split(' ')[1]);
+    expect((await trust(['--fingerprint', fingerprint(keyA), '--key', keyA, '--replace'])).doc.status).toBe('already-trusted');
+  });
+
+  test('a store reached through two links, the second one in a folder that other users can change: refused (3) before any connection', async () => {
+    const config = path.join(base, 'real-config');
+    const safe = path.join(base, 'safe');
+    const shared = path.join(base, 'shared');
+    [config, safe, shared].forEach(folder => fs.mkdirSync(folder, { recursive: true }));
+    fs.symlinkSync(config, path.join(shared, 'second'));
+    fs.symlinkSync(path.join(shared, 'second'), path.join(safe, 'first'));
+    fs.chmodSync(shared, 0o777);
+    try {
+      const output = await execute(['trust', '--json', '--fingerprint', fingerprint(keyA)], direct, { XDG_CONFIG_HOME: path.join(safe, 'first') });
+      const doc = JSON.parse(output.stdout);
+      expect(output.exitCode).toBe(3);
+      expect(doc.error.code).toBe('TRUST_STORE_INVALID');
+      expect(doc.error.message).toContain(`the folder ${shared} can be changed by other users`);
+      expect(fs.readdirSync(config)).toEqual([]);
+    } finally {
+      fs.chmodSync(shared, 0o755);
+    }
+  });
+
   test('--remove counts the keys under the lock; without any store, creates nothing', async () => {
     const none = await trust(['--remove']);
     expect(none.doc).toMatchObject({ status: 'not-trusted', removed: 0 });

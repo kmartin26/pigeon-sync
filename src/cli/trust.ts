@@ -202,7 +202,7 @@ function trustKey(storePath: string, request: TrustRequest, endpoint: Endpoint, 
       if (keys.length === 1 && keys[0].blob.equals(key.blob)) {
         return { store: null, result: 'already-trusted' };
       }
-      return { store: withKeysReplaced(store, endpoint.name, key), result: keys.length > 0 ? 'replaced' : 'added' };
+      return { store: withKeysReplaced(store, endpoint.name, key), result: 'replaced' };
     }
     const sameType = keys.find(trusted => trusted.type === key.type);
     if (sameType && sameType.blob.equals(key.blob)) {
