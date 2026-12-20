@@ -31,9 +31,13 @@ export interface AclEntry {
 }
 
 const ENTRY = /^ *[0-9]+: (\S+) (?:inherited )?(allow|deny) ([a-z_,]+)$/;
+// The first line: the type and the mode, then `@` (extended attributes, which
+// can hide an access control list), `+` (an access control list) or nothing.
+const HEADER = /^[-bcdlps][-rwxsStT]{9}([@+]?) /;
 
 // The entries of the output of `ls -lde`, after its first line. Throws on a
-// line that is not an entry: the list is then not trusted.
+// first line that is not the line of a file, on a `+` without any entry, and
+// on a line that is not an entry: the list is then not trusted.
 export function parseAclEntries(output: string): AclEntry[] {
   const lines = output.split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') {
@@ -42,13 +46,22 @@ export function parseAclEntries(output: string): AclEntry[] {
   if (lines.length === 0) {
     throw new Error('no output');
   }
-  return lines.slice(1).map(line => {
+  const header = HEADER.exec(lines[0]);
+  if (!header) {
+    throw new Error('unexpected first line');
+  }
+  const entries = lines.slice(1).map(line => {
     const match = ENTRY.exec(line);
     if (!match) {
       throw new Error('unexpected line');
     }
     return { principal: match[1], allow: match[2] === 'allow', rights: match[3].split(',') };
   });
+  if (header[1] === '+' && entries.length === 0) {
+    // ls marks an access control list that it could not list.
+    throw new Error('an access control list without entries');
+  }
+  return entries;
 }
 
 // The first entry that lets a user other than `username` or root change the
@@ -66,7 +79,10 @@ export function entryForOthers(entries: AclEntry[], username: string): AclEntry 
 
 // Why other users can change `target` through its access control list, or
 // null when they cannot. Not on macOS: always null. A list that cannot be read
-// or understood is a refusal, never a pass.
+// or understood is a refusal, never a pass: `ls` fails when the user may not
+// read the list (an entry that denies readsecurity). `ls` does not report
+// every failure of the system call that reads the list, such as an error of
+// the disk: such a failure can look like no list (a known limit).
 export function aclRefusal(target: string): string | null {
   if (process.platform !== 'darwin') {
     return null;

@@ -1175,6 +1175,28 @@ function secrets() {
     assert.deepStrictEqual(missing, []);
   });
 
+  check('the preload starts only /bin/ls -lde -- <absolute path>, on macOS, without a shell', () => {
+    const probe = `
+      const childProcess = require('child_process');
+      const calls = {
+        ls: () => childProcess.execFileSync('/bin/ls', ['-lde', '--', '/'], { stdio: 'ignore' }),
+        shell: () => childProcess.execFileSync('/bin/ls', ['-lde', '--', '/'], { stdio: 'ignore', shell: true }),
+        options: () => childProcess.execFileSync('/bin/ls', ['-l', '/'], { stdio: 'ignore' }),
+        relative: () => childProcess.execFileSync('/bin/ls', ['-lde', '--', 'x'], { stdio: 'ignore' }),
+        other: () => childProcess.execFileSync('/bin/echo', ['-lde', '--', '/'], { stdio: 'ignore' }),
+        spawnSync: () => childProcess.spawnSync('/bin/ls', ['-lde', '--', '/']),
+        execSync: () => childProcess.execSync('/bin/ls -lde -- /'),
+      };
+      const allowed = Object.keys(calls).filter(name => {
+        try { calls[name](); return true; } catch (error) { return false; }
+      });
+      process.stdout.write(JSON.stringify(allowed));
+    `;
+    const child = spawnSync(process.execPath, ['-e', probe], { cwd: BASE, env: environment({}), encoding: 'utf8' });
+    readLog(LOG);
+    assert.deepStrictEqual(JSON.parse(child.stdout), process.platform === 'darwin' ? ['ls'] : []);
+  });
+
   check('the strace decoder reads the escapes of C', () => {
     assert.strictEqual(decodeStrace('/a/back\\\\slash'), '/a/back\\slash');
     assert.strictEqual(decodeStrace('/a/\\"q\\"'), '/a/"q"');

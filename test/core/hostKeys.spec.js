@@ -22,7 +22,7 @@ const {
   TrustStoreError,
   createStoreVerifier,
 } = require('../../src/core/hostKeys');
-const { parseAclEntries, entryForOthers } = require('../../src/core/hostKeys/acl');
+const { parseAclEntries, entryForOthers, aclRefusal } = require('../../src/core/hostKeys/acl');
 const childProcess = require('child_process');
 
 // Keys are generated at test time, so no key is committed.
@@ -495,6 +495,19 @@ describe('reading the store', () => {
     expect(fs.readdirSync(config)).toEqual([]);
   });
 
+  onMac('an access control list that the user may not read: refused', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    addAce(file, 'everyone allow write');
+    addAce(file, `user:${me} deny readsecurity`);
+    try {
+      // The system refuses even the lstat of the file; ls fails on its list.
+      refusal(/cannot be read/);
+      expect(aclRefusal(file)).toBe('its access control list cannot be read');
+    } finally {
+      execFileSync('/bin/chmod', ['-N', file]);
+    }
+  });
+
   onMac('an entry that denies, or that allows the user: accepted', () => {
     writeStore(`example.com ${ed25519.line}\n`);
     addAce(folder, 'everyone deny delete');
@@ -555,6 +568,11 @@ describe('reading the store', () => {
     expect(parseAclEntries('-rw-------  1 me  staff  0 Dec 20 19:23 /tmp/f\n')).toEqual([]);
     expect(() => parseAclEntries('')).toThrow();
     expect(() => parseAclEntries('-rw------- f\nnot an entry\n')).toThrow();
+    // A first line that is not the line of a file, or a list marked without
+    // entries: not trusted. `@` alone (extended attributes): no entry.
+    expect(() => parseAclEntries('ls: x: Permission denied\n')).toThrow();
+    expect(() => parseAclEntries('-rw-------+ 1 me  staff  0 Dec 20 19:23 /tmp/f\n')).toThrow();
+    expect(parseAclEntries('-rw-------@ 1 me  staff  0 Dec 20 19:23 /tmp/f\n')).toEqual([]);
   });
 
   test('a loop of symbolic links: refused', () => {

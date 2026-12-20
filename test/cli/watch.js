@@ -6,8 +6,8 @@
 //   or starts a process; the call fails, except a connection to an address of
 //   PIGEON_WATCH_ALLOW (`host:port`, separated by commas), which is recorded
 //   and made, and, on macOS, `/bin/ls -lde -- <absolute path>` by
-//   execFileSync (the check of the access control lists of the trust store),
-//   which is recorded and run;
+//   execFileSync without a shell (the check of the access control lists of
+//   the trust store), which is recorded and run;
 // - the loading of ssh2, seen by its first call of crypto.getCiphers;
 // - every call of a function of `fs` that takes a path (open, read, stat,
 //   real path, link, access), with the path;
@@ -155,7 +155,8 @@ const listAcl = function listAcl(file, args, options) {
     args[0] === '-lde' &&
     args[1] === '--' &&
     typeof args[2] === 'string' &&
-    args[2].startsWith('/')
+    args[2].startsWith('/') &&
+    !(options && options.shell)
   ) {
     record({ kind: 'process', file, args });
     return execFileSync.call(this, file, args, options);
