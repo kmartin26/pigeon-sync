@@ -2,6 +2,8 @@
 // user has given its fingerprint, obtained from another channel. This module
 // loads ssh2: run.ts requires it only for this command, so that the offline
 // commands never load it.
+import * as fs from 'fs';
+import * as path from 'path';
 import { TrustOptions } from './args';
 import { CliError, EXIT_NETWORK, EXIT_OK, usageError } from './errors';
 import { document, Output } from './output';
@@ -253,7 +255,9 @@ export async function runTrust(request: TrustRequest, trustContext: TrustContext
   let key: HostKey | null = null;
   let removed = 0;
   if (request.remove) {
-    if (trusted!.length === 0) {
+    // The count is taken again under the lock, unless there is no store at
+    // all: then nothing is created.
+    if (trusted!.length === 0 && !fs.existsSync(path.dirname(context.storePath))) {
       status = 'not-trusted';
     } else {
       try {

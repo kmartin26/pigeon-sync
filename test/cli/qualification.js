@@ -173,7 +173,7 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
     commandArgs = argv;
   }
   if (STRACE) {
-    commandArgs = ['-f', '-qq', '-e', 'trace=open,openat,openat2,connect', '-o', STRACE_LOG, command, ...commandArgs];
+    commandArgs = ['-f', '-qq', '-e', 'trace=open,openat,openat2,connect,rename,renameat,renameat2', '-o', STRACE_LOG, command, ...commandArgs];
     command = 'strace';
   }
   const child = spawnSync(command, commandArgs, {
@@ -195,11 +195,13 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
     watch: readLog(LOG),
     syscalls: [],
     connects: [],
+    renames: [],
   };
   if (STRACE) {
     const traced = readStrace();
     result.syscalls = traced.files;
     result.connects = traced.connects;
+    result.renames = traced.renames;
   }
   outputs.push(result.stdout, result.stderr);
   checkEveryRun(result);
@@ -208,17 +210,23 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
 
 function readStrace() {
   if (!fs.existsSync(STRACE_LOG)) {
-    return { files: [], connects: [] };
+    return { files: [], connects: [], renames: [] };
   }
   const files = [];
   const connects = [];
+  const renames = [];
   fs.readFileSync(STRACE_LOG, 'utf8')
     .split('\n')
     .forEach(line => {
-      const match = /open(?:at2?)?\((?:[^,]*, )?"((?:[^"\\]|\\.)*)"/.exec(line);
+      const match = /open(?:at2?)?\((?:[^,]*, )?"((?:[^"\\]|\\.)*)"(?:, ([A-Z_|]+))?/.exec(line);
       if (match) {
         // A failed open is kept: a key in chmod 000 fails to open.
-        files.push({ file: decodeStrace(match[1]), failed: /= -1 /.test(line), system: true });
+        files.push({ file: decodeStrace(match[1]), failed: /= -1 /.test(line), system: true, flags: match[2] || '' });
+        return;
+      }
+      const renamed = /rename(?:at2?)?\((?:[^,"]*, )?"((?:[^"\\]|\\.)*)", (?:[^,"]*, )?"((?:[^"\\]|\\.)*)"/.exec(line);
+      if (renamed) {
+        renames.push({ from: decodeStrace(renamed[1]), to: decodeStrace(renamed[2]), failed: /= -1 /.test(line) });
         return;
       }
       if (/(^|\s)connect\(/.test(line)) {
@@ -229,7 +237,7 @@ function readStrace() {
       }
     });
   fs.unlinkSync(STRACE_LOG);
-  return { files, connects };
+  return { files, connects, renames };
 }
 
 // A string as strace writes it, in C: \\, \", \n…, \xHH and octal escapes
@@ -423,11 +431,14 @@ function checkEveryRun(result) {
   if (!isTrust) {
     assert.deepStrictEqual(result.watch.filter(entry => entry.kind === 'ssh2'), [], `${context}: ssh2 loaded`);
   }
-  const connections = Array.from(new Set(result.watch.filter(entry => entry.kind === 'connect').map(entry => entry.address)));
+  // Each attempt counts: two connections to the same server are two.
+  const connections = result.watch.filter(entry => entry.kind === 'connect').map(entry => entry.address);
   const mayConnect = isTrust && !result.argv.includes('--key') && !result.argv.some(arg => arg.startsWith('--key=')) && !result.argv.includes('--remove');
   assert.ok(connections.length <= (mayConnect ? 1 : 0), `${context}: connections to ${connections.join(', ')}`);
   result.connections = connections;
-  // The system calls agree: no connection elsewhere (strace).
+  // The system calls agree: one connect() at most, to an allowed address
+  // (strace).
+  assert.ok(result.connects.length <= (mayConnect ? 1 : 0), `${context}: connect() ${result.connects.join(', ')}`);
   result.connects.forEach(address => {
     assert.ok(mayConnect && ALLOWED_ADDRESSES.includes(address), `${context}: connect() to ${address}`);
   });
@@ -440,6 +451,27 @@ function checkEveryRun(result) {
     assert.strictEqual(doc.exitCode, result.status, `${context}: exitCode`);
     assert.strictEqual(doc.ok, result.status === 0, `${context}: ok`);
     result.doc = doc;
+  }
+  // The trust store changes only by the rename of a new file, opened with
+  // O_CREAT|O_EXCL|O_NOFOLLOW in its folder, under a lock opened the same way;
+  // and only when the command reports a change (strace).
+  if (STRACE) {
+    const renames = result.renames.filter(entry => entry.to === STORE || entry.from === STORE);
+    const changed = result.status === 0 && result.doc && ['added', 'replaced', 'removed'].includes(result.doc.status);
+    const exclusive = file => {
+      const open = result.syscalls.find(entry => entry.file === file && !entry.failed);
+      return open !== undefined && ['O_CREAT', 'O_EXCL', 'O_NOFOLLOW'].every(flag => open.flags.split('|').includes(flag));
+    };
+    if (changed) {
+      assert.strictEqual(renames.length, 1, `${context}: ${renames.length} rename(s) of the trust store`);
+      const [{ from, to, failed }] = renames;
+      assert.ok(to === STORE && !failed, `${context}: the trust store is not replaced by a rename`);
+      assert.ok(path.dirname(from) === STORE_FOLDER && /^known_hosts\.[0-9]+\.[0-9a-f]+\.tmp$/.test(path.basename(from)), `${context}: renamed from ${from}`);
+      assert.ok(exclusive(from), `${context}: the new file is not created with O_CREAT|O_EXCL|O_NOFOLLOW`);
+      assert.ok(exclusive(`${STORE}.lock`), `${context}: the lock is not created with O_CREAT|O_EXCL|O_NOFOLLOW`);
+    } else if (result.argv.includes('--json')) {
+      assert.deepStrictEqual(renames, [], `${context}: the trust store is renamed without a change`);
+    }
   }
   // No file of a key, of the outside folder or holding a sentinel is opened
   // or read, even in vain. Under the fixtures, only the files of the
@@ -1132,6 +1164,29 @@ function secrets() {
     assert.strictEqual(decodeStrace('/a/\\"q\\"'), '/a/"q"');
     assert.strictEqual(decodeStrace('/a/\\303\\251t\\xc3\\xa9'), '/a/\u00e9t\u00e9');
     assert.strictEqual(decodeStrace('/a/\\n'), '/a/\n');
+  });
+
+  check('the strace reader finds the opens with their flags, the renames and the connections', () => {
+    fs.writeFileSync(
+      STRACE_LOG,
+      [
+        '12 openat(AT_FDCWD, "/s/known_hosts.12.ab.tmp", O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600) = 21',
+        '12 openat(AT_FDCWD, "/s/x", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)',
+        '12 rename("/s/known_hosts.12.ab.tmp", "/s/known_hosts") = 0',
+        '12 renameat2(AT_FDCWD, "/s/a", AT_FDCWD, "/s/b", 0) = -1 EXDEV (Invalid cross-device link)',
+        '12 connect(22, {sa_family=AF_INET, sin_port=htons(52222), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS',
+      ].join('\n')
+    );
+    const traced = readStrace();
+    assert.deepStrictEqual(traced.files, [
+      { file: '/s/known_hosts.12.ab.tmp', failed: false, system: true, flags: 'O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC' },
+      { file: '/s/x', failed: true, system: true, flags: 'O_RDONLY|O_CLOEXEC' },
+    ]);
+    assert.deepStrictEqual(traced.renames, [
+      { from: '/s/known_hosts.12.ab.tmp', to: '/s/known_hosts', failed: false },
+      { from: '/s/a', to: '/s/b', failed: true },
+    ]);
+    assert.deepStrictEqual(traced.connects, ['127.0.0.1:52222']); // DevSkim: ignore DS162092
   });
 }
 

@@ -75,6 +75,35 @@ function checkOwnerAndMode(file: string, stats: fs.Stats, what: string, mode: st
   }
 }
 
+// The folders that hold the folder of the store, as sshd checks them
+// (StrictModes): each one, up to the root, must belong to the user or to root,
+// and must not be writable by other users, so that no other user can replace
+// the folder of the store between its check and its use. A folder of root with
+// the sticky bit (/tmp) is accepted: other users cannot rename or remove what
+// it holds. Node.js has no openat(): the checked folder cannot be held open,
+// and this check is what keeps its path stable.
+function checkParents(file: string) {
+  if (!POSIX) {
+    return;
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  let folder = fs.realpathSync(path.dirname(path.dirname(file)));
+  for (;;) {
+    const stats = fs.statSync(folder);
+    const owner = uid === undefined || stats.uid === uid || stats.uid === 0;
+    const writable = (stats.mode & 0o022) !== 0;
+    const sticky = (stats.mode & 0o1000) !== 0 && stats.uid === 0;
+    if (!owner || (writable && !sticky)) {
+      throw invalid(file, `the folder ${folder} can be changed by other users`);
+    }
+    const parent = path.dirname(folder);
+    if (parent === folder) {
+      return;
+    }
+    folder = parent;
+  }
+}
+
 function checkFolder(file: string, stats: fs.Stats) {
   if (stats.isSymbolicLink()) {
     throw invalid(file, 'its folder is a symbolic link');
@@ -137,6 +166,7 @@ export function readTrustStore(file: string): KnownHosts {
     if (folderStats === null) {
       return parseKnownHosts('');
     }
+    checkParents(file);
     checkFolder(file, folderStats);
     const stats = lstatOrNull(file);
     if (stats === null) {
@@ -160,24 +190,30 @@ export function readTrustStore(file: string): KnownHosts {
 // gets its mode set; an existing folder is checked, never changed.
 function ensureFolder(file: string) {
   const folder = path.dirname(file);
+  // The XDG specification asks for 0700 on a configuration folder that is
+  // created.
+  fs.mkdirSync(path.dirname(folder), { recursive: true, mode: 0o700 });
+  checkParents(file);
+  let created = false;
   if (lstatOrNull(folder) === null) {
-    fs.mkdirSync(path.dirname(folder), { recursive: true });
-    let created = true;
     try {
       fs.mkdirSync(folder, { mode: 0o700 });
+      created = true;
     } catch (error) {
       if (!error || error.code !== 'EEXIST') {
         throw error;
       }
-      created = false;
-    }
-    if (created && POSIX) {
-      fs.chmodSync(folder, 0o700);
     }
   }
   const stats = lstatOrNull(folder);
   if (stats === null) {
     throw invalid(file, 'its folder cannot be created');
+  }
+  if (created && POSIX && !stats.isSymbolicLink() && stats.isDirectory()) {
+    // The umask may have removed bits of the owner.
+    fs.chmodSync(folder, 0o700);
+    checkFolder(file, fs.lstatSync(folder));
+    return;
   }
   checkFolder(file, stats);
 }
@@ -237,6 +273,11 @@ export function updateTrustStore<T>(file: string, decide: (store: KnownHosts) =>
   try {
     const change = decide(readTrustStore(file));
     if (change.store !== null) {
+      // A store that a reader would refuse is never written.
+      const content = Buffer.from(formatKnownHosts(change.store), 'utf8');
+      if (content.length > MAX_SIZE) {
+        throw invalid(file, 'it would be larger than 1 MiB');
+      }
       temporary = path.join(folder, `${FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
       const fd = fs.openSync(
         temporary,
@@ -247,7 +288,6 @@ export function updateTrustStore<T>(file: string, decide: (store: KnownHosts) =>
         if (POSIX) {
           fs.fchmodSync(fd, 0o600);
         }
-        const content = Buffer.from(formatKnownHosts(change.store), 'utf8');
         let written = 0;
         while (written < content.length) {
           written += fs.writeSync(fd, content, written, content.length - written);

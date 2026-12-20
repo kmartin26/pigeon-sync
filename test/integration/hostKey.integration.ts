@@ -27,6 +27,8 @@ import {
 const { PASSWORD, SERVERS, BASTION, SFTP_ADDRESS, greets } = require('./servers');
 
 const SFTP = { container: SERVERS.sftp.container, port: SERVERS.sftp.port };
+// The address of the bastion on the network of the servers.
+const BASTION_ADDRESS = '172.30.52.11';
 const LOCAL = '127.0.0.1'; // DevSkim: ignore DS162092
 const CLI = path.join(__dirname, '..', '..', 'dist', 'cli.js');
 const ED25519 = '/etc/ssh/ssh_host_ed25519_key';
@@ -64,32 +66,93 @@ function logOf(container: string): string[] {
   return `${result.stdout}${result.stderr}`.split('\n');
 }
 
-// The log lines that the servers write while `action` runs, once their log is
-// stable.
+// One SSH connection seen in the log of a server: its source address and
+// port, the types of the messages it sent, and whether its end is logged.
+interface Session {
+  address: string;
+  port: string;
+  packets: number[];
+  closed: boolean;
+}
+
+// The connections of a slice of the log. The suite makes one connection at a
+// time and waits for the end of each one, so the messages between a
+// "Connection from" line and the next one belong to that connection.
+function sessionsOf(slice: string[]): Session[] {
+  const sessions: Session[] = [];
+  let current: Session | undefined;
+  for (const line of slice) {
+    const opened = /Connection from (\S+) port (\d+)/.exec(line);
+    if (opened) {
+      current = { address: opened[1], port: opened[2], packets: [], closed: false };
+      sessions.push(current);
+      continue;
+    }
+    const packet = /receive packet: type (\d+)/.exec(line);
+    if (packet && current) {
+      current.packets.push(Number(packet[1]));
+    }
+    const ended = /(?:closed|disconnect|reset)\b.* port (\d+)/i.exec(line);
+    if (ended) {
+      sessions.filter(session => session.port === ended[1]).forEach(session => (session.closed = true));
+    }
+  }
+  return sessions;
+}
+
+// The log lines that the servers write while `action` runs, once each
+// connection of the slice has ended and the log is stable.
 async function sliceOf<T>(containers: string[], action: () => Promise<T>) {
   const before = containers.map(container => logOf(container).length);
   const result = await action();
   const slices = containers.map(() => [] as string[]);
   let stable = 0;
   let previous = -1;
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 20000;
   while (stable < 3 && Date.now() < deadline) {
     await delay(300);
     containers.forEach((container, index) => {
       slices[index] = logOf(container).slice(before[index] - 1);
     });
     const total = slices.reduce((sum, slice) => sum + slice.length, 0);
-    stable = total === previous ? stable + 1 : 0;
+    const open = slices.some(slice => sessionsOf(slice).some(session => !session.closed));
+    stable = total === previous && !open ? stable + 1 : 0;
     previous = total;
   }
-  return { result, slices };
+  return { result, slices, sessions: slices.map(sessionsOf) };
 }
 
-const packets = (slice: string[]) =>
-  slice.map(line => /receive packet: type (\d+)/.exec(line)).filter(Boolean).map(match => Number(match![1]));
-const connections = (slice: string[]) =>
-  slice.map(line => /Connection from (\S+) port/.exec(line)).filter(Boolean).map(match => match![1]);
-const authenticated = (slice: string[]) => packets(slice).includes(5) || packets(slice).includes(50);
+const AUTHENTICATION = [5, 50];
+const authenticated = (session: Session) => AUTHENTICATION.some(type => session.packets.includes(type));
+
+// One connection that ended after the key exchange, without any service
+// request (5) or authentication request (50).
+function expectRefusedWithoutAuthentication(sessions: Session[], from?: string) {
+  expect(sessions).toHaveLength(1);
+  const [session] = sessions;
+  if (from !== undefined) {
+    expect(session.address).toBe(from);
+  }
+  expect(session.closed).toBe(true);
+  expect(session.packets).toEqual(expect.arrayContaining([20, 30]));
+  expect(authenticated(session)).toBe(false);
+}
+
+// The control of a refusal: right after it, a connection with the trusted key
+// of the same server, in its own slice of the same log, shows the messages 5
+// and 50. A log that would miss them could not prove their absence.
+async function expectControl(container: string, port: number, key: string) {
+  const file = store(`control-${container}-${Date.now()}`, [[`[${LOCAL}]:${port}`, key]]);
+  const { result, sessions } = await sliceOf([container], async () => {
+    const outcome = await connect({ host: LOCAL, port, username: 'tester', password: PASSWORD }, file);
+    outcome.client.end();
+    return outcome;
+  });
+  expect(result.error).toBeUndefined();
+  expect(sessions[0]).toHaveLength(1);
+  expect(sessions[0][0].closed).toBe(true);
+  expect(sessions[0][0].packets).toEqual(expect.arrayContaining([20, 30, 21, ...AUTHENTICATION]));
+}
 
 function store(name: string, entries: Array<[string, string]>): string {
   const file = path.join(base, name, 'pigeon-sync', 'known_hosts');
@@ -145,14 +208,14 @@ describe('one SSH connection', () => {
 
   test('a trusted key: authentication follows the verification (control)', async () => {
     const file = store('a1', [[endpoint, serverKey(SFTP.container)]]);
-    const { result, slices } = await sliceOf([SFTP.container], async () => {
+    const { result, sessions } = await sliceOf([SFTP.container], async () => {
       const outcome = await connect(direct(), file);
       outcome.client.end();
       return outcome;
     });
     expect(result.error).toBeUndefined();
-    expect(connections(slices[0])).toHaveLength(1);
-    expect(packets(slices[0])).toEqual(expect.arrayContaining([20, 30, 21, 5, 50]));
+    expect(sessions[0]).toHaveLength(1);
+    expect(sessions[0][0].packets).toEqual(expect.arrayContaining([20, 30, 21, ...AUTHENTICATION]));
   });
 
   test.each([
@@ -161,16 +224,16 @@ describe('one SSH connection', () => {
     ['a key trusted for another port', () => [[`[${LOCAL}]:52299`, serverKey(SFTP.container)]], 'is not trusted'],
   ])('%s: refused before any authentication', async (label, entries, message) => {
     const file = store(`a2-${label.replace(/\W+/g, '-')}`, entries() as Array<[string, string]>);
-    const { result, slices } = await sliceOf([SFTP.container], () => connect(direct(), file));
+    const { result, sessions } = await sliceOf([SFTP.container], () => connect(direct(), file));
     expect(result.error).toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED });
     expect(result.error.message).toContain(message);
     expect(result.error.message).toContain(serverFingerprint(SFTP.container));
     expect(result.error.message).not.toContain(PASSWORD);
-    // The server saw the connection and the key exchange, and nothing after.
-    expect(connections(slices[0])).toHaveLength(1);
-    expect(packets(slices[0])).toEqual(expect.arrayContaining([20, 30]));
-    expect(packets(slices[0])).not.toContain(21);
-    expect(authenticated(slices[0])).toBe(false);
+    // The server saw the connection and the key exchange, and nothing after:
+    // the key was refused before NEWKEYS (21).
+    expectRefusedWithoutAuthentication(sessions[0]);
+    expect(sessions[0][0].packets).not.toContain(21);
+    await expectControl(SFTP.container, SFTP.port, serverKey(SFTP.container));
   });
 
   test('a regenerated key: refused before any authentication, accepted again once restored', async () => {
@@ -186,13 +249,12 @@ describe('one SSH connection', () => {
       await waitForSftp();
       const regenerated = serverKey(SFTP.container);
       expect(regenerated).not.toEqual(trusted);
-      const { result, slices } = await sliceOf([SFTP.container], () => connect(direct(), file));
+      const { result, sessions } = await sliceOf([SFTP.container], () => connect(direct(), file));
       expect(result.error).toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED });
       expect(result.error.message).toContain('has changed');
       expect(result.error.message).toContain(serverFingerprint(SFTP.container));
-      expect(connections(slices[0])).toHaveLength(1);
-      expect(packets(slices[0])).toEqual(expect.arrayContaining([20, 30]));
-      expect(authenticated(slices[0])).toBe(false);
+      expectRefusedWithoutAuthentication(sessions[0]);
+      await expectControl(SFTP.container, SFTP.port, regenerated);
     } finally {
       execFileSync('docker', [
         'exec', SFTP.container, 'sh', '-c',
@@ -201,13 +263,13 @@ describe('one SSH connection', () => {
       await waitForSftp();
     }
     expect(serverKey(SFTP.container)).toEqual(trusted);
-    const { result, slices } = await sliceOf([SFTP.container], async () => {
+    const { result, sessions } = await sliceOf([SFTP.container], async () => {
       const outcome = await connect(direct(), file);
       outcome.client.end();
       return outcome;
     });
     expect(result.error).toBeUndefined();
-    expect(authenticated(slices[0])).toBe(true);
+    expect(authenticated(sessions[0][0])).toBe(true);
   });
 });
 
@@ -218,31 +280,32 @@ describe('a chain of two SSH connections', () => {
 
   test('both keys trusted: each server authenticates after its verification (control)', async () => {
     const file = store('a4-ok', [[bastion, serverKey(BASTION.container)], [target, serverKey(SFTP.container)]]);
-    const { result, slices } = await sliceOf(containers, async () => {
+    const { result, sessions } = await sliceOf(containers, async () => {
       const outcome = await connect(chain(), file);
       outcome.client.end();
       return outcome;
     });
     expect(result.error).toBeUndefined();
-    expect(authenticated(slices[0])).toBe(true);
+    expect(sessions[0]).toHaveLength(1);
+    expect(authenticated(sessions[0][0])).toBe(true);
     // The second server is reached through the first one.
-    expect(connections(slices[1])).toEqual(['172.30.52.11']);
-    expect(authenticated(slices[1])).toBe(true);
+    expect(sessions[1].map(session => session.address)).toEqual([BASTION_ADDRESS]);
+    expect(sessions[1][0].packets).toEqual(expect.arrayContaining(AUTHENTICATION));
   });
 
   test('a changed key on the first server: neither server gets an authentication', async () => {
     const file = store('a4-first', [[bastion, anotherKey()], [target, serverKey(SFTP.container)]]);
-    const { result, slices } = await sliceOf(containers, () => connect(chain(), file));
+    const { result, sessions } = await sliceOf(containers, () => connect(chain(), file));
     expect(result.error).toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED });
     expect(result.error.message).toContain(bastion);
-    expect(connections(slices[0])).toHaveLength(1);
-    expect(authenticated(slices[0])).toBe(false);
-    expect(connections(slices[1])).toEqual([]);
+    expectRefusedWithoutAuthentication(sessions[0]);
+    expect(sessions[1]).toEqual([]);
+    await expectControl(BASTION.container, BASTION.port, serverKey(BASTION.container));
   });
 
   test('a changed key on the second server: refused before its authentication', async () => {
     const file = store('a4-second', [[bastion, serverKey(BASTION.container)], [target, anotherKey()]]);
-    const { result, slices } = await sliceOf(containers, async () => {
+    const { result, sessions } = await sliceOf(containers, async () => {
       const outcome = await connect(chain(), file);
       outcome.client.end();
       return outcome;
@@ -251,10 +314,10 @@ describe('a chain of two SSH connections', () => {
     expect(result.error.message).toContain(target);
     expect(result.error.message).toContain(serverFingerprint(SFTP.container));
     // The first server is trusted: the client authenticates to it to forward.
-    expect(authenticated(slices[0])).toBe(true);
-    expect(connections(slices[1])).toEqual(['172.30.52.11']);
-    expect(packets(slices[1])).toEqual(expect.arrayContaining([20, 30]));
-    expect(authenticated(slices[1])).toBe(false);
+    expect(sessions[0]).toHaveLength(1);
+    expect(sessions[0][0].packets).toEqual(expect.arrayContaining(AUTHENTICATION));
+    expectRefusedWithoutAuthentication(sessions[1], BASTION_ADDRESS);
+    await expectControl(SFTP.container, SFTP.port, serverKey(SFTP.container));
   });
 });
 
@@ -296,19 +359,19 @@ describe('pigeon trust', () => {
   test('a wrong fingerprint is refused (3), the store is not written, the server gets no authentication', async () => {
     const wrong = fingerprintOf(parseHostKeyText(anotherKey())!.blob);
     const folder = workspace(config);
-    const { result, slices } = await sliceOf([SFTP.container], async () => trust(folder, ['--fingerprint', wrong]));
+    const { result, sessions } = await sliceOf([SFTP.container], async () => trust(folder, ['--fingerprint', wrong]));
     expect(result.status).toBe(3);
     expect(result.doc.error.code).toBe('FINGERPRINT_MISMATCH');
     expect(result.doc.error.details.presented).toEqual({ type: 'ssh-ed25519', fingerprint: serverFingerprint(SFTP.container) });
     expect(fs.existsSync(path.dirname(storeFile()))).toBe(false);
-    expect(connections(slices[0])).toHaveLength(1);
-    expect(packets(slices[0])).not.toContain(21);
-    expect(authenticated(slices[0])).toBe(false);
+    expectRefusedWithoutAuthentication(sessions[0]);
+    expect(sessions[0][0].packets).not.toContain(21);
+    await expectControl(SFTP.container, SFTP.port, serverKey(SFTP.container));
   });
 
   test('the fingerprint of the server is added; the store then verifies a real connection', async () => {
     const folder = workspace(config);
-    const { result, slices } = await sliceOf([SFTP.container], async () =>
+    const { result, sessions } = await sliceOf([SFTP.container], async () =>
       trust(folder, ['--fingerprint', serverFingerprint(SFTP.container)])
     );
     expect(result.status).toBe(0);
@@ -316,15 +379,22 @@ describe('pigeon trust', () => {
     expect(result.doc.store).toBe(storeFile());
     // The key exchange ends (NEWKEYS), and the connection closes before any
     // service request.
-    expect(packets(slices[0])).toContain(21);
-    expect(authenticated(slices[0])).toBe(false);
+    expectRefusedWithoutAuthentication(sessions[0]);
+    expect(sessions[0][0].packets).toContain(21);
     expect(fs.statSync(storeFile()).mode & 0o777).toBe(0o600);
     expect(fs.statSync(path.dirname(storeFile())).mode & 0o777).toBe(0o700);
     expect(fs.readFileSync(storeFile(), 'utf8')).toBe(`[${LOCAL}]:${SFTP.port} ${serverKey(SFTP.container).split(' ').slice(0, 2).join(' ')}\n`);
 
-    const connection = await connect(direct(), storeFile());
-    expect(connection.error).toBeUndefined();
-    connection.client.end();
+    // The control: the store written by the command verifies a connection
+    // that authenticates.
+    const control = await sliceOf([SFTP.container], async () => {
+      const outcome = await connect(direct(), storeFile());
+      outcome.client.end();
+      return outcome;
+    });
+    expect(control.result.error).toBeUndefined();
+    expect(control.sessions[0]).toHaveLength(1);
+    expect(control.sessions[0][0].packets).toEqual(expect.arrayContaining(AUTHENTICATION));
   });
 
   test.each([
@@ -333,12 +403,11 @@ describe('pigeon trust', () => {
   ])('a refused target (%s): no connection', async (label, extra, code) => {
     const folder = workspace({ ...config, ...extra });
     const fingerprint = serverFingerprint(SFTP.container);
-    const { result, slices } = await sliceOf([SFTP.container, BASTION.container], async () =>
+    const { result, sessions } = await sliceOf([SFTP.container, BASTION.container], async () =>
       trust(folder, ['--fingerprint', fingerprint])
     );
-    expect(result.status).not.toBe(0);
+    expect(result.status).toBe(2);
     expect(result.doc.error.code).toBe(code);
-    expect(connections(slices[0])).toEqual([]);
-    expect(connections(slices[1])).toEqual([]);
+    expect(sessions).toEqual([[], []]);
   });
 });

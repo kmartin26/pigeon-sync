@@ -13,10 +13,12 @@ const OTHER_KEY = Buffer.from('another host key');
 
 describe('SSHClient host key verification', () => {
   let connects;
+  let forwards;
   let presented;
 
   beforeEach(() => {
     connects = [];
+    forwards = [];
     presented = () => KEY;
     jest.spyOn(SSHClient.prototype, '_initClient').mockImplementation(() => {
       const client = new EventEmitter();
@@ -34,7 +36,10 @@ describe('SSHClient host key verification', () => {
         });
       });
       client.end = jest.fn();
-      client.forwardOut = jest.fn((srcHost, srcPort, dstHost, dstPort, cb) => cb(null, new EventEmitter()));
+      client.forwardOut = jest.fn((srcHost, srcPort, dstHost, dstPort, cb) => {
+        forwards.push(`${dstHost}:${dstPort}`);
+        cb(null, new EventEmitter());
+      });
       client.sftp = jest.fn(cb => cb(null, new EventEmitter()));
       return client;
     });
@@ -184,8 +189,26 @@ describe('SSHClient host key verification', () => {
     await expect(promise).rejects.toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED });
     expect(connects).toHaveLength(0);
     expect(ended).toHaveLength(1);
-    const forwarded = connect({ host: 'ssh.example.com', ...auth, hop: { host: 'a b', ...auth } }, recordingVerifier());
+  });
+
+  test.each([
+    ['a name with a space', 'a b', 22],
+    ['an IPv6 address with a zone', 'fe80::1%eth0', 22],
+    ['an invalid port', '10.0.0.5', 'x'],
+  ])('a forwarded server that the trust store cannot name (%s): the first server is never asked to forward', async (label, host, port) => {
+    const verifier = recordingVerifier();
+    const forwarded = connect({ host: 'ssh.example.com', ...auth, hop: { host, port, ...auth } }, verifier);
     await expect(forwarded.promise).rejects.toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED });
+    expect(connects).toHaveLength(1);
+    expect(verifier.calls).toEqual([{ host: 'ssh.example.com', port: 22 }]);
+    expect(forwards).toEqual([]);
+  });
+
+  test('a forwarded server that the trust store can name is asked to the first server (control)', async () => {
+    const verifier = recordingVerifier();
+    const { promise } = connect({ host: 'ssh.example.com', ...auth, hop: { host: '10.0.0.5', port: '2222', ...auth } }, verifier);
+    await promise;
+    expect(forwards).toEqual(['10.0.0.5:2222']);
   });
 
   test('a later key exchange accepts only the first key, without the store', async () => {

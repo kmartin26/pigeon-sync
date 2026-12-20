@@ -16,14 +16,15 @@ const { default: logger } = require('../../src/logger');
 // Two streams joined in memory. Each chunk reaches the other side on a later
 // turn of the event loop, as from a socket: ssh2 does not expect a packet to
 // arrive while it is still sending the previous one.
-function duplexPair() {
+// `alterB` may change what side b writes.
+function duplexPair(alterB = chunk => chunk) {
   let a;
   let b;
-  const side = other => () =>
+  const side = (other, alter = chunk => chunk) => () =>
     new stream.Duplex({
       read() {},
       write(chunk, encoding, done) {
-        const copy = Buffer.from(chunk);
+        const copy = alter(Buffer.from(chunk));
         setImmediate(() => other().push(copy));
         done();
       },
@@ -33,7 +34,7 @@ function duplexPair() {
       },
     });
   a = side(() => b)();
-  b = side(() => a)();
+  b = side(() => a, alterB)();
   return [a, b];
 }
 
@@ -85,11 +86,14 @@ let routes;
 // The servers that a direct connection reaches: ssh2 gets a stream in memory
 // instead of a socket.
 let directServers;
+// Changes what the servers write, or null.
+let alterServer;
 let base;
 
 beforeEach(() => {
   routes = {};
   directServers = {};
+  alterServer = null;
   base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pigeon-wire-')));
   const connect = Client.prototype.connect;
   jest.spyOn(Client.prototype, 'connect').mockImplementation(function(cfg) {
@@ -97,7 +101,7 @@ beforeEach(() => {
       return connect.call(this, cfg);
     }
     const server = directServers[`${cfg.hostname || cfg.host}:${cfg.port}`];
-    const [local, remote] = duplexPair();
+    const [local, remote] = duplexPair(chunk => (alterServer ? alterServer(chunk) : chunk));
     server.injectSocket(remote);
     return connect.call(this, { ...cfg, sock: local });
   });
@@ -287,10 +291,34 @@ describe('probeHostKey with ssh2', () => {
     expect(received(log, 'SERVICE_REQUEST')).toBe(false);
   });
 
-  test('a server that shows the public key of another one without its private key does not match', async () => {
-    // The server signs with its own key: the expected fingerprint is of
-    // another key, so the verifier refuses it; a server cannot present a key
-    // it does not hold, since ssh2 checks the signature before `handshake`.
+  test('the expected key with a signature that does not verify: no match', async () => {
+    // A server that shows a public key without its private key cannot sign
+    // the exchange with it. The reply of the key exchange (message 31, in
+    // clear before NEWKEYS) gets the last byte of its signature changed: the
+    // key, and so the fingerprint, stay the expected ones.
+    let altered = 0;
+    alterServer = chunk => {
+      if (chunk.length > 5 && chunk[5] === 31) {
+        const length = chunk.readUInt32BE(0);
+        const padding = chunk[4];
+        const last = 4 + length - padding - 1;
+        if (chunk.length >= 4 + length) {
+          chunk[last] ^= 0xff;
+          altered += 1;
+        }
+      }
+      return chunk;
+    };
+    const log = [];
+    const events = [];
+    directServers['ssh.test:22'] = sshServer(serverKey, log, events);
+    const result = await probeHostKey({ host: 'ssh.test', port: 22, fingerprint: fingerprintOf(serverKey.blob), timeout: 5000 });
+    expect(altered).toBe(1);
+    expect(result).toEqual({ status: 'error', reason: 'handshake' });
+    expect(events).toEqual([]);
+  });
+
+  test('a server with the private key of another one does not match', async () => {
     const log = [];
     directServers['ssh.test:22'] = sshServer(otherKey, log, []);
     const result = await probeHostKey({ host: 'ssh.test', port: 22, fingerprint: fingerprintOf(serverKey.blob), timeout: 5000 });

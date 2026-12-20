@@ -107,6 +107,19 @@ export default class SSHClient extends RemoteClient {
     }
   }
 
+  // A server that the trust store cannot name is refused before the previous
+  // server is asked to forward to it.
+  _checkForwardedEndpoint(option: ConnectOption, config: Config) {
+    if (config.hostKeyVerifier && hostKeyEndpointOf({ host: option.host, port: option.port, sock: true }) === null) {
+      const error = new CustomError(
+        ErrorCode.HOST_KEY_REFUSED,
+        'The host key cannot be verified: the trust store cannot name this server.'
+      );
+      this.end(error);
+      throw error;
+    }
+  }
+
   async _doConnect(
     connectOption: ConnectOption,
     config: Config
@@ -137,6 +150,7 @@ export default class SSHClient extends RemoteClient {
         const curOpt = connectOptions[index];
         const preClient = this.hoppingClients[index - 1];
         if (preClient) {
+          this._checkForwardedEndpoint(curOpt, config);
           sock = await this._makeHopping(preClient, curOpt.host, curOpt.port, config.logger);
           fs = new SFTPFileSystem(upath, {
             client: preClient,
@@ -159,6 +173,7 @@ export default class SSHClient extends RemoteClient {
       }
 
       const lastClient = this.hoppingClients[this.hoppingClients.length - 1];
+      this._checkForwardedEndpoint(lastOption, config);
       sock = await this._makeHopping(
         lastClient,
         lastOption.host,

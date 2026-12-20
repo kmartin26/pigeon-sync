@@ -85,14 +85,26 @@ function targetOf(args) {
   return null;
 }
 
+// net.connect calls Socket.prototype.connect: only the outer call of a
+// connection is recorded, so that each attempt counts once.
+let connecting = 0;
+
 function guardConnect(object, name, label) {
   const original = object[name];
   const guarded = function guarded(...args) {
+    if (connecting > 0) {
+      return original.apply(this, args);
+    }
     const target = targetOf(args);
     const address = target ? `${target.host}:${target.port}` : null;
     if (address !== null && ALLOW.has(address)) {
       record({ kind: 'connect', name: label, address });
-      return original.apply(this, args);
+      connecting += 1;
+      try {
+        return original.apply(this, args);
+      } finally {
+        connecting -= 1;
+      }
     }
     record({ kind: 'blocked', name: label, address });
     throw new Error(`${label} is blocked by the qualification`);

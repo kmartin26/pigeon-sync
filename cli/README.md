@@ -90,7 +90,7 @@ fingerprint:
 
 ```text
 $ pigeon trust --fingerprint SHA256:lC/F7un0lO5hUQcIU4kY1u6hazvA14C4MkBWU6tpRkA
-The ssh-ed25519 host key SHA256:lC/F7un0lO5hUQcIU4kY1u6hazvA14C4MkBWU6tpRkA of [sftp.example.com]:2222 is now trusted (/home/me/.config/pigeon-sync/known_hosts).
+The ssh-ed25519 host key SHA256:lC/F7un0lO5hUQcIU4kY1u6hazvA14C4MkBWU6tpRkA of [sftp.example.com]:2222 is now trusted (~/.config/pigeon-sync/known_hosts).
 ```
 
 Options:
@@ -131,8 +131,13 @@ With `--json`, the document has `target` (`entry`, `name`, `profile`,
   (`@revoked`, `@cert-authority`), patterns, hashed names and several names on
   one line are refused. You can edit the file by hand.
 - The folder must have the mode 700 and the file 600, both owned by you and
-  not symbolic links; the file is 1 MiB at most. Otherwise the store cannot
-  be used (`TRUST_STORE_INVALID`, exit code 3), and nothing connects.
+  not symbolic links; the file is 1 MiB at most, and a change that would make
+  it larger is refused. Each folder above it, up to the root, must belong to
+  you or to root and must not be writable by other users (a folder of root
+  with the sticky bit, such as `/tmp`, is accepted), as `sshd` requires for
+  its own files. Missing folders are created with the mode 700. Otherwise the
+  store cannot be used (`TRUST_STORE_INVALID`, exit code 3), and nothing
+  connects.
 - Changes are written to a temporary file, then renamed. A lock file
   (`known_hosts.lock`) stops concurrent changes: a change that finds it gives
   `TRUST_STORE_LOCKED`. If no command runs, a lock left by a stopped command

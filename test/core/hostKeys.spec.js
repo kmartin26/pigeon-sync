@@ -293,8 +293,53 @@ describe('reading the store', () => {
 
   test('a file or a folder of another user', () => {
     writeStore(`example.com ${ed25519.line}\n`);
-    jest.spyOn(process, 'getuid').mockReturnValue(process.getuid() + 1);
+    const other = process.getuid() + 1;
+    jest.spyOn(process, 'getuid').mockReturnValue(other);
+    // The folders above belong to the "other" user too, or to root.
+    const stat = fs.statSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((target, options) => {
+      const stats = stat(target, options);
+      return { mode: stats.mode, uid: stats.uid === 0 ? 0 : other };
+    });
     refusal(/belongs to another user/);
+  });
+
+  test('a folder above the store that other users can change', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    const config = path.join(base, 'config');
+    for (const mode of [0o777, 0o775, 0o757]) {
+      fs.chmodSync(config, mode);
+      refusal(new RegExp(`the folder ${config} can be changed by other users`));
+    }
+    fs.chmodSync(config, 0o755);
+    expect(readTrustStore(file).lines).toHaveLength(1);
+    // A folder above it, owned by another user.
+    const stat = fs.statSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((target, options) => {
+      const stats = stat(target, options);
+      return { mode: stats.mode, uid: target === base ? process.getuid() + 1 : stats.uid };
+    });
+    refusal(new RegExp(`the folder ${base} can be changed by other users`));
+  });
+
+  test('a folder above the store reached through a link, and a folder of root with the sticky bit', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    const link = path.join(base, 'link');
+    fs.symlinkSync(path.join(base, 'config'), link);
+    expect(readTrustStore(path.join(link, 'pigeon-sync', 'known_hosts')).lines).toHaveLength(1);
+    const tmp = fs.realpathSync('/tmp');
+    const tmpStats = fs.statSync(tmp);
+    if (tmpStats.uid === 0 && (tmpStats.mode & 0o1002) === 0o1002) {
+      const inTmp = fs.mkdtempSync(path.join(tmp, 'pigeon-hostkeys-'));
+      try {
+        fs.chmodSync(inTmp, 0o700);
+        const stored = path.join(inTmp, 'pigeon-sync', 'known_hosts');
+        updateTrustStore(stored, current => ({ store: withKeyAdded(current, 'example.com', parseHostKeyText(ed25519.line)), result: null }));
+        expect(readTrustStore(stored).lines).toHaveLength(1);
+      } finally {
+        fs.rmSync(inTmp, { recursive: true, force: true });
+      }
+    }
   });
 
   test('symbolic links', () => {
@@ -363,6 +408,41 @@ describe('changing the store', () => {
     expect(fs.statSync(folder).mode & 0o777).toBe(0o700);
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(fs.readFileSync(file, 'utf8')).toBe(`example.com ${ed25519.line}\n`);
+    expect(fs.readdirSync(folder)).toEqual(['known_hosts']);
+  });
+
+  test('creates the missing folders above it in 700', () => {
+    const umask = process.umask(0);
+    try {
+      expect(updateTrustStore(file, add('example.com', ed25519))).toBe('added');
+    } finally {
+      process.umask(umask);
+    }
+    expect(fs.statSync(path.dirname(folder)).mode & 0o777).toBe(0o700);
+  });
+
+  test('a store that would be larger than 1 MiB is not written', () => {
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    fs.chmodSync(folder, 0o700);
+    // Valid lines, up to just under 1 MiB.
+    const line = `example.com ${ed25519.line}\n`;
+    const comments = '#'.repeat(1000) + '\n';
+    let content = line + comments.repeat(Math.floor((1024 * 1024 - line.length - 2000) / comments.length));
+    // 20 bytes under 1 MiB: any new line goes over.
+    content += '#'.repeat(1024 * 1024 - 20 - content.length - 1) + '\n';
+    expect(Buffer.byteLength(content)).toBe(1024 * 1024 - 20);
+    fs.writeFileSync(file, content, { mode: 0o600 });
+    expect(readTrustStore(file).lines.length).toBeGreaterThan(1000);
+    let caught;
+    try {
+      updateTrustStore(file, add('other.example.com', ed25519));
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TrustStoreError);
+    expect(caught.code).toBe('TRUST_STORE_INVALID');
+    expect(caught.message).toContain('larger than 1 MiB');
+    expect(fs.readFileSync(file, 'utf8')).toBe(content);
     expect(fs.readdirSync(folder)).toEqual(['known_hosts']);
   });
 

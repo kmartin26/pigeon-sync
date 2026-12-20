@@ -404,6 +404,25 @@ describe('trust', () => {
     expect((await trust(['--remove'])).doc.status).toBe('not-trusted');
   });
 
+  test('--remove counts the keys under the lock; without any store, creates nothing', async () => {
+    const none = await trust(['--remove']);
+    expect(none.doc).toMatchObject({ status: 'not-trusted', removed: 0 });
+    expect(fs.existsSync(path.dirname(store()))).toBe(false);
+
+    // A store without a key for the server, while another change holds the
+    // lock: that change may be adding one, so the removal waits for no stale
+    // answer and is refused.
+    await trust(['--fingerprint', fingerprint(keyA), '--key', keyA], { ...direct, host: 'other.example.test' });
+    const lock = `${store()}.lock`;
+    fs.writeFileSync(lock, '', { mode: 0o600 });
+    const locked = await trust(['--remove']);
+    expect(locked.exitCode).toBe(3);
+    expect(locked.doc.error.code).toBe('TRUST_STORE_LOCKED');
+    expect(fs.existsSync(lock)).toBe(true);
+    fs.unlinkSync(lock);
+    expect((await trust(['--remove'])).doc).toMatchObject({ status: 'not-trusted', removed: 0 });
+  });
+
   test('the second connection of a chain, named as forwardOut reaches it', async () => {
     const { doc } = await trust(['--hop', '2', '--fingerprint', fingerprint(keyA), '--key', keyA], chain);
     expect(doc.endpoint).toEqual({ host: '10.0.0.5', port: 22, hop: 2, name: '10.0.0.5' });
