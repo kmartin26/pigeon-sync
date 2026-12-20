@@ -128,6 +128,7 @@ function plan(option: SyncOption, setup: PlanSetup = {}): Promise<SyncPlan> {
     reverseTransferSettings,
     dirPerm,
     ends,
+    documents: createCorePorts().documents,
   });
 }
 
@@ -998,6 +999,35 @@ describe('transfer algorithm', () => {
 
         await expect(plan({ bothDiretions: true })).rejects.toThrow('has unsaved changes');
         expect(read('/local/b')).toEqual('b');
+      });
+
+      test('a local document that has unsaved changes after the comparison is not replaced', async () => {
+        fillFs({ local: { b: file('b') }, remote: { b: file('$b', 2) } });
+        const result = await plan({ bothDiretions: true });
+        (getOpenTextDocuments as jest.Mock).mockReturnValue([
+          { fileName: path.join('/local', 'b'), isClosed: false, isDirty: true },
+        ]);
+
+        await expect(execute(result)).rejects.toThrow(TransferIncompleteError);
+        expect(read('/local/b')).toEqual('b');
+        expect(fs.readdirSync('/local')).toEqual(['b']);
+      });
+
+      // Only a file of a folder that the remote does not have is saved.
+      test('a sync to the remote saves a local document with unsaved changes before its upload', async () => {
+        fillFs({ local: { dir: { a: file('a') } }, remote: {} });
+        const result = await plan({});
+        const save = jest.fn(async () => {
+          fs.writeFileSync('/local/dir/a', 'saved');
+          return true;
+        });
+        (getOpenTextDocuments as jest.Mock).mockReturnValue([
+          { fileName: path.join('/local', 'dir', 'a'), isClosed: false, isDirty: true, save },
+        ]);
+
+        await execute(result);
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(read('/remote/dir/a')).toEqual('saved');
       });
     });
 

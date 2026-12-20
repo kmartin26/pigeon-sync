@@ -345,6 +345,24 @@ describe('files waiting for their turn', () => {
 });
 
 describe('document with unsaved changes', () => {
+  test('is saved before its upload', async () => {
+    const save = jest.fn(async () => {
+      vol.writeFileSync('/local/file', 'saved');
+      return true;
+    });
+    (getOpenTextDocuments as jest.Mock).mockReturnValue([
+      { fileName: '/local/file', isClosed: false, isDirty: true, save },
+    ]);
+    try {
+      await uploadFile(createContext('file'));
+    } finally {
+      (getOpenTextDocuments as jest.Mock).mockReturnValue([]);
+    }
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(vol.readFileSync('/remote/file', 'utf8')).toBe('saved');
+  });
+
   test('is not saved for an upload that is refused', async () => {
     const save = jest.fn();
     (getOpenTextDocuments as jest.Mock).mockReturnValue([
@@ -1294,6 +1312,7 @@ describe('FTP: sync plan', () => {
       transferSettings: { perserveTargetMode: false },
       reverseTransferSettings: { perserveTargetMode: false },
       ends: [],
+      documents: createCorePorts().documents,
     });
   }
 
@@ -1392,6 +1411,7 @@ describe('FTP: names that FTP may not read correctly', () => {
       transferSettings: { perserveTargetMode: false },
       reverseTransferSettings: { perserveTargetMode: false },
       ends: [],
+      documents: createCorePorts().documents,
     });
     running.catch(() => undefined);
     for (let index = 0; index < 10; index++) {

@@ -104,6 +104,22 @@ export interface HostKeyPolicy {
   unverified?(): void;
 }
 
+// A text document that the editor holds open.
+export interface OpenDocument {
+  readonly fileName: string;
+  readonly isClosed: boolean;
+  // Whether it has changes that are not saved.
+  readonly isDirty: boolean;
+  // Resolves with whether the document was saved.
+  save(): PromiseLike<boolean>;
+}
+
+// The documents that the editor holds open, read each time they are needed.
+// A program without an editor has none.
+export interface DocumentHost {
+  openDocuments(): readonly OpenDocument[];
+}
+
 // The services of a file service and of the connections that it opens.
 export interface ServicePorts extends ConfigPorts {
   secretPrompt: SecretPrompt;
@@ -112,4 +128,6 @@ export interface ServicePorts extends ConfigPorts {
   activeProfile(): string | null;
   // Without it, the host keys are not verified.
   hostKeys?: HostKeyPolicy;
+  // Saved before their upload, and kept by a sync when they have changes.
+  documents: DocumentHost;
 }

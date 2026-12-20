@@ -8,7 +8,6 @@ import FileService, {
 } from '../../core/fileService';
 import { RemoteFileSystem } from '../../core/fs';
 import { createTempName } from '../../core/tempFile';
-import { getOpenTextDocuments } from '../../host';
 import logger from '../../logger';
 import {
   SyncPlan,
@@ -218,7 +217,10 @@ class Executor {
   }
 
   private async saveBeforeUpload(transfer: PlannedTransfer) {
-    const document = getOpenTextDocuments().find(doc => doc.fileName === transfer.srcFsPath);
+    const document = this.env.fileService
+      .getDocumentHost()
+      .openDocuments()
+      .find(doc => doc.fileName === transfer.srcFsPath);
     if (!document || document.isClosed || !document.isDirty) {
       return;
     }
@@ -426,7 +428,10 @@ class Executor {
       mode: replaces ? replaces.mode : undefined,
       beforeWrite: assertFolderUnchanged,
       verify: async () => {
-        const document = getOpenTextDocuments().find(doc => doc.fileName === targetFsPath);
+        const document = this.env.fileService
+          .getDocumentHost()
+          .openDocuments()
+          .find(doc => doc.fileName === targetFsPath);
         if (document && !document.isClosed && document.isDirty) {
           throw new Error(`${targetFsPath} has unsaved changes`);
         }
