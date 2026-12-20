@@ -62,7 +62,7 @@ import { TransferIncompleteError } from '../../../helper';
 import { requestUpload, reset as resetAutoUpload } from '../../../modules/autoUpload';
 import RemoteFs from '../../../../test/helper/localRemoteFs';
 import { refreshRemoteExplorer } from '../../shared';
-import { uploadFile, uploadFolder, downloadFile } from '../index';
+import { uploadFile, uploadFolder, downloadFile, sync2Remote } from '../index';
 
 let service: FileService;
 let remoteFs: any;
@@ -178,6 +178,26 @@ describe('the result of a transfer command', () => {
 
     expect(vol.readFileSync('/remote/dir/a', 'utf8')).toBe('local a');
     expect(vol.readFileSync('/remote/dir/b/keep', 'utf8')).toBe('keep');
+    expect(refreshRemoteExplorer).toHaveBeenCalledTimes(1);
+  });
+
+  test('a sync with a failed file fails, transfers the other files and refreshes the explorer', async () => {
+    vol.fromJSON({ '/local/dir/a': 'local a', '/local/dir/b': 'local b', '/remote/dir/keep': 'keep' }, '/');
+    const put = remoteFs.put.bind(remoteFs);
+    Object.defineProperty(remoteFs, 'put', {
+      configurable: true,
+      writable: true,
+      value: (input, fsPath, option) =>
+        fsPath === '/remote/dir/b' ? Promise.reject(new Error('Disk full')) : put(input, fsPath, option),
+    });
+
+    const running = sync2Remote(createContext('dir'));
+
+    await expect(running).rejects.toThrow(TransferIncompleteError);
+    await expect(running).rejects.toThrow(NOT_TRANSFERRED(1, 2));
+    expect(vol.readFileSync('/remote/dir/a', 'utf8')).toBe('local a');
+    expect(vol.readFileSync('/remote/dir/keep', 'utf8')).toBe('keep');
+    expect(errors.filter(Boolean)).toHaveLength(1);
     expect(refreshRemoteExplorer).toHaveBeenCalledTimes(1);
   });
 
