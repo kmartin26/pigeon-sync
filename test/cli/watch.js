@@ -37,20 +37,39 @@ function block(object, name, label) {
   if (typeof original !== 'function') {
     return;
   }
-  object[name] = function blocked() {
+  const blocked = function blocked() {
     record({ kind: 'blocked', name: label });
     throw new Error(`${label} is blocked by the qualification`);
   };
+  // Lets the qualification check that nothing was left out.
+  blocked.blockedByQualification = true;
+  object[name] = blocked;
+}
+
+// The functions of the DNS module and of its resolvers that resolve a name or
+// an address, own or inherited: every one, not a list that could miss one.
+const DNS_FUNCTION = /^(resolve|lookup|reverse)/;
+
+function blockDns(object, label) {
+  const done = new Set();
+  for (let level = object; level && level !== Object.prototype && level !== Function.prototype; level = Object.getPrototypeOf(level)) {
+    Object.getOwnPropertyNames(level).forEach(name => {
+      if (!done.has(name) && DNS_FUNCTION.test(name) && typeof object[name] === 'function') {
+        done.add(name);
+        block(level, name, `${label}.${name}`);
+      }
+    });
+  }
 }
 
 block(net, 'connect', 'net.connect');
 block(net, 'createConnection', 'net.createConnection');
 block(net.Socket.prototype, 'connect', 'net.Socket.connect');
 block(tls, 'connect', 'tls.connect');
-['lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCname', 'resolveMx', 'resolveNs', 'resolveSrv', 'resolveTxt', 'reverse'].forEach(name => {
-  block(dns, name, `dns.${name}`);
-  block(dns.promises, name, `dns.promises.${name}`);
-});
+blockDns(dns, 'dns');
+blockDns(dns.promises, 'dns.promises');
+blockDns(dns.Resolver.prototype, 'dns.Resolver');
+blockDns(dns.promises.Resolver.prototype, 'dns.promises.Resolver');
 ['request', 'get'].forEach(name => {
   block(http, name, `http.${name}`);
   block(https, name, `https.${name}`);

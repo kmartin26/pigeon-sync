@@ -282,21 +282,57 @@ function realOrSelf(file) {
   }
 }
 
-// The folders whose configuration a run may read: the folder of --workspace,
-// or the current folder and its parents.
-function runRoots(argv, cwd) {
+// The folder whose configuration a run may read, as the contract defines
+// the discovery: the folder of --workspace; or the nearest folder with a
+// configuration from the current folder up to the root of its Git repository
+// (the current folder alone outside one). A run that ends with no
+// configuration or no workspace reads none.
+function runRoots(argv, cwd, errorCode) {
+  if (errorCode === 'CONFIG_NOT_FOUND' || errorCode === 'WORKSPACE_NOT_FOUND' || errorCode === 'USAGE') {
+    return [];
+  }
   const index = argv.findIndex(value => value === '--workspace' || value.startsWith('--workspace='));
   if (index !== -1) {
     const value = argv[index].includes('=') ? argv[index].slice('--workspace='.length) : argv[index + 1];
     return typeof value === 'string' ? [realOrSelf(path.resolve(cwd, value))] : [];
   }
-  const roots = [];
-  for (let folder = realOrSelf(cwd); ; folder = path.dirname(folder)) {
-    roots.push(folder);
+  const start = realOrSelf(cwd);
+  let searched = [start];
+  for (let folder = start; ; folder = path.dirname(folder)) {
+    if (folder !== start) {
+      searched.push(folder);
+    }
+    if (lstatOrNull(path.join(folder, '.git'))) {
+      break;
+    }
     if (path.dirname(folder) === folder) {
-      return roots;
+      searched = [start];
+      break;
     }
   }
+  const found = searched.find(hasConfiguration);
+  return found ? [found] : [];
+}
+
+function lstatOrNull(file) {
+  try {
+    return fs.lstatSync(file);
+  } catch (error) {
+    return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? null : error;
+  }
+}
+
+// Whether the discovery stops at a folder: its .vscode is a link or cannot
+// be read, or holds an entry sftp.json.
+function hasConfiguration(folder) {
+  const vscode = lstatOrNull(path.join(folder, '.vscode'));
+  if (!vscode) {
+    return false;
+  }
+  if (vscode instanceof Error || vscode.isSymbolicLink()) {
+    return true;
+  }
+  return vscode.isDirectory() && lstatOrNull(path.join(folder, '.vscode', 'sftp.json')) !== null;
 }
 
 // The files under the fixtures that a run may open, even in vain: the files
@@ -361,7 +397,10 @@ function checkEveryRun(result) {
   const reads = result.watch
     .filter(entry => entry.kind === 'fs' && /open|readFile|createReadStream/.test(entry.name))
     .map(entry => ({ file: entry.path, failed: false }));
-  const roots = runRoots(result.argv, result.cwd);
+  // The code of the error of the run, in JSON or in text.
+  const textCode = /\(([A-Z_]+)\)$/m.exec(result.stderr || '');
+  const errorCode = result.doc && result.doc.error ? result.doc.error.code : textCode ? textCode[1] : undefined;
+  const roots = runRoots(result.argv, result.cwd, errorCode);
   reads.concat(result.syscalls).forEach(({ file: name, failed, system }) => {
     const file = path.resolve(result.cwd, name);
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
@@ -1009,6 +1048,33 @@ function secrets() {
       // The name with a backslash of "ignore files", decoded.
       assert.ok([...openedBySystem].some(file => file.endsWith(path.join('ignore', 'back\\slash'))), 'no ignore/back\\slash in the trace of strace');
     }
+  });
+
+  check('the preload blocks every function that resolves a name', () => {
+    // Read without calling them: no query leaves the machine.
+    const probe = `
+      const dns = require('dns');
+      const names = [];
+      const missing = [];
+      for (const [object, label] of [[dns, 'dns'], [dns.promises, 'dns.promises'], [new dns.Resolver(), 'Resolver'], [new dns.promises.Resolver(), 'promises.Resolver']]) {
+        const own = new Set();
+        for (let level = object; level && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
+          Object.getOwnPropertyNames(level).forEach(name => own.add(name));
+        }
+        own.forEach(name => {
+          if (/^(resolve|lookup|reverse)/.test(name) && typeof object[name] === 'function') {
+            names.push(label + '.' + name);
+            if (!object[name].blockedByQualification) missing.push(label + '.' + name);
+          }
+        });
+      }
+      process.stdout.write(JSON.stringify({ names, missing }));
+    `;
+    const child = spawnSync(process.execPath, ['-e', probe], { cwd: BASE, env: environment({}), encoding: 'utf8' });
+    readLog(LOG);
+    const { names, missing } = JSON.parse(child.stdout);
+    assert.ok(['dns.lookup', 'dns.resolveSoa', 'dns.promises.resolvePtr', 'Resolver.resolveCaa'].every(name => names.includes(name)), names.join(' '));
+    assert.deepStrictEqual(missing, []);
   });
 
   check('the strace decoder reads the escapes of C', () => {
