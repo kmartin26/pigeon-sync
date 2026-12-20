@@ -9,7 +9,7 @@ import {
 } from './fs';
 import localFs from './localFs';
 import { maskFtpCommand } from '../helper/mask';
-import { ServicePorts } from './ports';
+import { HostKeyVerifier, ServicePorts } from './ports';
 
 // The identity of a connection is a keyed digest: the options contain secrets,
 // so neither their values nor a digest that could be checked against a guess may
@@ -84,7 +84,8 @@ class RemoteConnection {
       protocol: string;
       remoteTimeOffsetInHours: number;
     },
-    private ports: ServicePorts
+    private ports: ServicePorts,
+    private hostKeyVerifier?: HostKeyVerifier
   ) {
     const { logger } = ports;
     const connectOption = Object.assign({}, option);
@@ -133,11 +134,18 @@ class RemoteConnection {
   }
 
   open() {
+    if ((this.connectOption as any).protocol === 'sftp' && this.hostKeyVerifier === undefined && this.ports.hostKeys) {
+      const { hostKeys } = this.ports;
+      if (hostKeys.unverified) {
+        hostKeys.unverified();
+      }
+    }
     this.ports.connectionIndicator.connecting(this.connectOption.connectTimeout);
     this.opening = this.fs
       .connect(this.connectOption, {
         askForPasswd: this.ports.secretPrompt,
         logger: this.ports.logger,
+        ...(this.hostKeyVerifier ? { hostKeyVerifier: this.hostKeyVerifier } : {}),
       })
       .then(
         () => {
@@ -211,10 +219,14 @@ export async function createRemoteIfNoneExist(
     return localFs;
   }
 
-  const identity = getConnectionIdentity(option);
+  // A connection opened with a verifier is not shared with a file service that
+  // has none, and the reverse: a change of the setting applies to the next
+  // connection.
+  const hostKeyVerifier = option.protocol === 'sftp' && ports.hostKeys ? ports.hostKeys.verifier() : undefined;
+  const identity = getConnectionIdentity(option) + (hostKeyVerifier ? ' verified' : '');
   let connection = connections.get(identity);
   if (connection === undefined) {
-    connection = new RemoteConnection(identity, option, ports);
+    connection = new RemoteConnection(identity, option, ports, hostKeyVerifier);
     connections.set(identity, connection);
     connection.open();
   }

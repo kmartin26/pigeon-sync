@@ -1,0 +1,14 @@
+# The configuration of the atmoz/sftp image, with LogLevel DEBUG3: sshd logs
+# each SSH message that it receives ("receive packet: type N"), so that the
+# integration suite sees whether a client authenticated.
+Protocol 2
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+UseDNS no
+PermitRootLogin no
+X11Forwarding no
+AllowTcpForwarding no
+LogLevel DEBUG3
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp
+ChrootDirectory %h

@@ -85,6 +85,20 @@
           "type": "boolean",
           "default": false,
           "description": "\"Download\" instead of \"View Content\" when open file in Remote Explorer"
+        },
+        "sftp.hostKeyVerification": {
+          "type": "string",
+          "enum": [
+            "off",
+            "strict"
+          ],
+          "enumDescriptions": [
+            "Accept any SSH host key, as before. A warning recalls it once per window.",
+            "Refuse an SSH connection, each hop included, when the host key of the server is not in the Pigeon trust store."
+          ],
+          "default": "off",
+          "scope": "machine",
+          "markdownDescription": "Verify the host key of each SSH server before any authentication, against the Pigeon trust store (`known_hosts` in the `pigeon-sync` folder of the user configuration folder). Only the user setting counts: a workspace cannot change it. Applies to the next connection."
         }
       }
     },

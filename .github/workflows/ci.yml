@@ -62,14 +62,21 @@ jobs:
       - name: Build the command line interface
         run: npx webpack --mode production --config webpack.cli.config.js
 
+      - name: Start a disposable SSH server
+        run: node test/cli/ssh-servers.js up "$RUNNER_TEMP/ssh-servers.json"
+
       - name: Qualify the built command
-        run: node test/cli/qualification.js
+        run: node test/cli/qualification.js --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
 
       - name: Install strace
         run: sudo apt-get update && sudo apt-get install -y strace
 
       - name: Qualify the built command under strace
-        run: node test/cli/qualification.js --strace
+        run: node test/cli/qualification.js --strace --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
 
       - name: Pack, install and qualify the package
-        run: node scripts/pack-cli.js --install-check
+        run: node scripts/pack-cli.js --install-check --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
+
+      - name: Stop the SSH server
+        if: always()
+        run: node test/cli/ssh-servers.js down

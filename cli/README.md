@@ -4,9 +4,10 @@ The command line interface of [Pigeon Sync](https://github.com/kmartin26/pigeon-
 It reads the `.vscode/sftp.json` of a workspace, as the extension uses it, and
 works without VS Code.
 
-This first version is **offline**: it checks a configuration and lists its
-destinations. It opens no connection, asks for no password and never reads a
-private key. It does not transfer files.
+It checks a configuration, lists its destinations, and keeps the host keys of
+the SSH servers that you trust. Only `pigeon trust` opens a connection, for the
+key exchange only, and only when you give no key. No command asks for a
+password, reads a private key or transfers files.
 
 ## Requirements
 
@@ -27,6 +28,11 @@ npm install --prefix ~/pigeon-cli ./kmartin26-pigeon-sync-cli-0.1.0.tgz
 ```text
 pigeon config check [--workspace <folder>] [--context <folder>] [--profile <name>] [--json]
 pigeon targets      [--workspace <folder>] [--context <folder>] [--profile <name>] [--json]
+pigeon trust        [--workspace <folder>] [--context <folder>] [--profile <name>] [--hop 1|2]
+                    --fingerprint SHA256:<base64> [--key "<type> <base64>"] [--key-type <type>]
+                    [--replace] [--json]
+pigeon trust        [--workspace <folder>] [--context <folder>] [--profile <name>] [--hop 1|2]
+                    --remove [--json]
 pigeon --help | -h  [command]
 pigeon --version    [--json]
 ```
@@ -35,6 +41,8 @@ pigeon --version    [--json]
 - `targets` lists the destinations: protocol, each connection with its host,
   port and user, and the remote path. Passwords, passphrases, key paths and the
   raw configuration are never shown.
+- `trust` adds the host key of a server to the trust store, once its
+  fingerprint matches the one you give (see [Trusting a server](#trusting-a-server)).
 
 A *target* is an entry without profiles, or one profile of an entry with
 profiles. An entry with profiles is only used through its profiles.
@@ -62,6 +70,86 @@ profiles. An entry with profiles is only used through its profiles.
   profile: `PROFILE_NOT_FOUND`.
 - Without `--profile`, every profile is listed. **No profile is chosen
   implicitly**: `defaultProfile` is only marked (`isDefaultProfile`).
+
+## Trusting a server
+
+Before a connection, the host key that an SSH server presents must be in the
+trust store of the user. `pigeon trust` adds it, after you check its
+fingerprint:
+
+1. Get the fingerprint of the server from another channel: its administrator,
+   or `ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub` on the server.
+2. Run `pigeon trust --fingerprint SHA256:<base64>` in the workspace. The
+   selection must give exactly one SFTP target (`TARGET_AMBIGUOUS` otherwise):
+   use `--context` and `--profile`.
+3. The command connects to the first server of the target for the key
+   exchange only. It closes the connection before any authentication: no user
+   name, password, key or agent signature is sent. If the fingerprint of the
+   presented key differs, it exits with 3 (`FINGERPRINT_MISMATCH`) and writes
+   nothing.
+
+```text
+$ pigeon trust --fingerprint SHA256:lC/F7un0lO5hUQcIU4kY1u6hazvA14C4MkBWU6tpRkA
+The ssh-ed25519 host key SHA256:lC/F7un0lO5hUQcIU4kY1u6hazvA14C4MkBWU6tpRkA of [sftp.example.com]:2222 is now trusted (/home/me/.config/pigeon-sync/known_hosts).
+```
+
+Options:
+
+- `--hop 2` names the server that the first one forwards to. The command does
+  not connect to it: give its public key with `--key "<type> <base64>"`, from
+  a trusted source (the line of its `.pub` file). `--key` also works for the
+  first server, without any connection. The fingerprint must still match.
+- `--key-type <type>` asks the server for a key of this type
+  (`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`,
+  `ecdsa-sha2-nistp521` or `ssh-rsa`), when the fingerprint you have is of
+  another type than the one that the server presents first.
+- The store keeps one key per server and type. A server that presents a key
+  of a type already trusted, with another value, gives `HOST_KEY_CHANGED`:
+  after you check the new fingerprint, `--replace` replaces every key of the
+  server by this one.
+- `--remove` removes every key of the server (it takes no fingerprint).
+
+With `--json`, the document has `target` (`entry`, `name`, `profile`,
+`context`), `endpoint` (`host`, `port`, `hop`, `name` as in the store), `key`
+(`type`, `fingerprint`, or `null`), `status` (`added`, `already-trusted`,
+`replaced`, `removed` or `not-trusted`), `store` (the file) and, for
+`--remove`, `removed` (the number of keys). `FINGERPRINT_MISMATCH` and
+`HOST_KEY_CHANGED` errors add `details` with `endpoint` and `presented`
+(`type`, `fingerprint`).
+
+### The trust store
+
+- The file `known_hosts` of the `pigeon-sync` folder of your configuration
+  folder: `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` (or
+  `~/.config`) on Linux, `%APPDATA%` on Windows. The extension uses the same
+  file when `sftp.hostKeyVerification` is `strict`.
+- Neither a workspace nor `sftp.json` can add a key, choose another store or
+  turn the verification off.
+- The format of OpenSSH `known_hosts`, not hashed, one key per line:
+  `host type base64`, or `[host]:port type base64` for a port other than 22.
+  Empty lines and lines that start with `#` are ignored. Markers
+  (`@revoked`, `@cert-authority`), patterns, hashed names and several names on
+  one line are refused. You can edit the file by hand.
+- The folder must have the mode 700 and the file 600, both owned by you and
+  not symbolic links; the file is 1 MiB at most. Otherwise the store cannot
+  be used (`TRUST_STORE_INVALID`, exit code 3), and nothing connects.
+- Changes are written to a temporary file, then renamed. A lock file
+  (`known_hosts.lock`) stops concurrent changes: a change that finds it gives
+  `TRUST_STORE_LOCKED`. If no command runs, a lock left by a stopped command
+  can be removed.
+- `~/.ssh/known_hosts` is not read.
+
+### How servers are named
+
+The store names a server as the configuration does: the `host` of the entry
+(or the `HostName` of the SSH config for this host), lowercase, and its port.
+The second server of a hop is named by the host and port that the first server
+forwards to. The name is not resolved: the address that it resolves to is not
+compared, as OpenSSH does by default without `CheckHostIP`. A key trusted for
+a name is not trusted for its address, and a name that resolves to another
+server must present a trusted key. Names with other characters than letters,
+digits, `.`, `_` and `-`, or IPv6 addresses written otherwise than in hex
+digits, are refused (`TRUST_ENDPOINT_UNSUPPORTED`).
 
 ### Command line errors
 
@@ -123,6 +211,15 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `ACCESS_REFUSED` | 2 | In a target or an entry problem: the security policy refuses an access. |
 | `REMOTE_UNSUPPORTED` | 2 | In a target: the `remote` key is used. |
 | `HOP_CHAIN_UNSUPPORTED` | 2 | In a target: more than one hop. |
+| `TARGET_AMBIGUOUS` | 2 | `trust`: the selection does not give exactly one target. |
+| `TRUST_NOT_SSH` | 2 | `trust`: the target does not use SFTP. |
+| `HOP_NOT_FOUND` | 2 | `trust`: the target has no connection of `--hop`. |
+| `TRUST_ENDPOINT_UNSUPPORTED` | 2 | `trust`: the store cannot name the server. |
+| `FINGERPRINT_MISMATCH` | 3 | `trust`: the key has another fingerprint than the one given. Nothing is written. |
+| `HOST_KEY_CHANGED` | 3 | `trust`: the store has another key of the same type for the server. |
+| `NETWORK_ERROR` | 3 | `trust`: the connection or the key exchange failed. |
+| `TRUST_STORE_INVALID` | 3 | `trust`: the trust store cannot be read or used. |
+| `TRUST_STORE_LOCKED` | 3 | `trust`: another change of the trust store is running. |
 
 Warnings of a target (they do not change the exit code):
 
@@ -139,14 +236,15 @@ Warnings of a target (they do not change the exit code):
 | 0 | Success. |
 | 1 | Internal error, or Node.js older than 22. |
 | 2 | Configuration error: no configuration, invalid configuration, a target or an entry with an error, a refused access. |
+| 3 | Network, authentication or host key error, or a trust store that cannot be used. |
 | 64 | Command line error. |
 
-Codes 3 to 6 and 130 are reserved for later versions.
+Codes 4 to 6 and 130 are reserved for later versions.
 
 ## Security policy
 
-The command reads only the `.vscode/sftp.json` of the workspace and the files
-that the policy below allows. The configuration cannot extend this policy.
+The command reads only the `.vscode/sftp.json` of the workspace, the trust
+store, and the files that the policy below allows. The configuration cannot extend this policy.
 There is no user setting for it in this version.
 
 | Configuration | Allowed | Otherwise |
@@ -178,10 +276,13 @@ There is no user setting for it in this version.
 
 ## Limitations
 
-- Offline only: no connection, no transfer.
+- No transfer. `pigeon trust` is the only command that connects, to the first
+  server of one target, for the key exchange only. A target refused by the
+  policy (for example with `remote` or more than one hop) gets no connection.
 - Chains of more than one hop, and the `remote` key, are not supported.
 - No user permissions: the policy is fixed.
-- Windows is not qualified.
+- Windows is not qualified. There, the trust store is checked as on other
+  systems except for its owner and modes, which Windows does not report.
 - The check of the Node.js version runs only if the bundle loads.
 - The checks of a path and the opening of a file are separate steps. The
   opened file is compared with the checked one, and the real path of each

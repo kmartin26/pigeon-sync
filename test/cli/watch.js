@@ -3,7 +3,10 @@
 // named by PIGEON_WATCH_LOG:
 //
 // - every call of a function that opens a network connection, resolves a name
-//   or starts a process; the call fails;
+//   or starts a process; the call fails, except a connection to an address of
+//   PIGEON_WATCH_ALLOW (`host:port`, separated by commas), which is recorded
+//   and made;
+// - the loading of ssh2, seen by its first call of crypto.getCiphers;
 // - every call of a function of `fs` that takes a path (open, read, stat,
 //   real path, link, access), with the path;
 // - every module loaded by `require` that is not built into Node.js.
@@ -22,6 +25,7 @@ const http = require('http');
 const https = require('https');
 const dgram = require('dgram');
 const childProcess = require('child_process');
+const crypto = require('crypto');
 
 const LOG = process.env.PIGEON_WATCH_LOG;
 const append = fs.appendFileSync;
@@ -62,9 +66,56 @@ function blockDns(object, label) {
   }
 }
 
-block(net, 'connect', 'net.connect');
-block(net, 'createConnection', 'net.createConnection');
-block(net.Socket.prototype, 'connect', 'net.Socket.connect');
+// The addresses of the test servers that pigeon trust may reach.
+const ALLOW = new Set((process.env.PIGEON_WATCH_ALLOW || '').split(',').filter(Boolean));
+
+// The host and the port of the arguments of net.connect, net.createConnection
+// and Socket.connect: (options), (port, host) or (path).
+function targetOf(args) {
+  const [first, second] = args;
+  if (first && typeof first === 'object' && !Array.isArray(first)) {
+    if (typeof first.path === 'string') {
+      return null;
+    }
+    return { host: typeof first.host === 'string' ? first.host : 'localhost', port: Number(first.port) };
+  }
+  if (typeof first === 'number' || (typeof first === 'string' && /^[0-9]+$/.test(first))) {
+    return { host: typeof second === 'string' ? second : 'localhost', port: Number(first) };
+  }
+  return null;
+}
+
+function guardConnect(object, name, label) {
+  const original = object[name];
+  const guarded = function guarded(...args) {
+    const target = targetOf(args);
+    const address = target ? `${target.host}:${target.port}` : null;
+    if (address !== null && ALLOW.has(address)) {
+      record({ kind: 'connect', name: label, address });
+      return original.apply(this, args);
+    }
+    record({ kind: 'blocked', name: label, address });
+    throw new Error(`${label} is blocked by the qualification`);
+  };
+  guarded.blockedByQualification = true;
+  object[name] = guarded;
+}
+
+guardConnect(net, 'connect', 'net.connect');
+guardConnect(net, 'createConnection', 'net.createConnection');
+guardConnect(net.Socket.prototype, 'connect', 'net.Socket.connect');
+
+// ssh2 lists the ciphers of Node.js when it loads (ssh2/lib/protocol/constants.js
+// and keyParser.js); nothing else in the bundle does.
+const getCiphers = crypto.getCiphers;
+let ssh2Loaded = false;
+crypto.getCiphers = function () {
+  if (!ssh2Loaded) {
+    ssh2Loaded = true;
+    record({ kind: 'ssh2' });
+  }
+  return getCiphers.apply(this, arguments);
+};
 block(tls, 'connect', 'tls.connect');
 blockDns(dns, 'dns');
 blockDns(dns.promises, 'dns.promises');

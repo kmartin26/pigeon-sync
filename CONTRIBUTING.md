@@ -132,14 +132,19 @@ npm run test:integration
 
 The suite starts the containers of
 [test/integration/docker-compose.yml](test/integration/docker-compose.yml),
-which listen on `127.0.0.1` only (ports 52222, 52121 and 52100-52109) and know a
-single test account with a fake password. It writes local files in a new
+which listen on `127.0.0.1` only (ports 52222, 52223, 52121 and 52100-52109)
+and know a single test account with a fake password. The second SFTP server
+(52223) is a bastion that forwards to the first one, for chains of two SSH
+connections. Both SSH servers log each message that they receive, so
+`test/integration/hostKey.integration.ts` can check that a refused host key
+gets no authentication; that file also needs the built command line interface
+(see below). It writes local files in a new
 temporary folder, and removes the folder and the containers at the end. Set
 `PIGEON_IT_KEEP_SERVERS=1` to keep the containers for debugging, then run
 `docker compose -f test/integration/docker-compose.yml down --volumes` to remove
 them. The images are pinned by digest; to update one, change its digest and
-run the suite again. Run this suite for changes to the transfer, sync, or
-remote file system code. It does not use your SSH configuration, keys, or agent,
+run the suite again. Run this suite for changes to the transfer, sync, connection
+or remote file system code. It does not use your SSH configuration, keys, or agent,
 and must never point to a real server.
 
 For documentation-only changes, check relative links, examples, referenced paths,
@@ -214,15 +219,22 @@ not depend on `vscode`. Its webpack build bundles it, with its dependencies, in
 
 ```sh
 npx webpack --mode production --config webpack.cli.config.js
-node test/cli/qualification.js
-node scripts/pack-cli.js --install-check
+node test/cli/ssh-servers.js up /tmp/ssh-servers.json
+node test/cli/qualification.js --ssh-servers /tmp/ssh-servers.json
+node scripts/pack-cli.js --install-check --ssh-servers /tmp/ssh-servers.json
+node test/cli/ssh-servers.js down
 ```
 
 `test/cli/qualification.js` runs the built command as a black box, in
 temporary folders with a temporary `HOME`, and checks its outputs, exit codes,
 file accesses and the absence of network and process calls. On Linux, add
 `--strace` to also check the files opened by each process. `--bin <file>` tests
-another build, such as an installed `pigeon`.
+another build, such as an installed `pigeon`. `--ssh-servers <file>` adds the
+cases of `pigeon trust` that connect, against the disposable SSH server that
+`test/cli/ssh-servers.js` starts (it writes the fingerprints of its host keys,
+read with `ssh-keygen` in the container); only the addresses of that file may
+be reached. Without it, these cases are skipped and any connection fails the
+qualification.
 
 `scripts/pack-cli.js` packs the command with `npm pack` from a staging folder,
 checks the files of the archive, and with `--install-check` installs it offline

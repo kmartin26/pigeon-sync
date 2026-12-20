@@ -3,7 +3,9 @@ import upath from '../upath';
 import RemoteClient, { ErrorCode, ConnectOption, Config } from './remoteClient';
 import localFs from '../localFs';
 import { FileSystem, RemoteFileSystem, SFTPFileSystem } from '../fs';
-import { Logger } from '../ports';
+import { HostKeyEndpoint, HostKeyVerifier, Logger } from '../ports';
+import { normalizedPort } from '../config/identity';
+import { hostKeyEndpoint } from '../hostKeys/endpoint';
 import CustomError from '../customError';
 import { limitOpenHandles, normalizeLimit } from './openHandleLimit';
 
@@ -12,6 +14,56 @@ import { limitOpenHandles, normalizeLimit } from './openHandleLimit';
 export function isEncryptedKeyWithoutPassphrase(privateKey: string): boolean {
   const parsed = sshUtils.parseKey(privateKey);
   return parsed instanceof Error && /no passphrase given/.test(parsed.message);
+}
+
+// The server that ssh2 reaches with these options (ssh2/lib/client.js,
+// `connect`), named as destinationIdentity names it: through a forwarded
+// socket, the host and the port given to `forwardOut`; otherwise `hostname`,
+// `host` or localhost, on `port` or 22. Null when the trust store cannot name
+// it.
+export function hostKeyEndpointOf(option: any): HostKeyEndpoint | null {
+  const forwarded = option.sock !== undefined && option.sock !== null;
+  const host = forwarded ? option.host : option.hostname || option.host || 'localhost';
+  const port = forwarded ? normalizedPort(option.port) : normalizedPort(option.port, 22);
+  if (typeof host !== 'string' || port === null || hostKeyEndpoint(host, port) === null) {
+    return null;
+  }
+  return { host, port };
+}
+
+// The `hostVerifier` of one ssh2 connection. It answers at once (ssh2 then
+// refuses the key before NEWKEYS, so before any authentication) and records
+// the reason of a refusal. The first key accepted is the only one accepted by a
+// later key exchange of the same connection, as OpenSSH does, without reading
+// the trust store again.
+function hostVerifierOf(verifier: HostKeyVerifier, endpoint: HostKeyEndpoint) {
+  const state: { accepted?: Buffer; refusal?: string } = {};
+  const hostVerifier = (key: Buffer): boolean => {
+    try {
+      if (!Buffer.isBuffer(key)) {
+        state.refusal = 'The host key could not be verified.';
+        return false;
+      }
+      if (state.accepted !== undefined) {
+        if (state.accepted.equals(key)) {
+          return true;
+        }
+        state.refusal = 'The server presented another host key during the connection.';
+        return false;
+      }
+      const verdict = verifier.verify(endpoint, key);
+      if (verdict.trusted === true) {
+        state.accepted = Buffer.from(key);
+        return true;
+      }
+      state.refusal = verdict.message;
+      return false;
+    } catch (error) {
+      state.refusal = 'The host key could not be verified.';
+      return false;
+    }
+  };
+  return { hostVerifier, state };
 }
 
 export default class SSHClient extends RemoteClient {
@@ -253,6 +305,27 @@ export default class SSHClient extends RemoteClient {
     }
 
     this._throwIfEnded();
+
+    // With a verifier, ssh2 gets the key itself (no `hostHash`, which would
+    // hash it) and no `hostVerifier` from the config. Without one, the options
+    // are those of before.
+    let verification: ReturnType<typeof hostVerifierOf> | undefined;
+    let verifiedOption: object = option;
+    if (config.hostKeyVerifier) {
+      const endpoint = hostKeyEndpointOf(option);
+      if (endpoint === null) {
+        const error = new CustomError(
+          ErrorCode.HOST_KEY_REFUSED,
+          'The host key cannot be verified: the trust store cannot name this server.'
+        );
+        this.end(error);
+        throw error;
+      }
+      verification = hostVerifierOf(config.hostKeyVerifier, endpoint);
+      const { hostHash, hostVerifier, ...rest } = option as any;
+      verifiedOption = { ...rest, hostVerifier: verification.hostVerifier };
+    }
+
     return new Promise<void>((resolve, reject) => {
       if (interactiveAuth) {
         // Predefined answers, if any. Each one is sent once, in the order of the
@@ -305,7 +378,11 @@ export default class SSHClient extends RemoteClient {
       client
         .on('ready', resolve)
         .on('error', err => {
-          const error = new Error(`[${option.host}]: ${err.message}`);
+          const refusal = verification && verification.state.refusal;
+          const error =
+            refusal !== undefined
+              ? new CustomError(ErrorCode.HOST_KEY_REFUSED, refusal)
+              : new Error(`[${option.host}]: ${err.message}`);
           this.end(error);
           reject(error);
         })
@@ -323,7 +400,7 @@ export default class SSHClient extends RemoteClient {
             // ? Math.max(1800 * 1000, connectTimeout || 0) // 30 mins
             // ? Math.max(10800 * 1000, connectTimeout || 0) // 180 mins
             : connectTimeout,
-          ...option,
+          ...verifiedOption,
           tryKeyboard: !!interactiveAuth,
         });
     });

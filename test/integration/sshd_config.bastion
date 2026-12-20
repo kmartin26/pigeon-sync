@@ -1,0 +1,14 @@
+# The configuration of the atmoz/sftp image for the bastion: TCP forwarding,
+# and LogLevel DEBUG3, so that sshd logs each SSH message that it receives
+# ("receive packet: type N").
+Protocol 2
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+UseDNS no
+PermitRootLogin no
+X11Forwarding no
+AllowTcpForwarding yes
+LogLevel DEBUG3
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp
+ChrootDirectory %h

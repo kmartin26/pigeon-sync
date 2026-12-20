@@ -5,13 +5,22 @@
 // accesses.
 //
 //   node test/cli/qualification.js [--bin <file>] [--direct] [--strace]
+//                                  [--ssh-servers <file>]
 //
 // --bin     the command to test: dist/cli.js by default, or the `pigeon` of an
 //           installed package.
 // --direct  also run the command through its shebang, with the Node.js of this
 //           process first in PATH.
-// --strace  Linux: also record the files opened by each process with strace,
-//           and check that no key and no sentinel file is opened.
+// --strace  Linux: also record the files opened and the connections made by
+//           each process with strace, and check that no key and no sentinel
+//           file is opened, and that no connection goes elsewhere than to the
+//           test servers.
+// --ssh-servers
+//           a JSON file that lists disposable SSH servers (see
+//           test/integration/docker-compose.yml): [{ "host", "port",
+//           "ed25519", "rsa" }], the fingerprints of their host keys. Adds the
+//           cases of pigeon trust that connect; only these addresses can be
+//           reached, by IP address (no name is resolved).
 //
 // Exits with 1 when a check fails.
 
@@ -35,6 +44,10 @@ const option = name => {
 const BIN = path.resolve(option('--bin') || path.join(ROOT, 'dist/cli.js'));
 const DIRECT = args.includes('--direct');
 const STRACE = args.includes('--strace');
+const SSH_SERVERS = option('--ssh-servers') ? JSON.parse(fs.readFileSync(option('--ssh-servers'), 'utf8')) : [];
+// A port where no server listens, for a connection that fails.
+const CLOSED_PORT = '127.0.0.1:52299'; // DevSkim: ignore DS162092
+const ALLOWED_ADDRESSES = SSH_SERVERS.map(server => `${server.host}:${server.port}`).concat(SSH_SERVERS.length > 0 ? [CLOSED_PORT] : []);
 
 if (!fs.existsSync(BIN)) {
   console.error(`${BIN} does not exist: build it with npx webpack --mode production --config webpack.cli.config.js.`);
@@ -63,6 +76,13 @@ const LOG = path.join(BASE, 'watch.log');
 const STRACE_LOG = path.join(BASE, 'strace.log');
 const KEY = path.join(HOME, '.ssh', 'id_test');
 const AGENT_SOCKET = path.join(BASE, 'agent.sock');
+// The folder of the trust store of the runs: their environment has HOME and no
+// XDG_CONFIG_HOME.
+const STORE_FOLDER =
+  process.platform === 'darwin'
+    ? path.join(HOME, 'Library', 'Application Support', 'pigeon-sync')
+    : path.join(HOME, '.config', 'pigeon-sync');
+const STORE = path.join(STORE_FOLDER, 'known_hosts');
 
 const outputs = [];
 const failures = [];
@@ -135,6 +155,7 @@ function environment(extra) {
     USERPROFILE: HOME,
     PIGEON_WATCH_LOG: LOG,
     NODE_OPTIONS: `--require ${WATCH}`,
+    PIGEON_WATCH_ALLOW: ALLOWED_ADDRESSES.join(','),
     UV_USE_IO_URING: '0',
     ...extra,
   };
@@ -152,7 +173,7 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
     commandArgs = argv;
   }
   if (STRACE) {
-    commandArgs = ['-f', '-qq', '-e', 'trace=open,openat,openat2', '-o', STRACE_LOG, command, ...commandArgs];
+    commandArgs = ['-f', '-qq', '-e', 'trace=open,openat,openat2,connect', '-o', STRACE_LOG, command, ...commandArgs];
     command = 'strace';
   }
   const child = spawnSync(command, commandArgs, {
@@ -172,8 +193,14 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
     status: child.status,
     signal: child.signal,
     watch: readLog(LOG),
-    syscalls: STRACE ? readStrace() : [],
+    syscalls: [],
+    connects: [],
   };
+  if (STRACE) {
+    const traced = readStrace();
+    result.syscalls = traced.files;
+    result.connects = traced.connects;
+  }
   outputs.push(result.stdout, result.stderr);
   checkEveryRun(result);
   return result;
@@ -181,9 +208,10 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
 
 function readStrace() {
   if (!fs.existsSync(STRACE_LOG)) {
-    return [];
+    return { files: [], connects: [] };
   }
   const files = [];
+  const connects = [];
   fs.readFileSync(STRACE_LOG, 'utf8')
     .split('\n')
     .forEach(line => {
@@ -191,10 +219,17 @@ function readStrace() {
       if (match) {
         // A failed open is kept: a key in chmod 000 fails to open.
         files.push({ file: decodeStrace(match[1]), failed: /= -1 /.test(line), system: true });
+        return;
+      }
+      if (/(^|\s)connect\(/.test(line)) {
+        const inet = /sin_port=htons\(([0-9]+)\), sin_addr=inet_addr\("([^"]+)"\)/.exec(line);
+        const inet6 = /sin6_port=htons\(([0-9]+)\).*inet_pton\(AF_INET6, "([^"]+)"/.exec(line);
+        const found = inet || inet6;
+        connects.push(found ? `${found[2]}:${found[1]}` : line.replace(/^[0-9]+\s+/, ''));
       }
     });
   fs.unlinkSync(STRACE_LOG);
-  return files;
+  return { files, connects };
 }
 
 // A string as strace writes it, in C: \\, \", \n…, \xHH and octal escapes
@@ -348,6 +383,7 @@ function allowedOpen(file, roots) {
   return (
     file === LOG ||
     file === path.join(HOME, '.ssh', 'config') ||
+    isUnder(file, STORE_FOLDER) ||
     linkedHomeConfig ||
     roots.some(root => isUnder(root, BASE) && namedFiles(root).has(file))
   );
@@ -381,6 +417,20 @@ function checkEveryRun(result) {
     [],
     `${context}: module loaded outside the bundle`
   );
+  // Only pigeon trust loads ssh2, and only it connects: once at most, to the
+  // first server, without --key or --remove.
+  const isTrust = result.argv[0] === 'trust' && !result.argv.includes('--help') && !result.argv.includes('-h');
+  if (!isTrust) {
+    assert.deepStrictEqual(result.watch.filter(entry => entry.kind === 'ssh2'), [], `${context}: ssh2 loaded`);
+  }
+  const connections = Array.from(new Set(result.watch.filter(entry => entry.kind === 'connect').map(entry => entry.address)));
+  const mayConnect = isTrust && !result.argv.includes('--key') && !result.argv.some(arg => arg.startsWith('--key=')) && !result.argv.includes('--remove');
+  assert.ok(connections.length <= (mayConnect ? 1 : 0), `${context}: connections to ${connections.join(', ')}`);
+  result.connections = connections;
+  // The system calls agree: no connection elsewhere (strace).
+  result.connects.forEach(address => {
+    assert.ok(mayConnect && ALLOWED_ADDRESSES.includes(address), `${context}: connect() to ${address}`);
+  });
   if (result.argv.includes('--json')) {
     assert.strictEqual(result.stderr, '', `${context}: stderr in JSON mode`);
     assert.ok(result.stdout.endsWith('\n'), `${context}: JSON document without a final new line`);
@@ -1086,6 +1136,281 @@ function secrets() {
 }
 
 // ---------------------------------------------------------------------------
+// pigeon trust
+
+const crypto = require('crypto');
+
+function sshString(value) {
+  const buffer = Buffer.from(value);
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(buffer.length);
+  return Buffer.concat([length, buffer]);
+}
+
+// A public ed25519 host key, generated here, as `<type> <base64>`.
+function newHostKey() {
+  const { publicKey } = crypto.generateKeyPairSync('ed25519');
+  const raw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url');
+  const blob = Buffer.concat([sshString('ssh-ed25519'), sshString(raw)]);
+  return { line: `ssh-ed25519 ${blob.toString('base64')}`, base64: blob.toString('base64'), fingerprint: fingerprintOf(blob) };
+}
+
+function fingerprintOf(blob) {
+  return 'SHA256:' + crypto.createHash('sha256').update(blob).digest('base64').replace(/=+$/, '');
+}
+
+function resetStore() {
+  fs.rmSync(STORE_FOLDER, { recursive: true, force: true });
+}
+
+function storeContent() {
+  return fs.existsSync(STORE) ? fs.readFileSync(STORE, 'utf8') : null;
+}
+
+function makeStore(content, { folderMode = 0o700, fileMode = 0o600 } = {}) {
+  resetStore();
+  fs.mkdirSync(STORE_FOLDER, { recursive: true });
+  fs.chmodSync(STORE_FOLDER, folderMode);
+  fs.writeFileSync(STORE, content);
+  fs.chmodSync(STORE, fileMode);
+}
+
+function trustOffline() {
+  const keyA = newHostKey();
+  const keyB = newHostKey();
+  const ws = workspace(server({ port: 2222, password: SENTINELS.password }));
+  const chainWs = workspace(server({ hop: { host: '10.0.0.5', username: 'u' } }));
+  const trust = (argv, folder = ws) => json(['trust', '--workspace', folder, ...argv]);
+
+  check('trust: usage errors, before any file', () => {
+    resetStore();
+    for (const argv of [
+      ['--hop', '3', '--fingerprint', keyA.fingerprint],
+      [],
+      ['--fingerprint', 'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48'],
+      ['--remove', '--fingerprint', keyA.fingerprint],
+      ['--hop', '2', '--fingerprint', keyA.fingerprint],
+      ['--fingerprint', keyA.fingerprint, `--key=ssh-ed25519 ${SENTINELS.argument}`],
+      ['--fingerprint', keyA.fingerprint, `--key=-----BEGIN OPENSSH PRIVATE KEY-----\n${SENTINELS.argument}`],
+      ['--fingerprint', keyA.fingerprint, '--key-type', 'ssh-dss'],
+    ]) {
+      const result = trust(argv);
+      assert.strictEqual(result.status, 64, argv.join(' '));
+      assert.strictEqual(result.doc.error.code, 'USAGE');
+    }
+    for (const argv of [['targets', '--fingerprint', keyA.fingerprint], ['config', 'check', '--remove']]) {
+      assert.strictEqual(json(argv.concat('--workspace', ws)).status, 64);
+    }
+    assert.strictEqual(fs.existsSync(STORE_FOLDER), false);
+  });
+
+  check('trust --key: added, then already trusted, without any connection; modes 700 and 600', () => {
+    resetStore();
+    const added = trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line]);
+    assert.strictEqual(added.status, 0);
+    assert.strictEqual(added.doc.status, 'added');
+    assert.deepStrictEqual(added.doc.endpoint, { host: 'web.example.test', port: 2222, hop: 1, name: '[web.example.test]:2222' });
+    assert.deepStrictEqual(added.doc.key, { type: 'ssh-ed25519', fingerprint: keyA.fingerprint });
+    assert.strictEqual(added.doc.store, STORE);
+    assert.strictEqual(storeContent(), `[web.example.test]:2222 ${keyA.line}\n`);
+    assert.strictEqual(fs.statSync(STORE).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(STORE_FOLDER).mode & 0o777, 0o700);
+    assert.deepStrictEqual(fs.readdirSync(STORE_FOLDER), ['known_hosts']);
+    assert.strictEqual(trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line]).doc.status, 'already-trusted');
+  });
+
+  check('trust --key with another fingerprint: refused (3), nothing written', () => {
+    resetStore();
+    const result = trust(['--fingerprint', keyB.fingerprint, '--key', keyA.line]);
+    assert.strictEqual(result.status, 3);
+    assert.strictEqual(result.doc.error.code, 'FINGERPRINT_MISMATCH');
+    assert.deepStrictEqual(result.doc.error.details.presented, { type: 'ssh-ed25519', fingerprint: keyA.fingerprint });
+    assert.strictEqual(fs.existsSync(STORE_FOLDER), false);
+  });
+
+  check('trust: a changed key is refused without --replace; --replace; --remove', () => {
+    resetStore();
+    trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line]);
+    const before = storeContent();
+    const mtime = fs.statSync(STORE).mtimeMs;
+    const changed = trust(['--fingerprint', keyB.fingerprint, '--key', keyB.line]);
+    assert.strictEqual(changed.status, 3);
+    assert.strictEqual(changed.doc.error.code, 'HOST_KEY_CHANGED');
+    assert.strictEqual(storeContent(), before);
+    assert.strictEqual(fs.statSync(STORE).mtimeMs, mtime);
+    const replaced = trust(['--fingerprint', keyB.fingerprint, '--key', keyB.line, '--replace']);
+    assert.strictEqual(replaced.doc.status, 'replaced');
+    assert.strictEqual(storeContent(), `[web.example.test]:2222 ${keyB.line}\n`);
+    const removed = trust(['--remove']);
+    assert.strictEqual(removed.doc.status, 'removed');
+    assert.strictEqual(removed.doc.removed, 1);
+    assert.strictEqual(storeContent(), '');
+    assert.strictEqual(trust(['--remove']).doc.status, 'not-trusted');
+  });
+
+  check('trust --hop 2 --key: the second server, named as forwardOut reaches it', () => {
+    resetStore();
+    const result = trust(['--hop', '2', '--fingerprint', keyA.fingerprint, '--key', keyA.line], chainWs);
+    assert.strictEqual(result.status, 0);
+    assert.deepStrictEqual(result.doc.endpoint, { host: '10.0.0.5', port: 22, hop: 2, name: '10.0.0.5' });
+    assert.strictEqual(storeContent(), `10.0.0.5 ${keyA.line}\n`);
+    assert.strictEqual(trust(['--hop', '2', '--fingerprint', keyA.fingerprint, '--key', keyA.line]).doc.error.code, 'HOP_NOT_FOUND');
+  });
+
+  check('trust: targets refused before any connection', () => {
+    resetStore();
+    const cases = [
+      [workspace([server(), server({ host: 'other.example.test', context: 'sub' })]), 'TARGET_AMBIGUOUS', 2],
+      [workspace(server({ protocol: 'ftp' })), 'TRUST_NOT_SSH', 2],
+      [workspace(server({ remote: 'x' })), 'REMOTE_UNSUPPORTED', 2],
+      [workspace(server({ hop: [{ host: 'a.example.test', username: 'u' }, { host: 'b.example.test', username: 'u' }] })), 'HOP_CHAIN_UNSUPPORTED', 2],
+      [workspace(server({ profiles: { a: {}, b: {} } })), 'TARGET_AMBIGUOUS', 2],
+    ];
+    for (const [folder, code, status] of cases) {
+      const result = trust(['--fingerprint', keyA.fingerprint], folder);
+      assert.strictEqual(result.status, status, code);
+      assert.strictEqual(result.doc.error.code, code);
+      assert.deepStrictEqual(result.connections, []);
+    }
+    assert.strictEqual(fs.existsSync(STORE_FOLDER), false);
+  });
+
+  check('trust: a trust store that cannot be used is refused (3) before any connection', () => {
+    const valid = `[web.example.test]:2222 ${keyA.line}\n`;
+    const cases = [
+      () => makeStore('not a known_hosts line\n'),
+      () => makeStore(`|1|abc=|def= ${keyA.line}\n`),
+      () => makeStore(`@revoked web.example.test ${keyA.line}\n`),
+      () => makeStore(valid, { fileMode: 0o644 }),
+      () => makeStore(valid, { folderMode: 0o755 }),
+      () => {
+        makeStore(valid);
+        fs.renameSync(STORE, `${STORE}.real`);
+        fs.symlinkSync(`${STORE}.real`, STORE);
+      },
+      () => {
+        resetStore();
+        const real = path.join(BASE, 'store-elsewhere');
+        fs.rmSync(real, { recursive: true, force: true });
+        fs.mkdirSync(real, { mode: 0o700 });
+        fs.chmodSync(real, 0o700);
+        fs.writeFileSync(path.join(real, 'known_hosts'), valid, { mode: 0o600 });
+        fs.mkdirSync(path.dirname(STORE_FOLDER), { recursive: true });
+        fs.symlinkSync(real, STORE_FOLDER);
+      },
+      () => makeStore(valid, { fileMode: 0o000 }),
+    ];
+    cases.forEach((prepare, index) => {
+      prepare();
+      const before = fs.existsSync(STORE) ? fs.lstatSync(STORE).mtimeMs : null;
+      const result = trust(['--fingerprint', keyA.fingerprint]);
+      assert.strictEqual(result.status, 3, `case ${index}`);
+      assert.strictEqual(result.doc.error.code, 'TRUST_STORE_INVALID', `case ${index}`);
+      assert.deepStrictEqual(result.connections, [], `case ${index}`);
+      assert.ok(!result.doc.error.message.includes(keyA.base64), `case ${index}: the message quotes the store`);
+      if (before !== null) {
+        assert.strictEqual(fs.lstatSync(STORE).mtimeMs, before, `case ${index}: written`);
+      }
+      spawnSync('chmod', ['-R', 'u+rwX', path.dirname(STORE_FOLDER)]);
+    });
+    resetStore();
+  });
+
+  check('trust: a locked trust store is refused (3), the lock kept', () => {
+    makeStore('');
+    fs.writeFileSync(path.join(STORE_FOLDER, 'known_hosts.lock'), '');
+    const result = trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line]);
+    assert.strictEqual(result.status, 3);
+    assert.strictEqual(result.doc.error.code, 'TRUST_STORE_LOCKED');
+    assert.strictEqual(storeContent(), '');
+    assert.ok(fs.existsSync(path.join(STORE_FOLDER, 'known_hosts.lock')));
+    resetStore();
+  });
+
+  check('trust: text output, errors on stderr', () => {
+    resetStore();
+    const ok = pigeon(['trust', '--workspace', ws, '--fingerprint', keyA.fingerprint, '--key', keyA.line]);
+    assert.strictEqual(ok.status, 0);
+    assert.match(ok.stdout, /is now trusted/);
+    assert.strictEqual(ok.stderr, '');
+    const refused = pigeon(['trust', '--workspace', ws, '--fingerprint', keyA.fingerprint, '--key', keyB.line]);
+    assert.strictEqual(refused.status, 3);
+    assert.strictEqual(refused.stdout, '');
+    assert.match(refused.stderr, /\(FINGERPRINT_MISMATCH\)\n$/);
+    const help = pigeon(['trust', '--help']);
+    assert.strictEqual(help.status, 0);
+    assert.match(help.stdout, /--fingerprint/);
+    resetStore();
+  });
+}
+
+function trustNetwork() {
+  if (SSH_SERVERS.length === 0) {
+    console.log('# pigeon trust: no --ssh-servers, the cases that connect are skipped');
+    return;
+  }
+  const [first] = SSH_SERVERS;
+  const address = `${first.host}:${first.port}`;
+  const ws = workspace({ protocol: 'sftp', host: first.host, port: first.port, username: 'tester', password: SENTINELS.password, remotePath: '/upload' });
+  const closed = workspace({ protocol: 'sftp', host: CLOSED_PORT.split(':')[0], port: Number(CLOSED_PORT.split(':')[1]), username: 'tester', remotePath: '/upload' });
+  const trust = (argv, folder = ws) => json(['trust', '--workspace', folder, ...argv]);
+  const other = newHostKey();
+
+  check('trust (network): another fingerprint is refused (3), nothing written', () => {
+    resetStore();
+    const result = trust(['--fingerprint', other.fingerprint]);
+    assert.strictEqual(result.status, 3);
+    assert.strictEqual(result.doc.error.code, 'FINGERPRINT_MISMATCH');
+    assert.deepStrictEqual(result.doc.error.details.presented, { type: 'ssh-ed25519', fingerprint: first.ed25519 });
+    assert.deepStrictEqual(result.connections, [address]);
+    assert.strictEqual(fs.existsSync(STORE_FOLDER), false);
+  });
+
+  check('trust (network): the right fingerprint is added, then already trusted', () => {
+    resetStore();
+    const added = trust(['--fingerprint', first.ed25519]);
+    assert.strictEqual(added.status, 0, added.stdout);
+    assert.strictEqual(added.doc.status, 'added');
+    assert.deepStrictEqual(added.connections, [address]);
+    assert.ok(storeContent().startsWith(`[${first.host}]:${first.port} ssh-ed25519 `));
+    assert.strictEqual(trust(['--fingerprint', first.ed25519]).doc.status, 'already-trusted');
+  });
+
+  check('trust (network): --key-type chooses the key of another type', () => {
+    if (!first.rsa) {
+      return;
+    }
+    const mismatch = trust(['--fingerprint', first.ed25519, '--key-type', 'ssh-rsa']);
+    assert.strictEqual(mismatch.status, 3);
+    assert.strictEqual(mismatch.doc.error.details.presented.type, 'ssh-rsa');
+    const rsa = trust(['--fingerprint', first.rsa, '--key-type', 'ssh-rsa']);
+    assert.strictEqual(rsa.doc.status, 'added');
+    assert.strictEqual(storeContent().trim().split('\n').length, 2);
+  });
+
+  check('trust (network): a server whose trusted key changed is refused without --replace', () => {
+    resetStore();
+    trust(['--fingerprint', other.fingerprint, '--key', other.line]);
+    const before = storeContent();
+    const changed = trust(['--fingerprint', first.ed25519]);
+    assert.strictEqual(changed.status, 3);
+    assert.strictEqual(changed.doc.error.code, 'HOST_KEY_CHANGED');
+    assert.strictEqual(storeContent(), before);
+    assert.strictEqual(trust(['--fingerprint', first.ed25519, '--replace']).doc.status, 'replaced');
+    resetStore();
+  });
+
+  check('trust (network): a closed port is a network error (3)', () => {
+    resetStore();
+    const result = trust(['--fingerprint', first.ed25519], closed);
+    assert.strictEqual(result.status, 3);
+    assert.strictEqual(result.doc.error.code, 'NETWORK_ERROR');
+    assert.deepStrictEqual(result.connections, [CLOSED_PORT]);
+    assert.strictEqual(fs.existsSync(STORE_FOLDER), false);
+  });
+}
+
+// ---------------------------------------------------------------------------
 
 setUpHome();
 console.log(`# ${BIN}`);
@@ -1099,6 +1424,8 @@ try {
   portsAndHops();
   policy();
   outputs_();
+  trustOffline();
+  trustNetwork();
   secrets();
 } finally {
   // Make the locked files removable.

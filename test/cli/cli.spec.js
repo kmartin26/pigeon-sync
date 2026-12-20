@@ -62,7 +62,7 @@ function execute(argv, config, env = {}) {
   const home = path.join(base, 'home');
   fs.mkdirSync(home, { recursive: true });
   write(path.join(workspace, '.vscode', 'sftp.json'), JSON.stringify(config));
-  return run({ argv: argv.concat('--workspace', workspace), cwd: base, home, env, nodeVersion: 'v22.18.0' });
+  return run({ argv: argv.concat('--workspace', workspace), cwd: base, home, env, nodeVersion: 'v22.18.0', platform: 'linux' });
 }
 
 describe('command line', () => {
@@ -233,23 +233,23 @@ describe('policy', () => {
 });
 
 describe('run', () => {
-  test('refuses the versions of Node.js before 22', () => {
+  test('refuses the versions of Node.js before 22', async () => {
     expect(isSupportedNode('v20.9.0')).toBe(false);
     expect(isSupportedNode('v21.7.3')).toBe(false);
     expect(isSupportedNode('v22.0.0')).toBe(true);
     expect(isSupportedNode('v26.14.0')).toBe(true);
     expect(isSupportedNode('nonsense')).toBe(false);
-    const output = run({ argv: ['targets', '--json'], cwd: base, home: base, env: {}, nodeVersion: 'v20.9.0' });
+    const output = await run({ argv: ['targets', '--json'], cwd: base, home: base, env: {}, nodeVersion: 'v20.9.0' });
     expect(output.exitCode).toBe(1);
     expect(output.stderr).toBe('');
     expect(JSON.parse(output.stdout).error.code).toBe('NODE_UNSUPPORTED');
   });
 
-  test('without a current folder, needs an absolute --workspace', () => {
-    const command = argv => JSON.parse(run({ argv, cwd: undefined, home: base, env: {}, nodeVersion: 'v22.18.0' }).stdout);
-    expect(command(['targets', '--json']).error.code).toBe('WORKSPACE_NOT_FOUND');
-    expect(command(['targets', '--json', '--workspace', 'relative']).error.code).toBe('WORKSPACE_NOT_FOUND');
-    expect(command(['targets', '--json', '--workspace', base]).error.code).toBe('CONFIG_NOT_FOUND');
+  test('without a current folder, needs an absolute --workspace', async () => {
+    const command = async argv => JSON.parse((await run({ argv, cwd: undefined, home: base, env: {}, nodeVersion: 'v22.18.0' })).stdout);
+    expect((await command(['targets', '--json'])).error.code).toBe('WORKSPACE_NOT_FOUND');
+    expect((await command(['targets', '--json', '--workspace', 'relative'])).error.code).toBe('WORKSPACE_NOT_FOUND');
+    expect((await command(['targets', '--json', '--workspace', base])).error.code).toBe('CONFIG_NOT_FOUND');
   });
 
   test('gives a fixed message for an internal error', () => {
@@ -263,7 +263,7 @@ describe('run', () => {
     expect(internalErrorOutput(false)).toEqual(expect.objectContaining({ stdout: '', exitCode: 1 }));
   });
 
-  test('gives the same destination to the two forms of a port', () => {
+  test('gives the same destination to the two forms of a port', async () => {
     const entry = (context, port) => ({
       context,
       protocol: 'sftp',
@@ -274,7 +274,7 @@ describe('run', () => {
     });
     fs.mkdirSync(path.join(base, 'ws', 'a'), { recursive: true });
     fs.mkdirSync(path.join(base, 'ws', 'b'), { recursive: true });
-    const output = execute(['targets', '--json'], [entry('a', '2222'), entry('b', 2222)]);
+    const output = await execute(['targets', '--json'], [entry('a', '2222'), entry('b', 2222)]);
     const doc = JSON.parse(output.stdout);
     expect(output.exitCode).toBe(0);
     const [a, b] = doc.targets.map(target => target.destination);
@@ -285,18 +285,163 @@ describe('run', () => {
     expect(a.id).toBe(b.id);
   });
 
-  test('never prints a password or a passphrase', () => {
+  test('never prints a password or a passphrase', async () => {
     const config = { protocol: 'sftp', host: 'h.example.test', username: 'u', password: 'hunter2-secret', passphrase: 'pass-secret', remotePath: '/r' };
     for (const argv of [['targets'], ['targets', '--json'], ['config', 'check'], ['config', 'check', '--json']]) {
-      const output = execute(argv, config);
+      const output = await execute(argv, config);
       expect(output.exitCode).toBe(0);
       expect(output.stdout + output.stderr).not.toMatch(/hunter2|pass-secret/);
     }
   });
 
-  test('refuses the "remote" key explicitly', () => {
-    const output = execute(['config', 'check', '--json'], { protocol: 'sftp', host: 'h', username: 'u', remote: 'x', remotePath: '/r' });
+  test('refuses the "remote" key explicitly', async () => {
+    const output = await execute(['config', 'check', '--json'], { protocol: 'sftp', host: 'h', username: 'u', remote: 'x', remotePath: '/r' });
     expect(output.exitCode).toBe(2);
     expect(JSON.parse(output.stdout).targets[0].error.code).toBe('REMOTE_UNSUPPORTED');
+  });
+});
+
+describe('trust', () => {
+  const { utils, Client } = require('ssh2');
+  const net = require('net');
+  const { fingerprintOf } = require('../../src/core/hostKeys/fingerprint');
+
+  // Keys are generated at test time.
+  const publicKey = () => utils.generateKeyPairSync('ed25519').public;
+  const keyA = publicKey();
+  const keyB = publicKey();
+  const fingerprint = key => fingerprintOf(Buffer.from(key.split(' ')[1], 'base64'));
+  const direct = { protocol: 'sftp', host: 'ssh.example.test', port: 2222, username: 'u', password: 'secret', remotePath: '/r' };
+  const chain = { ...direct, hop: { host: '10.0.0.5', username: 'u' } };
+  const store = () => path.join(base, 'home', '.config', 'pigeon-sync', 'known_hosts');
+  let connects;
+
+  beforeEach(() => {
+    // pigeon trust with --key, or refused before the network, never connects.
+    connects = [];
+    jest.spyOn(Client.prototype, 'connect').mockImplementation(cfg => connects.push(cfg));
+    jest.spyOn(net, 'connect').mockImplementation(() => connects.push('net'));
+  });
+
+  afterEach(() => {
+    expect(connects).toEqual([]);
+  });
+
+  const trust = async (argv, config = direct) => {
+    const output = await execute(['trust', '--json', ...argv], config);
+    expect(output.stderr).toBe('');
+    return { exitCode: output.exitCode, doc: JSON.parse(output.stdout) };
+  };
+
+  test.each([
+    [['--hop', '3', '--fingerprint', fingerprint(keyA)], '--hop takes 1 or 2.'],
+    [[], 'needs --fingerprint'],
+    [['--fingerprint', 'MD5:aa:bb'], 'The fingerprint must be'],
+    [['--fingerprint', fingerprint(keyA), '--remove'], '--remove takes no'],
+    [['--remove', '--replace'], '--remove takes no'],
+    [['--hop', '2', '--fingerprint', fingerprint(keyA)], '--hop 2 needs --key'],
+    [['--fingerprint', fingerprint(keyA), '--key', 'ssh-ed25519 not-base64!'], '--key needs a public host key'],
+    [['--fingerprint', fingerprint(keyA), `--key=${utils.generateKeyPairSync('ed25519').private}`], '--key needs a public host key'],
+    [['--fingerprint', fingerprint(keyA), '--key', keyA, '--key-type', 'ssh-ed25519'], '--key-type applies'],
+    [['--fingerprint', fingerprint(keyA), '--key-type', 'ssh-dss'], '--key-type takes one of'],
+  ])('usage error %#', async (argv, message) => {
+    const { exitCode, doc } = await trust(argv);
+    expect(exitCode).toBe(64);
+    expect(doc.error.code).toBe('USAGE');
+    expect(doc.error.message).toContain(message);
+    expect(doc.error.message).not.toContain('PRIVATE KEY');
+    expect(doc.error.message).not.toContain('not-base64');
+    expect(fs.existsSync(store())).toBe(false);
+  });
+
+  test('the options of trust belong to trust only', async () => {
+    for (const option of [['--fingerprint', fingerprint(keyA)], ['--remove'], ['--hop', '1'], ['--key', keyA], ['--replace'], ['--key-type', 'ssh-rsa']]) {
+      const output = await execute(['targets', '--json', ...option], direct);
+      expect(output.exitCode).toBe(64);
+      expect(JSON.parse(output.stdout).error.message).toContain('option of pigeon trust only');
+    }
+  });
+
+  test('a key given with --key: added, then already trusted, without any connection', async () => {
+    const first = await trust(['--fingerprint', fingerprint(keyA), '--key', keyA]);
+    expect(first.exitCode).toBe(0);
+    expect(first.doc).toMatchObject({
+      command: 'trust',
+      ok: true,
+      status: 'added',
+      endpoint: { host: 'ssh.example.test', port: 2222, hop: 1, name: '[ssh.example.test]:2222' },
+      key: { type: 'ssh-ed25519', fingerprint: fingerprint(keyA) },
+      store: store(),
+    });
+    expect(fs.readFileSync(store(), 'utf8')).toBe(`[ssh.example.test]:2222 ${keyA.split(' ').slice(0, 2).join(' ')}\n`);
+    expect(fs.statSync(store()).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(path.dirname(store())).mode & 0o777).toBe(0o700);
+    const second = await trust(['--fingerprint', fingerprint(keyA), '--key', keyA]);
+    expect(second.doc.status).toBe('already-trusted');
+  });
+
+  test('a wrong fingerprint: refused, nothing written', async () => {
+    const { exitCode, doc } = await trust(['--fingerprint', fingerprint(keyB), '--key', keyA]);
+    expect(exitCode).toBe(3);
+    expect(doc.error.code).toBe('FINGERPRINT_MISMATCH');
+    expect(doc.error.details.presented).toEqual({ type: 'ssh-ed25519', fingerprint: fingerprint(keyA) });
+    expect(fs.existsSync(path.dirname(store()))).toBe(false);
+  });
+
+  test('another key of the same type: refused without --replace, replaced with it; removed', async () => {
+    await trust(['--fingerprint', fingerprint(keyA), '--key', keyA]);
+    const content = fs.readFileSync(store(), 'utf8');
+    const changed = await trust(['--fingerprint', fingerprint(keyB), '--key', keyB]);
+    expect(changed.exitCode).toBe(3);
+    expect(changed.doc.error.code).toBe('HOST_KEY_CHANGED');
+    expect(fs.readFileSync(store(), 'utf8')).toBe(content);
+    const replaced = await trust(['--fingerprint', fingerprint(keyB), '--key', keyB, '--replace']);
+    expect(replaced.doc.status).toBe('replaced');
+    expect(fs.readFileSync(store(), 'utf8')).toContain(keyB.split(' ')[1]);
+    expect(fs.readFileSync(store(), 'utf8')).not.toContain(keyA.split(' ')[1]);
+    const removed = await trust(['--remove']);
+    expect(removed.doc).toMatchObject({ status: 'removed', removed: 1, key: null });
+    expect((await trust(['--remove'])).doc.status).toBe('not-trusted');
+  });
+
+  test('the second connection of a chain, named as forwardOut reaches it', async () => {
+    const { doc } = await trust(['--hop', '2', '--fingerprint', fingerprint(keyA), '--key', keyA], chain);
+    expect(doc.endpoint).toEqual({ host: '10.0.0.5', port: 22, hop: 2, name: '10.0.0.5' });
+    const hopOfDirect = await trust(['--hop', '2', '--fingerprint', fingerprint(keyA), '--key', keyA]);
+    expect(hopOfDirect.exitCode).toBe(2);
+    expect(hopOfDirect.doc.error.code).toBe('HOP_NOT_FOUND');
+  });
+
+  test.each([
+    ['two targets', [direct, { ...direct, host: 'other.example.test' }], 'TARGET_AMBIGUOUS', 2],
+    ['FTP', { ...direct, protocol: 'ftp' }, 'TRUST_NOT_SSH', 2],
+    ['remote', { ...direct, remote: 'x' }, 'REMOTE_UNSUPPORTED', 2],
+    ['three connections', { ...direct, hop: [{ host: 'a', username: 'u' }, { host: 'b', username: 'u' }] }, 'HOP_CHAIN_UNSUPPORTED', 2],
+  ])('%s: refused before the network', async (label, config, code, exitCode) => {
+    const { exitCode: got, doc } = await trust(['--fingerprint', fingerprint(keyA)], config);
+    expect(got).toBe(exitCode);
+    expect(doc.error.code).toBe(code);
+  });
+
+  test('an invalid trust store: refused before the network', async () => {
+    fs.mkdirSync(path.dirname(store()), { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.dirname(store()), 0o700);
+    fs.writeFileSync(store(), 'not a known_hosts line\n', { mode: 0o600 });
+    const { exitCode, doc } = await trust(['--fingerprint', fingerprint(keyA)]);
+    expect(exitCode).toBe(3);
+    expect(doc.error.code).toBe('TRUST_STORE_INVALID');
+    expect(doc.error.message).not.toContain('not a known_hosts line');
+  });
+
+  test('text output', async () => {
+    const output = await execute(['trust', '--fingerprint', fingerprint(keyA), '--key', keyA], direct);
+    expect(output.exitCode).toBe(0);
+    expect(output.stdout).toContain('is now trusted');
+    expect(output.stderr).toBe('');
+    const refused = await execute(['trust', '--fingerprint', fingerprint(keyB), '--key', keyB], direct);
+    expect(refused.exitCode).toBe(3);
+    expect(refused.stdout).toBe('');
+    expect(refused.stderr).toContain('(HOST_KEY_CHANGED)');
+    expect(refused.stdout + refused.stderr).not.toContain('secret');
   });
 });

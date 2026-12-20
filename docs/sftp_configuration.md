@@ -125,6 +125,29 @@ Explicit overrides for the default transport layer algorithms used for the conne
 }
 ```
 
+### Host key verification
+With the user setting `sftp.hostKeyVerification` set to `"strict"` (see [Setting](setting.md#hostkeyverification)), the extension checks the host key of each SSH server, each `hop` included, against the trust store of Pigeon. The check happens during the key exchange, before any authentication: a server with a key that is not trusted gets no password, passphrase, key or agent signature, and the connection fails with a message that gives the fingerprint of the presented key. A password prompt (when `password` is not set) can still appear first: it comes before the connection.
+
+The trust store is the file `known_hosts` of the `pigeon-sync` folder of your configuration folder:
+
+- macOS: `~/Library/Application Support/pigeon-sync/known_hosts`
+- Linux: `$XDG_CONFIG_HOME/pigeon-sync/known_hosts` (`~/.config/pigeon-sync/known_hosts` by default)
+- Windows: `%APPDATA%\pigeon-sync\known_hosts`
+
+It has the format of an OpenSSH `known_hosts` file, without hashed names, one key per line: `host type base64`, or `[host]:port type base64` for a port other than 22. For example, with placeholder values:
+
+```text
+sftp.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+[bastion.example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+10.0.0.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+```
+
+- Add a key with the command line interface (`pigeon trust`, which checks the fingerprint that you give), or by hand, after you check the fingerprint from another channel. The folder must have the mode 700 and the file 600 on macOS and Linux; a store that cannot be read or holds an invalid line refuses every connection.
+- A server is named as the configuration names it: the `host` (or the `HostName` of the SSH config), lowercase, with its port. In a `hop`, the server is named by the `host` and `port` that the previous server forwards to. The name is not resolved, and its address is not compared.
+- The store keeps one key per server and key type. When the server presents a key of a type that is not trusted, the message lists the trusted types: restrict `algorithms.serverHostKey` to one of them, or trust the presented key.
+- `~/.ssh/known_hosts` is not read. **SFTP: Open SSH in Terminal** runs `ssh`, which uses its own `known_hosts` and does not depend on this setting.
+- Neither `sftp.json` nor the settings of a workspace can add a key, change the store or turn the verification off.
+
 ### sshConfigPath
 Absolute path to your SSH configuration file.
 

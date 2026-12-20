@@ -27,6 +27,16 @@ const SERVERS = {
   },
 };
 
+// The first server of a chain of two SSH connections. It is not in SERVERS:
+// the transfer suites do not run against it. From the bastion, the sftp
+// service is at SFTP_ADDRESS, port 22.
+const BASTION = {
+  container: 'pigeon-sync-it-bastion',
+  port: 52223,
+  banner: 'SSH-',
+};
+const SFTP_ADDRESS = '172.30.52.10';
+
 function compose(...args) {
   execFileSync('docker', ['compose', '-f', composeFile, ...args], { stdio: ['ignore', 'ignore', 'inherit'] });
 }
@@ -55,7 +65,7 @@ function greets(port, banner) {
 
 async function waitForServers(timeout = 120000) {
   const deadline = Date.now() + timeout;
-  for (const { port, banner } of Object.values(SERVERS)) {
+  for (const { port, banner } of [...Object.values(SERVERS), BASTION]) {
     while (!(await greets(port, banner))) {
       if (Date.now() > deadline) {
         throw new Error(`No server answers on 127.0.0.1:${port}`); // DevSkim: ignore DS162092
@@ -71,4 +81,4 @@ function inServer(name, command) {
   return execFileSync('docker', ['exec', '-u', user, container, 'sh', '-c', command]).toString();
 }
 
-module.exports = { PASSWORD, SERVERS, compose, waitForServers, inServer };
+module.exports = { PASSWORD, SERVERS, BASTION, SFTP_ADDRESS, compose, greets, waitForServers, inServer };
