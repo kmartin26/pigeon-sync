@@ -5,7 +5,7 @@ import { keysOf } from './knownHosts';
 import { readTrustStore, TrustStoreError } from './store';
 
 function presented(key: Buffer): string {
-  return `a ${keyTypeOf(key) || 'unknown'} key with the fingerprint ${fingerprintOf(key)}`;
+  return `the ${keyTypeOf(key) || 'unknown'} key with the fingerprint ${fingerprintOf(key)}`;
 }
 
 // Compares the key that a server presents with the keys of the trust store,
