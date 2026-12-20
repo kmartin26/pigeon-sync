@@ -369,6 +369,29 @@ describe('reading the store', () => {
     expect(readTrustStore(throughLinks).lines).toHaveLength(1);
   });
 
+  test('a symbolic link of another user on the way: refused', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    const link = path.join(base, 'their-link');
+    fs.symlinkSync(path.join(base, 'config'), link);
+    const throughLink = path.join(link, 'pigeon-sync', 'known_hosts');
+    expect(readTrustStore(throughLink).lines).toHaveLength(1);
+    // The link belongs to another user; the folders, to the user.
+    const lstat = fs.lstatSync;
+    jest.spyOn(fs, 'lstatSync').mockImplementation((target, options) => {
+      const stats = lstat(target, options);
+      return target === link ? Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { uid: process.getuid() + 1 }) : stats;
+    });
+    expect(() => readTrustStore(throughLink)).toThrow(`the symbolic link ${link} belongs to another user`);
+    expect(() => updateTrustStore(throughLink, store => ({ store, result: null }))).toThrow(`the symbolic link ${link} belongs to another user`);
+    // A link of root is accepted (/tmp on macOS is one).
+    jest.restoreAllMocks();
+    jest.spyOn(fs, 'lstatSync').mockImplementation((target, options) => {
+      const stats = lstat(target, options);
+      return target === link ? Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { uid: 0 }) : stats;
+    });
+    expect(readTrustStore(throughLink).lines).toHaveLength(1);
+  });
+
   test('a loop of symbolic links: refused', () => {
     fs.mkdirSync(base, { recursive: true });
     fs.symlinkSync(path.join(base, 'loop-b'), path.join(base, 'loop-a'));

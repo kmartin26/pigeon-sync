@@ -91,6 +91,13 @@ function checkAbove(file: string, folder: string, stats: { uid: number; mode: nu
 
 const MAX_LINKS = 40;
 
+function checkLinkOwner(file: string, link: string, stats: fs.Stats) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (uid !== undefined && stats.uid !== uid && stats.uid !== 0) {
+    throw invalid(file, `the symbolic link ${link} belongs to another user`);
+  }
+}
+
 // The store at its real path, once each folder that leads to its folder is
 // checked, whether the store exists or not. The path is resolved one component
 // at a time from the root, as the system does: each folder traversed is
@@ -129,6 +136,9 @@ function realStore(file: string): string {
       break;
     }
     if (stats.isSymbolicLink()) {
+      // A link of another user can be changed by that user, even in a folder
+      // with the sticky bit.
+      checkLinkOwner(file, next, stats);
       links += 1;
       if (links > MAX_LINKS) {
         throw invalid(file, 'its path has too many symbolic links');

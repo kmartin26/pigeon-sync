@@ -32,6 +32,7 @@ const BASTION_ADDRESS = '172.30.52.11';
 const LOCAL = '127.0.0.1'; // DevSkim: ignore DS162092
 const CLI = path.join(__dirname, '..', '..', 'dist', 'cli.js');
 const ED25519 = '/etc/ssh/ssh_host_ed25519_key';
+const RSA = '/etc/ssh/ssh_host_rsa_key';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const ignore = () => undefined;
@@ -52,8 +53,8 @@ afterAll(async () => {
 });
 
 // The public host key that a server presents, read in its container.
-function serverKey(container: string): string {
-  return execFileSync('docker', ['exec', container, 'cat', `${ED25519}.pub`]).toString().trim();
+function serverKey(container: string, key = ED25519): string {
+  return execFileSync('docker', ['exec', container, 'cat', `${key}.pub`]).toString().trim();
 }
 
 // `ssh-keygen -lf` in the container: the fingerprint, computed by OpenSSH.
@@ -144,17 +145,25 @@ function expectWithoutAuthentication(session: Session, from?: string) {
 // Runs `action`, then, in the same slice of the logs, once the connections of
 // `action` have ended, a control connection to the server on `port` with
 // `key` trusted. The control shows the messages 5 and 50 in the same log: a
-// log that would miss them could not prove their absence.
+// log that would miss them could not prove their absence. Its ssh2 trace shows
+// the requests sent, so a trace without them proves their absence on the
+// client side too.
 async function withControl<T>(containers: string[], action: () => Promise<T>, port: number, key: string) {
   const file = store(`control-${port}-${Date.now()}`, [[`[${LOCAL}]:${port}`, key]]);
+  const controlTrace: string[] = [];
   const observed = await sliceOf(containers, async settle => {
     const result = await action();
     await settle();
-    const control = await connect({ host: LOCAL, port, username: 'tester', password: PASSWORD }, file);
+    const control = await connect(
+      { host: LOCAL, port, username: 'tester', password: PASSWORD, debug: (line: string) => controlTrace.push(line) },
+      file
+    );
     control.client.end();
     return { result, control };
   });
   expect(observed.result.control.error).toBeUndefined();
+  expect(controlTrace).not.toContain('Host denied (verification failed)');
+  expect(controlTrace.filter(line => SENT_AUTHENTICATION.test(line)).length).toBeGreaterThanOrEqual(2);
   return { ...observed, result: observed.result.result };
 }
 
@@ -233,21 +242,43 @@ describe('one SSH connection', () => {
     expect(sessions[0][0].packets).toEqual(expect.arrayContaining([20, 30, 21, ...AUTHENTICATION]));
   });
 
+  const absent = () => path.join(base, 'a2-absent', 'pigeon-sync', 'known_hosts');
   test.each([
-    ['a changed key', () => [[endpoint, anotherKey()]], 'has changed'],
-    ['an unknown key (empty store)', () => [], 'is not trusted'],
-    ['a key trusted for another port', () => [[`[${LOCAL}]:52299`, serverKey(SFTP.container)]], 'is not trusted'],
-  ])('%s: refused before any authentication', async (label, entries, message) => {
-    const file = store(`a2-${label.replace(/\W+/g, '-')}`, entries() as Array<[string, string]>);
-    const { result, sessions } = await withControl([SFTP.container], () => connect(direct(), file), SFTP.port, serverKey(SFTP.container));
+    ['a changed key', () => store('a2-changed', [[endpoint, anotherKey()]]), ['has changed']],
+    ['an unknown key (empty store)', () => store('a2-empty', []), ['is not trusted']],
+    ['an unknown key (no store)', absent, ['is not trusted']],
+    [
+      'an unknown key (only a key of another type)',
+      () => store('a2-other-type', [[endpoint, serverKey(SFTP.container, RSA)]]),
+      ['is not trusted', 'a key of type ssh-rsa'],
+    ],
+    ['a key trusted for another port', () => store('a2-port', [[`[${LOCAL}]:52299`, serverKey(SFTP.container)]]), ['is not trusted']],
+  ])('%s: refused before any authentication', async (label, storeOf, messages) => {
+    const file = storeOf();
+    // The trace of ssh2 on the client side, with the messages it sends.
+    const trace: string[] = [];
+    const { result, sessions } = await withControl(
+      [SFTP.container],
+      () => connect({ ...direct(), debug: (line: string) => trace.push(line) }, file),
+      SFTP.port,
+      serverKey(SFTP.container)
+    );
     expect(result.error).toMatchObject({ code: ErrorCode.HOST_KEY_REFUSED });
-    expect(result.error.message).toContain(message);
-    expect(result.error.message).toContain(serverFingerprint(SFTP.container));
+    for (const message of messages) {
+      expect(result.error.message).toContain(message);
+    }
+    expect(result.error.message).toContain(`ssh-ed25519 key with the fingerprint ${serverFingerprint(SFTP.container)}`);
     expect(result.error.message).not.toContain(PASSWORD);
+    expect(trace).toContain('Host denied (verification failed)');
+    expect(trace.filter(line => SENT_AUTHENTICATION.test(line))).toEqual([]);
     // The server saw the connection and the key exchange, and nothing after:
     // the key was refused before NEWKEYS (21).
     expectRefusedThenControl(sessions[0]);
     expect(sessions[0][0].packets).not.toContain(21);
+    // A refusal never creates the store.
+    if (storeOf === absent) {
+      expect(fs.existsSync(path.dirname(path.dirname(file)))).toBe(false);
+    }
   });
 
   test('a regenerated key: refused before any authentication, accepted again once restored', async () => {
