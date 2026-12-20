@@ -199,7 +199,52 @@ function isUnder(file, folder) {
   return typeof file === 'string' && (file === folder || file.startsWith(folder + path.sep));
 }
 
-// The files under the fixtures that a run may open.
+// The files that the configuration of a workspace names: its sftp.json, and
+// the ignore files and SSH config files of its entries, profiles and hops,
+// with their real paths. Read again for each run: a case may rewrite it.
+function namedFiles(root) {
+  const files = new Set();
+  const add = file => {
+    files.add(file);
+    try {
+      files.add(fs.realpathSync.native(file));
+    } catch (error) {
+      // Missing: only the path itself.
+    }
+  };
+  const config = path.join(root, '.vscode', 'sftp.json');
+  add(config);
+  let value;
+  try {
+    // Never a FIFO or a large file.
+    const stats = fs.statSync(config);
+    value = stats.isFile() && stats.size < 1024 * 1024 ? JSON.parse(fs.readFileSync(config, 'utf8')) : undefined;
+  } catch (error) {
+    return files;
+  }
+  const visit = item => {
+    if (Array.isArray(item)) {
+      item.forEach(visit);
+      return;
+    }
+    if (!item || typeof item !== 'object') {
+      return;
+    }
+    ['ignoreFile', 'sshConfigPath'].forEach(key => {
+      if (typeof item[key] === 'string' && !item[key].startsWith('~')) {
+        add(path.resolve(root, item[key]));
+      }
+    });
+    visit(item.hop);
+    if (item.profiles && typeof item.profiles === 'object') {
+      Object.keys(item.profiles).forEach(name => visit(item.profiles[name]));
+    }
+  };
+  visit(value);
+  return files;
+}
+
+// The files under the fixtures that a run may open, even in vain.
 function allowedOpen(file) {
   const relative = path.relative(BASE, file);
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -208,7 +253,24 @@ function allowedOpen(file) {
   const parts = relative.split(path.sep);
   // The SSH config files of the homes made of links (see "links of the user").
   const linkedHomeConfig = parts[0] === 'homes' && /^(ssh_)?config$/.test(parts[parts.length - 1]);
-  return file === LOG || file === path.join(HOME, '.ssh', 'config') || linkedHomeConfig || /^ws\d+$/.test(parts[0]);
+  if (/^ws\d+$/.test(parts[0])) {
+    return namedFiles(path.join(BASE, parts[0])).has(file);
+  }
+  return file === LOG || file === path.join(HOME, '.ssh', 'config') || linkedHomeConfig;
+}
+
+// The real path of the folder that holds a path, from its nearest existing
+// ancestor: where the system goes for it, through the links on its way.
+function realFolderOf(file) {
+  for (let folder = path.dirname(file); ; folder = path.dirname(folder)) {
+    try {
+      return fs.realpathSync.native(folder);
+    } catch (error) {
+      if (path.dirname(folder) === folder) {
+        return folder;
+      }
+    }
+  }
 }
 
 // The checks that hold for every run.
@@ -246,9 +308,9 @@ function checkEveryRun(result) {
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
     assert.ok(!file.includes(SENTINELS.keyFolder), `${context}: opened ${file}`);
     assert.ok(!isUnder(file, OUTSIDE), `${context}: opened ${file}, outside the workspace`);
+    assert.ok(allowedOpen(file), `${context}: opened ${file}, outside the allowed files`);
     if (!failed) {
       opened.add(file);
-      assert.ok(allowedOpen(file), `${context}: opened ${file}, outside the allowed files`);
     }
   });
   // Nothing outside the allowed folders is even looked at (lstat, stat,
@@ -258,6 +320,12 @@ function checkEveryRun(result) {
   result.watch
     .filter(entry => !chosen && entry.kind === 'fs' && isUnder(entry.path, OUTSIDE))
     .forEach(entry => assert.fail(`${context}: ${entry.name} on ${entry.path}, outside the allowed folders`));
+  // Nor through a link on its way: a path in a folder linked to OUTSIDE is
+  // looked at in OUTSIDE by the system.
+  result.watch
+    .filter(entry => !chosen && entry.kind === 'fs' && isUnder(path.resolve(result.cwd, entry.path), BASE))
+    .filter(entry => isUnder(realFolderOf(path.resolve(result.cwd, entry.path)), OUTSIDE))
+    .forEach(entry => assert.fail(`${context}: ${entry.name} on ${entry.path}, through a link outside the allowed folders`));
   // The key itself is never given to realpath, stat or access.
   result.watch
     .filter(entry => entry.kind === 'fs' && entry.path.startsWith(KEY))
@@ -431,13 +499,15 @@ function validity() {
       server({ profiles: { dev: {} }, defaultProfile: 'prod' }),
       server({ context: 3 }),
       server({ profiles: { dev: { hop: 7 } } }),
+      server({ profiles: { dev: {} }, defaultProfile: null }),
+      server({ profiles: { dev: {} }, defaultProfile: '' }),
     ]);
     const doc = json(['config', 'check', '--workspace', folder]).doc;
     assert.strictEqual(doc.exitCode, 2);
     assert.deepStrictEqual(doc.problems.map(problem => [problem.entry, problem.code]), [
       [1, 'CONFIG_INVALID'], [2, 'CONFIG_INVALID'], [3, 'CONFIG_INVALID'], [4, 'CONFIG_INVALID'], [5, 'CONFIG_INVALID'],
       [6, 'CONFIG_INVALID'], [7, 'CONFIG_INVALID'], [8, 'CONFIG_INVALID'], [9, 'CONFIG_INVALID'], [10, 'CONFIG_INVALID'],
-      [11, 'CONFIG_INVALID'],
+      [11, 'CONFIG_INVALID'], [12, 'CONFIG_INVALID'], [13, 'CONFIG_INVALID'],
     ]);
     // The valid entry is still checked, and the document says ok: false.
     assert.strictEqual(doc.targets.length, 1);
@@ -683,6 +753,13 @@ function policy() {
     assert.strictEqual(viaAlias.doc.targets[0].localPath, path.join(real, 'sub'));
     // Through its real path, the alias is not the workspace: refused.
     assert.strictEqual(json(['targets', '--workspace', real]).doc.problems[0].code, 'ACCESS_REFUSED');
+    // From the current folder reached through the alias, as a shell keeps it
+    // in $PWD; a $PWD that names another folder is ignored.
+    const fromAlias = json(['targets'], { cwd: alias, env: { PWD: alias } });
+    assert.strictEqual(fromAlias.status, 0, JSON.stringify(fromAlias.doc));
+    assert.strictEqual(fromAlias.doc.targets[0].localPath, path.join(real, 'sub'));
+    assert.strictEqual(json(['targets'], { cwd: alias, env: { PWD: BASE } }).doc.problems[0].code, 'ACCESS_REFUSED');
+    assert.strictEqual(json(['targets'], { cwd: alias }).doc.problems[0].code, 'ACCESS_REFUSED');
   });
 
   check('ignore files: in the workspace only', () => {
@@ -695,6 +772,9 @@ function policy() {
       server({ context: 'large', ignoreFile: 'ignore/large' }),
       server({ context: 'key', ignoreFile: 'ignore/key' }),
       server({ context: 'locked', ignoreFile: 'ignore/locked' }),
+      // A backslash is a character of a name, not a separator.
+      server({ context: 'back\\slash', ignoreFile: 'ignore/back\\slash' }),
+      server({ context: 'to-back', ignoreFile: 'ignore/to-back' }),
     ], {
       'ok/x': '', 'outside/x': '', 'link/x': '', 'missing/x': '', 'fifo/x': '', 'large/x': '', 'key/x': '', 'locked/x': '',
       'ignore/ok': 'node_modules\n',
@@ -703,10 +783,17 @@ function policy() {
       'ignore/large': 'x'.repeat(1024 * 1024 + 1),
       'ignore/key': `-----BEGIN OPENSSH PRIVATE KEY-----\n${SENTINELS.ignoreKey}\n`,
       'ignore/locked': file => { write(file, 'x\n'); fs.chmodSync(file, 0o000); },
+      'ignore/back\\slash': 'node_modules\n',
+      'ignore/to-back': file => fs.symlinkSync('back\\slash', file),
+      'back\\slash/x': '',
     });
     const doc = json(['targets', '--workspace', folder]).doc;
     const by = context => target(doc, t => t.context === context);
     assert.strictEqual(by('ok').status, 'ok');
+    if (path.sep === '/') {
+      assert.strictEqual(by('back\\slash').status, 'ok', JSON.stringify(by('back\\slash')));
+      assert.strictEqual(by('to-back').status, 'ok', JSON.stringify(by('to-back')));
+    }
     for (const context of ['outside', 'link', 'missing', 'fifo', 'large', 'key', 'locked']) {
       assert.strictEqual(by(context).error.code, 'ACCESS_REFUSED', context);
     }
@@ -736,10 +823,25 @@ function policy() {
     const fifoFile = workspace(undefined);
     spawnSync('mkfifo', [path.join(fifoFile, '.vscode', 'sftp.json')]);
     const large = workspace(' '.repeat(1024 * 1024 + 1));
-    for (const folder of [linkedVscode, linkedFile, fifoFile, large]) {
+    // .vscode linked to a missing folder outside, or to the parent folder.
+    const danglingVscode = workspace(undefined);
+    fs.rmSync(path.join(danglingVscode, '.vscode'), { recursive: true });
+    fs.symlinkSync(path.join(OUTSIDE, 'missing-vscode'), path.join(danglingVscode, '.vscode'));
+    const parentVscode = workspace(undefined);
+    fs.rmSync(path.join(parentVscode, '.vscode'), { recursive: true });
+    fs.symlinkSync('..', path.join(parentVscode, '.vscode'));
+    for (const folder of [linkedVscode, linkedFile, fifoFile, large, danglingVscode, parentVscode]) {
       const result = json(['targets', '--workspace', folder]);
       assert.strictEqual(result.doc.error.code, 'CONFIG_UNREADABLE', folder);
+      // Found while searching from the current folder too, and never looked
+      // at through the link.
+      assert.strictEqual(json(['targets'], { cwd: folder }).doc.error.code, 'CONFIG_UNREADABLE', folder);
     }
+    // A dangling link in the workspace is no configuration.
+    const danglingInside = workspace(undefined);
+    fs.rmSync(path.join(danglingInside, '.vscode'), { recursive: true });
+    fs.symlinkSync('missing', path.join(danglingInside, '.vscode'));
+    assert.strictEqual(json(['targets'], { cwd: danglingInside }).doc.error.code, 'CONFIG_NOT_FOUND');
     const inside = workspace(undefined, { 'conf/real.json': JSON.stringify(server()) });
     fs.symlinkSync(path.join(inside, 'conf', 'real.json'), path.join(inside, '.vscode', 'sftp.json'));
     assert.strictEqual(json(['targets', '--workspace', inside]).status, 0);

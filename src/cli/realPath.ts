@@ -20,11 +20,16 @@ export interface RealPath {
 // Why a real path cannot be computed. Its message names no path.
 export class RealPathError extends Error {}
 
+// The separators of the platform: a backslash is a separator on Windows only,
+// and a character of a name elsewhere.
+const SEPARATORS = path.sep === '\\' ? /[\\/]+/ : /\/+/;
+const FINAL_SEPARATOR = path.sep === '\\' ? /[\\/]$/ : /\/$/;
+
 // The names of a path. A final separator becomes a final `.`, so that it
 // needs a folder, as the system does.
 function components(text: string): string[] {
-  const names = text.split(/[\\/]+/).filter(name => name !== '');
-  if (names.length > 0 && /[\\/]$/.test(text)) {
+  const names = text.split(SEPARATORS).filter(name => name !== '');
+  if (names.length > 0 && FINAL_SEPARATOR.test(text)) {
     names.push('.');
   }
   return names;
@@ -134,7 +139,13 @@ export function realPathOf(target: string, allowed?: Allowed, onVisit?: (fsPath:
       continue;
     }
     if (candidateStats.isDirectory()) {
-      current = realFolder(candidate);
+      // The folder may have been replaced since its lstat: its real path is
+      // checked before anything else looks at it.
+      const real = realFolder(candidate);
+      if (!onTheWay(real, allowed)) {
+        return { path: real, exists: false, outside: true };
+      }
+      current = real;
       stats = lstat(current);
     } else {
       current = candidate;

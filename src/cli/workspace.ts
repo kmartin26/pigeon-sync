@@ -53,36 +53,93 @@ function searchedFolders(start: string): string[] {
   }
 }
 
+// Whether a folder has a configuration. `.vscode` is walked as the
+// configuration of the folder would be: never outside the folder, so that a
+// `.vscode` linked elsewhere (to an automounted or network folder) is not
+// looked at. Such a `.vscode`, or one that cannot be checked, counts as a
+// configuration: reading it then fails, and the search does not go on to a
+// parent folder. A missing `.vscode` or `sftp.json`, a `.vscode` that is not a
+// folder, or a dangling link inside the folder, counts as none, except a
+// `sftp.json` that is itself a link: it is the configuration.
+function hasConfig(folder: string): boolean {
+  let vscode;
+  try {
+    vscode = realPathOf(path.join(folder, path.dirname(CONFIG_PATH)), { folders: [folder], paths: [] });
+  } catch (error) {
+    if (error instanceof RealPathError) {
+      return true;
+    }
+    throw error;
+  }
+  if (vscode.outside || (vscode.exists && !isInside(vscode.path, folder))) {
+    return true;
+  }
+  if (!vscode.exists || !vscode.stats!.isDirectory()) {
+    return false;
+  }
+  // The real path of .vscode, in the folder: its entry is looked at without
+  // following a link.
+  return entryExists(path.join(vscode.path, path.basename(CONFIG_PATH)));
+}
+
+// The current folder as the user reached it: $PWD, when it names the same
+// folder as the current folder of the process (which has no link left), as
+// shells keep it.
+function logicalFolder(cwd: string, pwd: string | undefined): string {
+  if (!pwd || !path.isAbsolute(pwd) || path.resolve(pwd) !== pwd) {
+    return cwd;
+  }
+  try {
+    const logical = fs.statSync(pwd);
+    const physical = fs.statSync(cwd);
+    if (logical.dev === physical.dev && logical.ino === physical.ino) {
+      return pwd;
+    }
+  } catch (error) {
+    // Not the current folder.
+  }
+  return cwd;
+}
+
+const UNREADABLE_CWD = 'The current folder cannot be read.';
+
 // The workspace of a command: the folder given with --workspace, or the
 // nearest folder that has a .vscode/sftp.json, from the current folder up to
-// the root of its Git repository.
-export function findWorkspace(cwd: string, explicit: string | undefined): Workspace {
+// the root of its Git repository. `cwd` is undefined when the current folder
+// cannot be known (deleted); `pwd` is the value of $PWD.
+export function findWorkspace(cwd: string | undefined, explicit: string | undefined, pwd?: string): Workspace {
   if (explicit !== undefined) {
-    const alias = path.resolve(cwd, explicit);
+    if (cwd === undefined && !path.isAbsolute(explicit)) {
+      throw new CliError('WORKSPACE_NOT_FOUND', UNREADABLE_CWD);
+    }
+    const alias = cwd === undefined ? path.resolve(explicit) : path.resolve(cwd, explicit);
     const folder = realFolder(
       alias,
       'WORKSPACE_NOT_FOUND',
       'The folder given with --workspace does not exist or is not a folder.'
     );
     const configFile = path.join(folder, CONFIG_PATH);
-    if (!entryExists(configFile)) {
+    if (!hasConfig(folder)) {
       throw new CliError('CONFIG_NOT_FOUND', `No configuration found: ${configFile} does not exist.`);
     }
     return { folder, alias, configFile };
   }
 
-  const start = realFolder(cwd, 'WORKSPACE_NOT_FOUND', 'The current folder cannot be read.');
+  if (cwd === undefined) {
+    throw new CliError('WORKSPACE_NOT_FOUND', UNREADABLE_CWD);
+  }
+  const start = realFolder(cwd, 'WORKSPACE_NOT_FOUND', UNREADABLE_CWD);
   const folders = searchedFolders(start);
   for (let index = 0; index < folders.length; index += 1) {
     const folder = folders[index];
-    const configFile = path.join(folder, CONFIG_PATH);
-    if (entryExists(configFile)) {
-      // The same number of parents from the current folder as the user gave it.
-      let alias = path.resolve(cwd);
+    if (hasConfig(folder)) {
+      // The same number of parents from the current folder as the user
+      // reached it.
+      let alias = path.resolve(logicalFolder(cwd, pwd));
       for (let up = 0; up < index; up += 1) {
         alias = path.dirname(alias);
       }
-      return { folder, alias, configFile };
+      return { folder, alias, configFile: path.join(folder, CONFIG_PATH) };
     }
   }
   const limit = folders[folders.length - 1];

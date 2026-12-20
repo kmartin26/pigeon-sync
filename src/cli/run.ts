@@ -16,7 +16,8 @@ export const MINIMUM_NODE_MAJOR = 22;
 
 export interface RunEnvironment {
   argv: string[];
-  cwd: string;
+  // The current folder: undefined when it cannot be known.
+  cwd: string | undefined;
   // The home folder, as the core uses it (os.homedir()).
   home: string;
   // The environment, as the core reads it (process.env).
@@ -55,7 +56,7 @@ function execute(run: RunEnvironment, json: boolean, named: (command: string) =>
   }
   const command = line.command!;
   named(command);
-  const workspace = findWorkspace(run.cwd, line.workspace);
+  const workspace = findWorkspace(run.cwd, line.workspace, run.env.PWD);
   const text = readConfigFile(workspace);
   const cliPorts = createCliPorts({
     workspace: workspace.folder,

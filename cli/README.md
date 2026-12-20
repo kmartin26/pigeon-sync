@@ -48,6 +48,9 @@ profiles. An entry with profiles is only used through its profiles.
   folder with a `.git`). Outside a Git repository, only the current folder is
   searched.
 - The workspace is then replaced by its real path (symbolic links resolved).
+- A `.vscode` folder is never followed out of its folder: a `.vscode` that is a
+  link to another place, even a missing one, is a configuration that cannot be
+  read (`CONFIG_UNREADABLE`), and the search stops there.
 - No configuration found: error `CONFIG_NOT_FOUND`, exit code 2.
 
 ### Selecting targets
@@ -163,7 +166,8 @@ There is no user setting for it in this version.
 - A path named by the configuration is never looked at outside the allowed
   folders, so it cannot reach an automounted or network folder. It may still
   go through the links of your home folder, `~/.ssh`, `~/.ssh/config` and the
-  workspace as you named it (with `--workspace` or the current folder).
+  workspace as you named it: with `--workspace`, or as the current folder that
+  your shell keeps in `$PWD` (used only when it names the current folder).
 - An absolute path of the configuration must name the workspace by its real
   path or as you named it: another link to it, or another letter case on a
   case-insensitive disk, is refused.
@@ -180,9 +184,10 @@ There is no user setting for it in this version.
 - Windows is not qualified.
 - The check of the Node.js version runs only if the bundle loads.
 - The checks of a path and the opening of a file are separate steps. The
-  opened file is compared with the checked one, but another user who can
-  change the folders of the workspace while the command runs can still race
-  with it.
+  opened file is compared with the checked one, and the real path of each
+  folder is checked before it is used, but another process that can change the
+  folders of the workspace while the command runs can still race with these
+  checks.
 - A file named as an ignore file is read (and refused if it holds a private
   key).
 - The license notices of the bundled dependencies are not included in the

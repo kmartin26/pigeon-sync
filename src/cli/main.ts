@@ -45,11 +45,20 @@ function onUnexpected() {
 process.on('uncaughtException', onUnexpected);
 process.on('unhandledRejection', onUnexpected);
 
+// A deleted current folder makes process.cwd() fail.
+function currentFolder(): string | undefined {
+  try {
+    return process.cwd();
+  } catch (error) {
+    return undefined;
+  }
+}
+
 try {
   write(
     run({
       argv,
-      cwd: process.cwd(),
+      cwd: currentFolder(),
       home: os.homedir(),
       env: process.env,
       nodeVersion: process.version,

@@ -153,7 +153,7 @@ function checkEntry(raw: any, index: number, workspace: string, cliPorts: CliPor
   }
 
   let defaultProfile: string | null = null;
-  if (raw.defaultProfile !== undefined && raw.defaultProfile !== null && raw.defaultProfile !== '') {
+  if (raw.defaultProfile !== undefined) {
     if (typeof raw.defaultProfile !== 'string' || profiles === null || !hasOwn(raw.profiles, raw.defaultProfile)) {
       throw invalid('The "defaultProfile" of the entry must name one of its profiles.');
     }

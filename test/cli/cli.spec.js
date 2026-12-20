@@ -179,6 +179,37 @@ describe('real paths', () => {
     expect(looked.filter(file => isUnder(file, path.join(base, 'out')))).toEqual([]);
   });
 
+  test('checks the real path of a folder before looking at it', () => {
+    // A folder replaced by a link to another place between its lstat and its
+    // real path: the real path is refused before any other call.
+    const allowed = path.join(base, 'ws');
+    const swapped = path.join(allowed, 'swapped');
+    const outside = path.join(base, 'out');
+    fs.mkdirSync(swapped, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    // fs.realpathSync.native is already a spy (see guard).
+    fs.realpathSync.native.mockImplementation(file => (file === swapped ? outside : fs.realpathSync(file)));
+    fs.lstatSync.mockClear();
+    expect(realPathOf(path.join(swapped, 'x'), { folders: [allowed], paths: [] })).toEqual({
+      path: outside,
+      exists: false,
+      outside: true,
+    });
+    expect(fs.lstatSync.mock.calls.map(call => call[0]).filter(file => isUnder(file, outside))).toEqual([]);
+  });
+
+  (path.sep === '/' ? test : test.skip)('keeps a backslash as a character of a name', () => {
+    write(path.join(base, 'back\\slash'), 'x');
+    fs.symlinkSync('back\\slash', path.join(base, 'to-back'));
+    expect(realPathOf(path.join(base, 'back\\slash'))).toEqual(
+      expect.objectContaining({ path: path.join(base, 'back\\slash'), exists: true })
+    );
+    expect(realPathOf(path.join(base, 'to-back'))).toEqual(
+      expect.objectContaining({ path: path.join(base, 'back\\slash'), exists: true })
+    );
+    expect(realPathOf(`${base}\\`).exists).toBe(false);
+  });
+
   test('compares folders by whole components', () => {
     expect(isInside('/a/b', '/a/b')).toBe(true);
     expect(isInside('/a/b/c', '/a/b')).toBe(true);
@@ -198,6 +229,13 @@ describe('run', () => {
     expect(output.exitCode).toBe(1);
     expect(output.stderr).toBe('');
     expect(JSON.parse(output.stdout).error.code).toBe('NODE_UNSUPPORTED');
+  });
+
+  test('without a current folder, needs an absolute --workspace', () => {
+    const command = argv => JSON.parse(run({ argv, cwd: undefined, home: base, env: {}, nodeVersion: 'v22.18.0' }).stdout);
+    expect(command(['targets', '--json']).error.code).toBe('WORKSPACE_NOT_FOUND');
+    expect(command(['targets', '--json', '--workspace', 'relative']).error.code).toBe('WORKSPACE_NOT_FOUND');
+    expect(command(['targets', '--json', '--workspace', base]).error.code).toBe('CONFIG_NOT_FOUND');
   });
 
   test('gives a fixed message for an internal error', () => {
