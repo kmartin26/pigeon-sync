@@ -294,13 +294,18 @@ describe('reading the store', () => {
   test('a file or a folder of another user', () => {
     writeStore(`example.com ${ed25519.line}\n`);
     const other = process.getuid() + 1;
+    const own = process.getuid();
     jest.spyOn(process, 'getuid').mockReturnValue(other);
-    // The folders above belong to the "other" user too, or to root.
+    // The folders above the folder of the store belong to the "other" user
+    // too (or to root); the folder and the file keep their real owner.
+    const as = (target, stats) =>
+      String(target).startsWith(folder)
+        ? stats
+        : Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { uid: stats.uid === own ? other : stats.uid });
     const stat = fs.statSync;
-    jest.spyOn(fs, 'statSync').mockImplementation((target, options) => {
-      const stats = stat(target, options);
-      return { mode: stats.mode, uid: stats.uid === 0 ? 0 : other };
-    });
+    const lstat = fs.lstatSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((target, options) => as(target, stat(target, options)));
+    jest.spyOn(fs, 'lstatSync').mockImplementation((target, options) => as(target, lstat(target, options)));
     refusal(/belongs to another user/);
   });
 
@@ -320,6 +325,48 @@ describe('reading the store', () => {
       return { mode: stats.mode, uid: target === base ? process.getuid() + 1 : stats.uid };
     });
     refusal(new RegExp(`the folder ${base} can be changed by other users`));
+  });
+
+  test('a missing store under a folder that other users can change: refused, not empty', () => {
+    const config = path.join(base, 'config');
+    fs.mkdirSync(config, { recursive: true });
+    fs.chmodSync(config, 0o777);
+    refusal(new RegExp(`the folder ${config} can be changed by other users`));
+    fs.chmodSync(config, 0o755);
+    expect(readTrustStore(file).lines).toEqual([]);
+  });
+
+  test('a link to a safe folder, placed in a folder that other users can change: refused', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    const shared = path.join(base, 'shared');
+    fs.mkdirSync(shared);
+    fs.symlinkSync(path.join(base, 'config'), path.join(shared, 'config'));
+    const throughShared = path.join(shared, 'config', 'pigeon-sync', 'known_hosts');
+    expect(readTrustStore(throughShared).lines).toHaveLength(1);
+    fs.chmodSync(shared, 0o777);
+    let caught;
+    try {
+      readTrustStore(throughShared);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TrustStoreError);
+    expect(caught.message).toContain(`the folder ${shared} can be changed by other users`);
+    expect(() => updateTrustStore(throughShared, store => ({ store, result: null }))).toThrow(/can be changed by other users/);
+    fs.chmodSync(shared, 0o755);
+  });
+
+  test('a store named through a link is changed at its real path', () => {
+    writeStore(`example.com ${ed25519.line}\n`);
+    const link = path.join(base, 'link');
+    fs.symlinkSync(path.join(base, 'config'), link);
+    updateTrustStore(path.join(link, 'pigeon-sync', 'known_hosts'), current => ({
+      store: withKeyAdded(current, 'other.example.com', parseHostKeyText(ed25519.line)),
+      result: null,
+    }));
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readTrustStore(file).lines).toHaveLength(2);
+    expect(fs.readdirSync(folder)).toEqual(['known_hosts']);
   });
 
   test('a folder above the store reached through a link, and a folder of root with the sticky bit', () => {

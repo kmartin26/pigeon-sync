@@ -404,6 +404,22 @@ describe('trust', () => {
     expect((await trust(['--remove'])).doc.status).toBe('not-trusted');
   });
 
+  test('a missing store under a folder that other users can change: refused (3) before any connection', async () => {
+    const config = path.dirname(path.dirname(store()));
+    fs.mkdirSync(config, { recursive: true });
+    fs.chmodSync(config, 0o777);
+    try {
+      // Without --key, the command would connect: the store is checked first.
+      const result = await trust(['--fingerprint', fingerprint(keyA)]);
+      expect(result.exitCode).toBe(3);
+      expect(result.doc.error.code).toBe('TRUST_STORE_INVALID');
+      expect(result.doc.error.message).toContain('can be changed by other users');
+      expect(fs.existsSync(path.dirname(store()))).toBe(false);
+    } finally {
+      fs.chmodSync(config, 0o755);
+    }
+  });
+
   test('--remove counts the keys under the lock; without any store, creates nothing', async () => {
     const none = await trust(['--remove']);
     expect(none.doc).toMatchObject({ status: 'not-trusted', removed: 0 });

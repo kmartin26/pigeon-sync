@@ -132,10 +132,13 @@ With `--json`, the document has `target` (`entry`, `name`, `profile`,
   one line are refused. You can edit the file by hand.
 - The folder must have the mode 700 and the file 600, both owned by you and
   not symbolic links; the file is 1 MiB at most, and a change that would make
-  it larger is refused. Each folder above it, up to the root, must belong to
-  you or to root and must not be writable by other users (a folder of root
-  with the sticky bit, such as `/tmp`, is accepted), as `sshd` requires for
-  its own files. Missing folders are created with the mode 700. Otherwise the
+  it larger is refused. Each folder above it, up to the root, on the path as
+  named and on its real path (symbolic links resolved), must belong to you or
+  to root and must not be writable by other users (a folder of root with the
+  sticky bit, such as `/tmp`, is accepted), as `sshd` requires for its own
+  files. This is checked even when the store does not exist yet, before any
+  connection. Missing folders are created with the mode 700, and the store is
+  then used at its real path. Otherwise the
   store cannot be used (`TRUST_STORE_INVALID`, exit code 3), and nothing
   connects.
 - Changes are written to a temporary file, then renamed. A lock file

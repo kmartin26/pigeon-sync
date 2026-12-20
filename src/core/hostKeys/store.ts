@@ -75,33 +75,56 @@ function checkOwnerAndMode(file: string, stats: fs.Stats, what: string, mode: st
   }
 }
 
-// The folders that hold the folder of the store, as sshd checks them
-// (StrictModes): each one, up to the root, must belong to the user or to root,
-// and must not be writable by other users, so that no other user can replace
-// the folder of the store between its check and its use. A folder of root with
-// the sticky bit (/tmp) is accepted: other users cannot rename or remove what
-// it holds. Node.js has no openat(): the checked folder cannot be held open,
-// and this check is what keeps its path stable.
-function checkParents(file: string) {
-  if (!POSIX) {
-    return;
-  }
+// A folder above the folder of the store, as sshd checks them (StrictModes):
+// it must belong to the user or to root, and must not be writable by other
+// users. A folder of root with the sticky bit (/tmp) is accepted: other users
+// cannot rename or remove what it holds.
+function checkAbove(file: string, folder: string, stats: { uid: number; mode: number }) {
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-  let folder = fs.realpathSync(path.dirname(path.dirname(file)));
-  for (;;) {
-    const stats = fs.statSync(folder);
-    const owner = uid === undefined || stats.uid === uid || stats.uid === 0;
-    const writable = (stats.mode & 0o022) !== 0;
-    const sticky = (stats.mode & 0o1000) !== 0 && stats.uid === 0;
-    if (!owner || (writable && !sticky)) {
-      throw invalid(file, `the folder ${folder} can be changed by other users`);
-    }
-    const parent = path.dirname(folder);
-    if (parent === folder) {
+  const owner = uid === undefined || stats.uid === uid || stats.uid === 0;
+  const writable = (stats.mode & 0o022) !== 0;
+  const sticky = (stats.mode & 0o1000) !== 0 && stats.uid === 0;
+  if (!owner || (writable && !sticky)) {
+    throw invalid(file, `the folder ${folder} can be changed by other users`);
+  }
+}
+
+function eachFolderUp(folder: string, visit: (folder: string) => void) {
+  for (let current = folder; ; current = path.dirname(current)) {
+    visit(current);
+    if (path.dirname(current) === current) {
       return;
     }
-    folder = parent;
   }
+}
+
+// The store at its real path, once the folders above its folder are checked,
+// whether they exist or not: each existing folder of the path as given (a
+// symbolic link there is checked through the folder that holds it, and its
+// target below), and each folder of its real path. Every later operation uses
+// the real path, so that a link that changes afterwards does not move them, and
+// no other user can replace a folder between its check and its use. Node.js has
+// no openat(): the checked folders cannot be held open.
+function realStore(file: string): string {
+  if (!POSIX) {
+    return file;
+  }
+  const config = path.resolve(path.dirname(path.dirname(file)));
+  let existing = config;
+  const missing: string[] = [];
+  while (lstatOrNull(existing) === null && path.dirname(existing) !== existing) {
+    missing.unshift(path.basename(existing));
+    existing = path.dirname(existing);
+  }
+  eachFolderUp(existing, folder => {
+    const stats = fs.lstatSync(folder);
+    if (!stats.isSymbolicLink()) {
+      checkAbove(file, folder, stats);
+    }
+  });
+  const real = fs.realpathSync(existing);
+  eachFolderUp(real, folder => checkAbove(file, folder, fs.statSync(folder)));
+  return path.join(real, ...missing, path.basename(path.dirname(file)), path.basename(file));
 }
 
 function checkFolder(file: string, stats: fs.Stats) {
@@ -161,19 +184,25 @@ function readContent(file: string, expected: fs.Stats): string {
 // that lets other users in, another owner, an error of the file system, or a
 // line that is not a plain server name with a supported key.
 export function readTrustStore(file: string): KnownHosts {
+  return readStoreAt(file, () => realStore(file));
+}
+
+// Reads the store at the real path that `locate` gives; the messages name the
+// store as the caller named it.
+function readStoreAt(file: string, locate: () => string): KnownHosts {
   try {
-    const folderStats = lstatOrNull(path.dirname(file));
+    const real = locate();
+    const folderStats = lstatOrNull(path.dirname(real));
     if (folderStats === null) {
       return parseKnownHosts('');
     }
-    checkParents(file);
     checkFolder(file, folderStats);
-    const stats = lstatOrNull(file);
+    const stats = lstatOrNull(real);
     if (stats === null) {
       return parseKnownHosts('');
     }
     checkFile(file, stats);
-    return parseKnownHosts(readContent(file, stats));
+    return parseKnownHosts(readContent(real, stats));
   } catch (error) {
     if (error instanceof TrustStoreError) {
       throw error;
@@ -186,14 +215,21 @@ export function readTrustStore(file: string): KnownHosts {
   }
 }
 
-// Creates the folder of the store if it is missing. Only a folder created here
-// gets its mode set; an existing folder is checked, never changed.
-function ensureFolder(file: string) {
-  const folder = path.dirname(file);
+// Creates the folder of the store if it is missing, and gives the real path of
+// the store. Only a folder created here gets its mode set; an existing folder
+// is checked, never changed.
+function ensureFolder(file: string): string {
+  // The folders above are checked before any of them is created, and again
+  // once they all exist.
+  const planned = realStore(file);
   // The XDG specification asks for 0700 on a configuration folder that is
   // created.
-  fs.mkdirSync(path.dirname(folder), { recursive: true, mode: 0o700 });
-  checkParents(file);
+  fs.mkdirSync(path.dirname(path.dirname(planned)), { recursive: true, mode: 0o700 });
+  const real = realStore(planned);
+  if (real !== planned) {
+    throw invalid(file, 'its folder moved while it was created');
+  }
+  const folder = path.dirname(real);
   let created = false;
   if (lstatOrNull(folder) === null) {
     try {
@@ -213,9 +249,10 @@ function ensureFolder(file: string) {
     // The umask may have removed bits of the owner.
     fs.chmodSync(folder, 0o700);
     checkFolder(file, fs.lstatSync(folder));
-    return;
+    return real;
   }
   checkFolder(file, stats);
+  return real;
 }
 
 function fsyncFolder(folder: string) {
@@ -247,15 +284,16 @@ export interface StoreChange<T> {
 // `pigeon trust` that runs at the same time, or a lock left by a stopped one,
 // which the user removes.
 export function updateTrustStore<T>(file: string, decide: (store: KnownHosts) => StoreChange<T>): T {
-  const folder = path.dirname(file);
+  let real: string;
   try {
-    ensureFolder(file);
+    real = ensureFolder(file);
   } catch (error) {
     if (error instanceof TrustStoreError) {
       throw error;
     }
     throw invalid(file, `its folder cannot be created (${error && typeof error.code === 'string' ? error.code : 'error'})`);
   }
+  const folder = path.dirname(real);
   const lock = path.join(folder, `${FILE}.lock`);
   let lockFd: number;
   try {
@@ -271,7 +309,7 @@ export function updateTrustStore<T>(file: string, decide: (store: KnownHosts) =>
   }
   let temporary: string | undefined;
   try {
-    const change = decide(readTrustStore(file));
+    const change = decide(readStoreAt(file, () => real));
     if (change.store !== null) {
       // A store that a reader would refuse is never written.
       const content = Buffer.from(formatKnownHosts(change.store), 'utf8');
@@ -296,7 +334,7 @@ export function updateTrustStore<T>(file: string, decide: (store: KnownHosts) =>
       } finally {
         fs.closeSync(fd);
       }
-      fs.renameSync(temporary, file);
+      fs.renameSync(temporary, real);
       temporary = undefined;
       fsyncFolder(folder);
     }

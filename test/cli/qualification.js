@@ -1455,6 +1455,24 @@ function trustNetwork() {
     resetStore();
   });
 
+  check('trust (network): a missing store under a folder that other users can change: refused (3), no connection', () => {
+    resetStore();
+    const config = path.dirname(STORE_FOLDER);
+    fs.mkdirSync(config, { recursive: true });
+    const mode = fs.statSync(config).mode & 0o7777;
+    fs.chmodSync(config, 0o777);
+    try {
+      const result = trust(['--fingerprint', first.ed25519]);
+      assert.strictEqual(result.status, 3);
+      assert.strictEqual(result.doc.error.code, 'TRUST_STORE_INVALID');
+      assert.deepStrictEqual(result.connections, []);
+      assert.deepStrictEqual(result.connects, []);
+      assert.strictEqual(fs.existsSync(STORE_FOLDER), false);
+    } finally {
+      fs.chmodSync(config, mode);
+    }
+  });
+
   check('trust (network): a closed port is a network error (3)', () => {
     resetStore();
     const result = trust(['--fingerprint', first.ed25519], closed);
