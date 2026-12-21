@@ -123,6 +123,25 @@ describe('server names', () => {
     }
   });
 
+  test('a character outside ASCII is refused, even when its lower case is ASCII', () => {
+    // The Kelvin sign (U+212A) is the only character outside ASCII whose lower
+    // case is in ASCII: 'k'.
+    const kelvin = '\u212A';
+    expect(kelvin.toLowerCase()).toBe('k');
+    expect(hostKeyEndpoint(`${kelvin}.example`, 22)).toBeNull();
+    expect(hostKeyEndpoint(`${kelvin}.example`, 2222)).toBeNull();
+    expect(hostKeyEndpoint(`fe80::${kelvin}`, 22)).toBeNull();
+    expect(parseEndpoint(`${kelvin}.example`)).toBeNull();
+    expect(parseEndpoint(`[${kelvin}.example]:2222`)).toBeNull();
+    expect(hostKeyEndpoint('\u0130.example', 22)).toBeNull();
+    expect(hostKeyEndpoint('\u00e9.example', 22)).toBeNull();
+    // The same name in ASCII is accepted, in lower case.
+    expect(hostKeyEndpoint('K.example', 22)).toBe('k.example');
+    expect(hostKeyEndpoint('K.example', 2222)).toBe('[k.example]:2222');
+    expect(hostKeyEndpoint('FE80::A', 22)).toBe('fe80::a');
+    expect(parseEndpoint('[K.example]:2222')).toBe('[k.example]:2222');
+  });
+
   test('read back', () => {
     expect(parseEndpoint('example.com')).toBe('example.com');
     expect(parseEndpoint('[Example.com]:2222')).toBe('[example.com]:2222');
@@ -194,6 +213,8 @@ describe('the format of the store', () => {
     ['a missing key', 'example.com ssh-ed25519'],
     ['a name alone', 'example.com'],
     ['a repeated key type', `example.com ${ed25519.line}\nExample.com ${otherEd25519.line}`],
+    ['a name with the Kelvin sign', `\u212A.example ${ed25519.line}`],
+    ['a name with the Kelvin sign and a port', `[\u212A.example]:2222 ${ed25519.line}`],
   ])('%s makes the whole store invalid', (label, text) => {
     expect(() => parseKnownHosts(`# comment\n${text}\n`)).toThrow(/^line [0-9]+ /);
     try {
@@ -868,6 +889,23 @@ describe('the verifier of the store', () => {
     expect(verdict.message).toContain('ecdsa-sha2-nistp256');
     expect(verdict.message).toContain('algorithms.serverHostKey');
     expect(verdict.message).toContain('--key-type');
+  });
+
+  test('a host with the Kelvin sign is not the server of its ASCII lower case', () => {
+    updateTrustStore(file, store => ({
+      store: withKeyAdded(store, 'k.example', parseHostKeyText(ed25519.line)),
+      result: null,
+    }));
+    expect(verify('K.example', 22, ed25519)).toEqual({ trusted: true });
+    const verdict = verify('\u212A.example', 22, ed25519);
+    expect(verdict.trusted).toBe(false);
+    expect(verdict.code).toBe('HOST_KEY_UNKNOWN');
+  });
+
+  test('a store line with the Kelvin sign refuses every key', () => {
+    fs.appendFileSync(file, `\u212A.example ${ed25519.line}\n`);
+    expect(verify('k.example', 22, ed25519)).toMatchObject({ trusted: false, code: 'TRUST_STORE_INVALID' });
+    expect(verify('ssh.example.com', 2222, ed25519)).toMatchObject({ trusted: false, code: 'TRUST_STORE_INVALID' });
   });
 
   test('an invalid store refuses every key', () => {
