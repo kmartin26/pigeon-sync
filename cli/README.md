@@ -242,9 +242,11 @@ to the opening of the SFTP channel, must end within the sum of the timeouts of
 the connections (`connectTimeout` of each one, or 20000 milliseconds for a hop
 without it) plus the `connectTimeout` of the configuration; the read of the
 remote path within the `connectTimeout` of the configuration
-(`CONNECTION_TIMEOUT` otherwise). Credentials that are not strings, and an
-empty `agent`, `privateKeyPath` or `localPrivateKeyPath`, are refused
-(`CREDENTIALS_INVALID`). An `agent` other than the one of `SSH_AUTH_SOCK`,
+(`CONNECTION_TIMEOUT` otherwise). The credential check refuses credentials
+that are not strings, and an empty `agent`, `privateKeyPath` or
+`localPrivateKeyPath` (`CREDENTIALS_INVALID`), in a hop for instance. At the
+root of the configuration, its validation refuses such values first
+(`CONFIG_INVALID`, exit 2). An `agent` other than the one of `SSH_AUTH_SOCK`,
 `true` included, is refused with the configuration (`ACCESS_REFUSED`, exit 2).
 
 Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the command: it closes its
