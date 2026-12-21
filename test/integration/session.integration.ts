@@ -314,7 +314,7 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     // before the close.
     expect(find('pending').results).toEqual([
       ...Array(5).fill('The connection was closed'),
-      '[127.0.0.1]: Timed out while waiting for handshake',
+      '[127.0.0.1]: Timed out while waiting for handshake', // DevSkim: ignore DS162092
     ]);
     // The lookup ends after the close, and opens nothing.
     expect(accepted).toHaveLength(2);
