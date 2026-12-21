@@ -54,6 +54,7 @@ function createContext(ignore?: (fsPath: string) => boolean) {
     fileService: {
       getRemoteFileSystem: async () => remoteFs,
       getLocalFileSystem: () => localFs,
+      getDocumentHost: () => ({ openDocuments: () => [] }),
       createTransferScheduler: (_concurrency, onTaskDone) => {
         const tasks: TransferTask[] = [];
         return {

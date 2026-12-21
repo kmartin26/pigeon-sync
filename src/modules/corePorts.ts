@@ -1,6 +1,6 @@
 import app from '../app';
 import logger from '../logger';
-import { getUserSetting, promptForPassword } from '../host';
+import { getOpenTextDocuments, getUserSetting, promptForPassword } from '../host';
 import { SETTING_KEY_REMOTE } from '../constants';
 import { ServicePorts } from '../core/ports';
 import { createHostKeyPolicy } from './hostKeyPolicy';
@@ -38,5 +38,9 @@ export function createCorePorts(): ServicePorts {
     },
     // The sftp.hostKeyVerification setting, read for each new connection.
     hostKeys: createHostKeyPolicy(),
+    // The text documents of the editor, read each time.
+    documents: {
+      openDocuments: () => getOpenTextDocuments(),
+    },
   };
 }

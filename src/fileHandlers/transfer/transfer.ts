@@ -7,10 +7,10 @@ import {
   TransferDirection,
 } from '../../core';
 import { OnEnd } from '../../core/endEvent';
+import { DocumentHost } from '../../core/ports';
 import { IgnoreSide } from '../../core/fileService';
 import { FileHandleOption } from '../option';
 import logger from '../../logger';
-import { getOpenTextDocuments } from '../../host';
 import { isConfigTransfer, realLocalPath } from '../../core/configFile';
 import { isSafeName, isWindowsName, unsafeNameError } from '../../core/fileName';
 
@@ -36,6 +36,8 @@ interface BaseTransferHandleConfig {
   onInactive?: OnEnd;
   // Gets the changes that the transfer does not wait for.
   trackChange?: (change: Promise<void>) => void;
+  // A modified document is saved before its upload.
+  documents: DocumentHost;
 }
 
 interface TransferHandleConfig<T> extends BaseTransferHandleConfig {
@@ -242,7 +244,7 @@ async function transferWithType(
       }
       // <<< save before upload: start
       if (config.transferDirection === TransferDirection.LOCAL_TO_REMOTE) {
-        const textDocuments = getOpenTextDocuments();
+        const textDocuments = config.documents.openDocuments();
         const document = textDocuments.find(doc => doc.fileName === config.srcFsPath);
         if (document && !document.isClosed && document.isDirty) {
           assertActive(config);

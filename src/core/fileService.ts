@@ -5,7 +5,7 @@ import Scheduler from './scheduler';
 import { createRemoteIfNoneExist, releaseRemoteFs } from './remoteFs';
 import TransferTask from './transferTask';
 import localFs from './localFs';
-import { ServicePorts } from './ports';
+import { DocumentHost, ServicePorts } from './ports';
 import {
   ConfigValidator,
   FileServiceConfig,
@@ -292,6 +292,11 @@ export default class FileService {
     fileService._storeScheduler(transferScheduler);
 
     return transferScheduler;
+  }
+
+  // The documents open in the editor, if any.
+  getDocumentHost(): DocumentHost {
+    return this._ports.documents;
   }
 
   getLocalFileSystem(): FileSystem {

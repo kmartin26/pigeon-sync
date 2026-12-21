@@ -11,10 +11,10 @@ import {
 } from '../../core';
 import { IgnoreFn, IgnoreSide } from '../../core/fileService';
 import { OnEnd } from '../../core/endEvent';
+import { DocumentHost } from '../../core/ports';
 import { isTempName } from '../../core/tempFile';
 import { isConfigTransfer, realpath } from '../../core/configFile';
 import { isSafeName, isWindowsName, unsafeNameError } from '../../core/fileName';
-import { getOpenTextDocuments } from '../../host';
 import { isFileModified } from './transfer';
 
 /*
@@ -62,6 +62,8 @@ export interface SyncPlanConfig {
   dirPerm?: number;
   // The comparison stops when one of them ends: the service, the user.
   ends: OnEnd[];
+  // A local file with unsaved changes is not replaced by a sync both ways.
+  documents: DocumentHost;
 }
 
 export interface PlannedFolder {
@@ -739,7 +741,9 @@ class Planner {
     const isDownloadOfBothWays =
       !!this.config.option.bothDiretions && direction === TransferDirection.REMOTE_TO_LOCAL;
     if (replaces && isDownloadOfBothWays) {
-      const document = getOpenTextDocuments().find(doc => doc.fileName === replaces.fspath);
+      const document = this.config.documents
+        .openDocuments()
+        .find(doc => doc.fileName === replaces.fspath);
       if (document && !document.isClosed && document.isDirty) {
         this.fail(`${replaces.fspath} has unsaved changes, which the remote file would replace`);
         return;

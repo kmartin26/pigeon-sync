@@ -80,6 +80,7 @@ function createTransferHandle(direction: TransferDirection) {
         assertActive: this.fileService.assertActive,
         onInactive: this.fileService.onInactive,
         trackChange: changes.track,
+        documents: this.fileService.getDocumentHost(),
       };
     } else {
       // `srcFsPath` uploads another local file, for example a file extracted from a
@@ -102,6 +103,7 @@ function createTransferHandle(direction: TransferDirection) {
         assertActive: this.fileService.assertActive,
         onInactive: this.fileService.onInactive,
         trackChange: changes.track,
+        documents: this.fileService.getDocumentHost(),
       };
     }
     // todo: abort at here. we should stop collect task
@@ -158,6 +160,7 @@ function createSyncHandle(direction: TransferDirection) {
         reverseTransferSettings: isUpload ? downloadSettings : uploadSettings,
         dirPerm: isUpload ? config.dirPerm : undefined,
         ends: [fileService.onInactive, operation.onCancel],
+        documents: fileService.getDocumentHost(),
       });
       if (plan.excludedRoot) {
         logger.info(`[sync] ${target.localFsPath} is excluded by the ignore setting`);

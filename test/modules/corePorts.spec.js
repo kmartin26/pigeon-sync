@@ -1,6 +1,7 @@
 // The services that the extension gives to the core do what the core did
 // before it received them: the extension logger, the password box of host.ts,
-// the status bar item, the cache and the active profile of app.ts, and the
+// the status bar item, the cache and the active profile of app.ts, the
+// open text documents of host.ts, and the
 // `remotefs.remote` setting.
 
 const { default: app } = require('../../src/app');
@@ -113,4 +114,16 @@ test('the extension allows every access that a config asks for', () => {
     expect(check({ kind, target: '/any/path' })).toBeUndefined();
   });
   expect(check({ kind: 'privateKey', target: '/any/key', onPrecedingHop: true })).toBeUndefined();
+});
+
+test('the open documents are the text documents of the editor, read when they are asked for', () => {
+  const ports = createCorePorts();
+  const documents = [{ fileName: '/local/a.txt', isClosed: false, isDirty: true, save: jest.fn() }];
+  const read = jest.spyOn(host, 'getOpenTextDocuments').mockReturnValue(documents);
+
+  expect(read).not.toHaveBeenCalled();
+  expect(ports.documents.openDocuments()).toBe(documents);
+  read.mockReturnValue([]);
+  expect(ports.documents.openDocuments()).toEqual([]);
+  expect(read).toHaveBeenCalledTimes(2);
 });
