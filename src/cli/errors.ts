@@ -1,11 +1,15 @@
-// The exit codes of the command line interface. The codes 4 to 6 and 130 are
+// The exit codes of the command line interface. The codes 4 and 6 are
 // reserved for the commands that plan or transfer files.
 export const EXIT_OK = 0;
 export const EXIT_INTERNAL = 1;
 export const EXIT_CONFIG = 2;
 // The network, the authentication, a host key or the trust store.
 export const EXIT_NETWORK = 3;
+// The destination policy refuses the destination, or cannot be used.
+export const EXIT_POLICY = 5;
 export const EXIT_USAGE = 64;
+// A signal stopped a command that connects.
+export const EXIT_CANCELLED = 130;
 
 // An error of the command line interface: a stable code, a message written by
 // the command line interface itself, and the exit code that it gives. Its

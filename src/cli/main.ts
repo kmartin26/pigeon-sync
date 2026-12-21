@@ -3,6 +3,7 @@
 import * as os from 'os';
 import { wantsJson } from './args';
 import { Output } from './output';
+import type { Interrupt, Interrupts } from './doctor';
 import { internalErrorOutput, run } from './run';
 
 // Nothing but the output of the command goes to stderr: no deprecation or
@@ -14,15 +15,75 @@ const argv = process.argv.slice(2);
 const json = wantsJson(argv);
 let written = false;
 
+// How long the process may live once its output is written, whatever still
+// keeps it alive. The timer does not keep the process alive by itself. An
+// address lookup in the thread pool of Node.js, which the end of the
+// connection does not stop, still delays the end until the system resolver
+// answers or gives up: the exit waits for the threads of the pool. The output
+// and the exit code are not changed by it.
+const WATCHDOG_DELAY = 5000;
+
+// The handlers of a command that connects. Its signal listeners are installed
+// while it runs only: the other commands keep the default behavior, and a
+// signal received after the output stops the process as usual.
+const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const handlers = new Set<(reason: Interrupt) => void>();
+
+function notify(reason: Interrupt) {
+  Array.from(handlers).forEach(handler => handler(reason));
+}
+
+const onSignal = () => notify('signal');
+
+function removeSignalListeners() {
+  SIGNALS.forEach(signal => process.removeListener(signal, onSignal));
+}
+
+const interrupts: Interrupts = {
+  subscribe(handler) {
+    if (written) {
+      return () => undefined;
+    }
+    if (handlers.size === 0) {
+      SIGNALS.forEach(signal => process.on(signal, onSignal));
+    }
+    handlers.add(handler);
+    return () => {
+      handlers.delete(handler);
+      if (handlers.size === 0) {
+        removeSignalListeners();
+      }
+    };
+  },
+};
+
+// One document: the first output is the only one, and its exit code is the
+// exit code of the process.
 function write(output: Output) {
+  if (written) {
+    return;
+  }
   written = true;
+  handlers.clear();
+  removeSignalListeners();
   process.exitCode = output.exitCode;
+  let pending = 0;
+  const flushed = () => {
+    pending -= 1;
+    if (pending === 0) {
+      setTimeout(() => process.exit(output.exitCode), WATCHDOG_DELAY).unref();
+    }
+  };
+  pending += 1;
   if (output.stdout) {
-    process.stdout.write(output.stdout);
+    pending += 1;
+    process.stdout.write(output.stdout, flushed);
   }
   if (output.stderr) {
-    process.stderr.write(output.stderr);
+    pending += 1;
+    process.stderr.write(output.stderr, flushed);
   }
+  flushed();
 }
 
 // A reader of stdout that stops early (`pigeon targets | head -1`): stop
@@ -34,9 +95,14 @@ process.stdout.on('error', (error: any) => {
 });
 
 function onUnexpected() {
-  // One document at most: after a write, only the exit code changes.
+  // After the output, nothing changes: the exit code is the one of the
+  // document.
   if (written) {
-    process.exitCode = 1;
+    return;
+  }
+  // A command that connects closes its connections and ends by its own path.
+  if (handlers.size > 0) {
+    notify('unexpected');
     return;
   }
   write(internalErrorOutput(json));
@@ -62,6 +128,7 @@ try {
     env: process.env,
     nodeVersion: process.version,
     platform: process.platform,
+    interrupts,
   }).then(write, onUnexpected);
 } catch (error) {
   onUnexpected();

@@ -1,5 +1,7 @@
 const { EventEmitter } = require('events');
 const dns = require('dns');
+// Before sshClient: the file systems and the clients import each other.
+const { RemoteConnection } = require('../../src/core/remoteFs');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const { default: logger } = require('../../src/logger');
 
@@ -167,6 +169,26 @@ describe('SSHClient kind of a connection failure', () => {
       expect(error.level).toBe('connection-closed');
     }
   );
+
+  test('a server that closes after its banner gives the level connection-closed through a connection of a session', async () => {
+    // The connection subscribes to the end of its client before it connects:
+    // the mark must still reach the connection that opens.
+    failures.closeAfterBanner = () => true;
+    const ports = {
+      logger,
+      connectionIndicator: { connecting: jest.fn(), connected: jest.fn() },
+      secretPrompt: jest.fn().mockResolvedValue(undefined),
+    };
+    const onClose = jest.fn();
+    const connection = new RemoteConnection('server', { ...DIRECT, protocol: 'sftp', remoteTimeOffsetInHours: 0 }, ports, onClose);
+    connection.open();
+
+    const error = await connection.acquire({}).catch(failure => failure);
+
+    expect(error.message).toBe('The connection was closed');
+    expect(error.level).toBe('connection-closed');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 
   test('the server behind the bastion that closes after its banner gives the level connection-closed', async () => {
     failures.closeAfterBanner = host => host === 'server';

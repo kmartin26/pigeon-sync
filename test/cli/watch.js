@@ -10,7 +10,9 @@
 //   the trust store), which is recorded and run;
 // - the loading of ssh2, seen by its first call of crypto.getCiphers;
 // - every call of a function of `fs` that takes a path (open, read, stat,
-//   real path, link, access), with the path;
+//   real path, link, access), with the path, and the flags of an open;
+// - every call of a function of `fs` that writes, creates, removes or changes
+//   a file, with the path (kind `fs-write`);
 // - every module loaded by `require` that is not built into Node.js.
 //
 // The functions are replaced, not the loading of their modules: the bundle
@@ -31,10 +33,18 @@ const crypto = require('crypto');
 
 const LOG = process.env.PIGEON_WATCH_LOG;
 const append = fs.appendFileSync;
+// appendFileSync calls fs.writeFileSync, which is traced: the writes of the
+// log itself are not recorded.
+let recording = false;
 
 function record(entry) {
-  if (LOG) {
-    append(LOG, JSON.stringify(entry) + '\n');
+  if (LOG && !recording) {
+    recording = true;
+    try {
+      append(LOG, JSON.stringify(entry) + '\n');
+    } finally {
+      recording = false;
+    }
   }
 }
 
@@ -175,13 +185,17 @@ const PATH_FUNCTIONS = [
 ];
 const PROMISE_FUNCTIONS = ['open', 'readFile', 'opendir', 'readdir', 'stat', 'lstat', 'realpath', 'readlink', 'access'];
 
-function trace(object, name, label) {
+function trace(object, name, label, kind = 'fs') {
   const original = object[name];
   if (typeof original !== 'function') {
     return;
   }
   const traced = function (target, ...rest) {
-    record({ kind: 'fs', name: label, path: typeof target === 'string' ? target : String(target) });
+    const entry = { kind, name: label, path: typeof target === 'string' ? target : String(target) };
+    if (/open$|openSync$/.test(label) && rest.length > 0 && (typeof rest[0] === 'string' || typeof rest[0] === 'number')) {
+      entry.flags = rest[0];
+    }
+    record(entry);
     return original.call(this, target, ...rest);
   };
   Object.keys(original).forEach(key => {
@@ -199,6 +213,18 @@ PATH_FUNCTIONS.forEach(name => {
   }
 });
 PROMISE_FUNCTIONS.forEach(name => trace(fs.promises, name, `fs.promises.${name}`));
+
+// The functions of `fs` that write, create, remove or change a file, a folder
+// or a link. A read-only command calls none of them.
+const WRITE_FUNCTIONS = [
+  'writeFile', 'appendFile', 'mkdir', 'mkdtemp', 'rename', 'unlink', 'rm', 'rmdir', 'symlink', 'link',
+  'chmod', 'lchmod', 'chown', 'lchown', 'utimes', 'lutimes', 'copyFile', 'cp', 'truncate', 'createWriteStream',
+];
+WRITE_FUNCTIONS.forEach(name => {
+  trace(fs, name, `fs.${name}`, 'fs-write');
+  trace(fs, `${name}Sync`, `fs.${name}Sync`, 'fs-write');
+  trace(fs.promises, name, `fs.promises.${name}`, 'fs-write');
+});
 
 const load = Module._load;
 Module._load = function (request, parent, isMain) {

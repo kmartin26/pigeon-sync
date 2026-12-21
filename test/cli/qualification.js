@@ -16,12 +16,19 @@
 //           file is opened, and that no connection goes elsewhere than to the
 //           test servers.
 // --ssh-servers
-//           a JSON file that lists disposable SSH servers (see
-//           test/integration/docker-compose.yml): [{ "host", "port",
-//           "ed25519", "rsa" }], the fingerprints of their host keys. Adds the
-//           cases of pigeon trust that connect; only these addresses can be
-//           reached, by IP address (no name is resolved).
+//           the JSON file that test/cli/ssh-servers.js writes: the disposable
+//           SSH servers of test/integration/docker-compose.yml (the sftp
+//           service first, then the bastion), with the fingerprints and the
+//           public keys of their hosts, and their test client keys. Adds the
+//           cases of pigeon trust and pigeon doctor that connect; only these
+//           addresses and the fake servers of test/cli/runner.js can be
+//           reached, by IP address (no name is resolved). When `docker` can
+//           reach the containers, also checks their SSH logs, processes and
+//           trees (not under strace in a container).
 //
+// pigeon doctor runs through test/cli/runner.js: asynchronously, in a new
+// session, with an open stdin that receives nothing, and with the times of
+// its output and of its end.
 // Exits with 1 when a check fails.
 
 'use strict';
@@ -47,7 +54,15 @@ const STRACE = args.includes('--strace');
 const SSH_SERVERS = option('--ssh-servers') ? JSON.parse(fs.readFileSync(option('--ssh-servers'), 'utf8')) : [];
 // A port where no server listens, for a connection that fails.
 const CLOSED_PORT = '127.0.0.1:52299'; // DevSkim: ignore DS162092
-const ALLOWED_ADDRESSES = SSH_SERVERS.map(server => `${server.host}:${server.port}`).concat(SSH_SERVERS.length > 0 ? [CLOSED_PORT] : []);
+// The fake servers of test/cli/runner.js: one that never answers, one that
+// closes after its banner, and a proxy to the sftp service that never closes
+// the side of the command.
+const MUTE_PORT = 52297;
+const BANNER_PORT = 52296;
+const PROXY_PORT = 52295;
+const FAKE_ADDRESSES = [MUTE_PORT, BANNER_PORT, PROXY_PORT].map(port => `127.0.0.1:${port}`); // DevSkim: ignore DS162092
+const ALLOWED_ADDRESSES = SSH_SERVERS.map(server => `${server.host}:${server.port}`).concat(SSH_SERVERS.length > 0 ? [CLOSED_PORT, ...FAKE_ADDRESSES] : []);
+const RUNNER = path.join(__dirname, 'runner.js');
 
 if (!fs.existsSync(BIN)) {
   console.error(`${BIN} does not exist: build it with npx webpack --mode production --config webpack.cli.config.js.`);
@@ -86,6 +101,8 @@ const STORE = path.join(STORE_FOLDER, 'known_hosts');
 // The trust store at its real path (BASE may be reached through a link, as
 // /var -> /private/var on macOS).
 const REAL_STORE = path.join(fs.realpathSync.native(BASE), path.relative(BASE, STORE));
+const POLICY = path.join(STORE_FOLDER, 'destinations.json');
+const REAL_POLICY = path.join(path.dirname(REAL_STORE), 'destinations.json');
 
 const outputs = [];
 const failures = [];
@@ -167,7 +184,11 @@ function environment(extra) {
 }
 
 // Runs the command. Returns its output, and the records of watch.js.
-function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
+// pigeon doctor, or a run with `runner` options, goes through
+// test/cli/runner.js: `runner.servers` are its fake servers, `runner.signal`
+// the signal to send ({ name, after: 'start' | 'connect', delay }).
+// `expectSignal`: the run may end by this signal (pigeon trust on Ctrl-C).
+function pigeon(argv, { cwd = BASE, env = {}, direct = false, runner, expectSignal } = {}) {
   runs += 1;
   let command = process.execPath;
   let commandArgs = [BIN, ...argv];
@@ -179,14 +200,30 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
     commandArgs = ['-f', '-qq', '-e', 'trace=open,openat,openat2,connect,rename,renameat,renameat2', '-o', STRACE_LOG, command, ...commandArgs];
     command = 'strace';
   }
-  const child = spawnSync(command, commandArgs, {
-    cwd,
-    env: environment(env),
-    encoding: 'utf8',
-    timeout: 20000,
-  });
-  if (child.error) {
-    throw child.error;
+  let child;
+  let times = null;
+  if (runner || argv[0] === 'doctor') {
+    const spec = { command, args: commandArgs, cwd, env: environment(env), timeout: 20000, ...(runner || {}) };
+    const outer = spawnSync(process.execPath, [RUNNER, JSON.stringify(spec)], { cwd: BASE, encoding: 'utf8', timeout: 30000 });
+    if (outer.error || outer.status !== 0) {
+      throw outer.error || new Error(`runner.js: ${outer.stderr}`);
+    }
+    child = JSON.parse(outer.stdout);
+    if (child.error) {
+      throw new Error(`runner.js: ${child.error}`);
+    }
+    assert.ok(!child.timedOut, `pigeon ${argv.join(' ')}: still running after ${spec.timeout} ms`);
+    times = { lastOutputAt: child.lastOutputAt, signalAt: child.signalAt, exitAt: child.exitAt };
+  } else {
+    child = spawnSync(command, commandArgs, {
+      cwd,
+      env: environment(env),
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    if (child.error) {
+      throw child.error;
+    }
   }
   const result = {
     argv,
@@ -195,6 +232,8 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false } = {}) {
     stderr: child.stderr,
     status: child.status,
     signal: child.signal,
+    expectSignal,
+    times,
     watch: readLog(LOG),
     syscalls: [],
     connects: [],
@@ -277,8 +316,9 @@ function isUnder(file, folder) {
 
 // The files that the configuration of a workspace names: its sftp.json, and
 // the ignore files and SSH config files of its entries, profiles and hops,
-// with their real paths. Read again for each run: a case may rewrite it.
-function namedFiles(root) {
+// with their real paths; with `withKeys`, also their private keys (~ is the
+// home folder of the runs). Read again for each run: a case may rewrite it.
+function namedFiles(root, withKeys = false) {
   const files = new Set();
   const add = file => {
     files.add(file);
@@ -309,6 +349,11 @@ function namedFiles(root) {
     ['ignoreFile', 'sshConfigPath'].forEach(key => {
       if (typeof item[key] === 'string' && !item[key].startsWith('~')) {
         add(path.resolve(root, item[key]));
+      }
+    });
+    ['privateKeyPath', 'localPrivateKeyPath'].forEach(key => {
+      if (withKeys && typeof item[key] === 'string') {
+        add(item[key].startsWith('~/') ? path.join(HOME, item[key].slice(2)) : path.resolve(root, item[key]));
       }
     });
     visit(item.hop);
@@ -383,7 +428,7 @@ function hasConfiguration(folder) {
 
 // The files under the fixtures that a run may open, even in vain: the files
 // that the configurations of the run name.
-function allowedOpen(file, roots) {
+function allowedOpen(file, roots, withKeys = false) {
   const relative = path.relative(BASE, file);
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
     return true;
@@ -396,7 +441,7 @@ function allowedOpen(file, roots) {
     file === path.join(HOME, '.ssh', 'config') ||
     isUnder(file, STORE_FOLDER) ||
     linkedHomeConfig ||
-    roots.some(root => isUnder(root, BASE) && namedFiles(root).has(file))
+    roots.some(root => isUnder(root, BASE) && namedFiles(root, withKeys).has(file))
   );
 }
 
@@ -417,7 +462,9 @@ function realFolderOf(file) {
 // The checks that hold for every run.
 function checkEveryRun(result) {
   const context = `pigeon ${result.argv.join(' ')}`;
-  assert.strictEqual(result.signal, null, `${context}: killed by ${result.signal}`);
+  if (!(result.expectSignal && result.signal === result.expectSignal)) {
+    assert.strictEqual(result.signal, null, `${context}: killed by ${result.signal}`);
+  }
   assert.deepStrictEqual(
     result.watch.filter(entry => entry.kind === 'blocked'),
     [],
@@ -428,28 +475,33 @@ function checkEveryRun(result) {
     [],
     `${context}: module loaded outside the bundle`
   );
-  // Only pigeon trust loads ssh2, and only it connects: once at most, to the
-  // first server, without --key or --remove.
-  const isTrust = result.argv[0] === 'trust' && !result.argv.includes('--help') && !result.argv.includes('-h');
-  if (!isTrust) {
+  // Only pigeon trust and pigeon doctor load ssh2, and only they connect: once
+  // at most (the server behind a bastion is reached through the bastion);
+  // pigeon trust to the first server, without --key or --remove.
+  const isHelp = result.argv.includes('--help') || result.argv.includes('-h');
+  const isTrust = result.argv[0] === 'trust' && !isHelp;
+  const isDoctor = result.argv[0] === 'doctor' && !isHelp;
+  if (!isTrust && !isDoctor) {
     assert.deepStrictEqual(result.watch.filter(entry => entry.kind === 'ssh2'), [], `${context}: ssh2 loaded`);
   }
   // The only process: on macOS, `/bin/ls -lde --` for the access control list
-  // of the trust store, of its folder or of a folder above it, and only for
-  // pigeon trust, the only command that reads the store.
+  // of the trust store or of the destination policy, of their folder or of a
+  // folder above it, and only for the commands that read them.
   result.watch
     .filter(entry => entry.kind === 'process')
     .forEach(entry => {
       const target = entry.args[2];
-      assert.ok(isTrust && process.platform === 'darwin', `${context}: process ${entry.file} ${entry.args.join(' ')}`);
+      assert.ok((isTrust || isDoctor) && process.platform === 'darwin', `${context}: process ${entry.file} ${entry.args.join(' ')}`);
+      const protectedFiles = isDoctor ? [REAL_STORE, REAL_POLICY] : [REAL_STORE];
       assert.ok(
-        target === REAL_STORE || REAL_STORE.startsWith(target === '/' ? '/' : `${target}/`),
+        protectedFiles.some(file => target === file || file.startsWith(target === '/' ? '/' : `${target}/`)),
         `${context}: access control list of ${target}`
       );
     });
   // Each attempt counts: two connections to the same server are two.
   const connections = result.watch.filter(entry => entry.kind === 'connect').map(entry => entry.address);
-  const mayConnect = isTrust && !result.argv.includes('--key') && !result.argv.some(arg => arg.startsWith('--key=')) && !result.argv.includes('--remove');
+  const mayConnect =
+    isDoctor || (isTrust && !result.argv.includes('--key') && !result.argv.some(arg => arg.startsWith('--key=')) && !result.argv.includes('--remove'));
   assert.ok(connections.length <= (mayConnect ? 1 : 0), `${context}: connections to ${connections.join(', ')}`);
   result.connections = connections;
   // The system calls agree: one connect() at most, to an allowed address
@@ -504,7 +556,8 @@ function checkEveryRun(result) {
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
     assert.ok(!file.includes(SENTINELS.keyFolder), `${context}: opened ${file}`);
     assert.ok(!isUnder(file, OUTSIDE), `${context}: opened ${file}, outside the workspace`);
-    assert.ok(allowedOpen(file, roots), `${context}: opened ${file}, outside the allowed files`);
+    assert.ok(allowedOpen(file, roots, isDoctor), `${context}: opened ${file}, outside the allowed files`);
+    assert.ok(file !== '/dev/tty', `${context}: opened /dev/tty`);
     if (!failed) {
       (system ? openedBySystem : opened).add(file);
     }
@@ -522,12 +575,35 @@ function checkEveryRun(result) {
     .filter(entry => !chosen && entry.kind === 'fs' && isUnder(path.resolve(result.cwd, entry.path), BASE))
     .filter(entry => isUnder(realFolderOf(path.resolve(result.cwd, entry.path)), OUTSIDE))
     .forEach(entry => assert.fail(`${context}: ${entry.name} on ${entry.path}, through a link outside the allowed folders`));
+  // Nothing written, created, removed or changed, except the trust store by
+  // pigeon trust (checked above, under strace).
+  if (!isTrust) {
+    const writes = result.watch.filter(
+      entry => entry.kind === 'fs-write' || (entry.kind === 'fs' && entry.flags !== undefined && isWriteFlags(entry.flags))
+    );
+    assert.deepStrictEqual(writes, [], `${context}: writes`);
+    result.syscalls
+      .filter(entry => !entry.failed && entry.file !== LOG && isWriteFlags(entry.flags.split('|').filter(Boolean).join('|') || 'r'))
+      .forEach(entry => assert.fail(`${context}: opened ${entry.file} with ${entry.flags}`));
+  }
   // The key itself is never given to realpath, stat or access.
   result.watch
     .filter(entry => entry.kind === 'fs' && entry.path.startsWith(KEY))
     .forEach(entry => {
       assert.ok(/^fs\.(lstat|readlink)/.test(entry.name), `${context}: ${entry.name} on the key`);
     });
+}
+
+// Whether open flags, as fs takes them or as strace prints them, write.
+function isWriteFlags(flags) {
+  if (typeof flags === 'number') {
+    const { O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND } = fs.constants;
+    return (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) !== 0;
+  }
+  if (/^[A-Z_|]+$/.test(flags)) {
+    return flags.split('|').some(flag => ['O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND'].includes(flag));
+  }
+  return /[wa+]/.test(flags);
 }
 
 function json(argv, options) {
@@ -1136,6 +1212,7 @@ function secrets() {
       assert.ok(!all.toLowerCase().includes(SENTINELS[name].toLowerCase()), `${name} found in an output`);
     });
     assert.ok(!all.includes('PRIVATE KEY'), 'a key header found in an output');
+    DOCTOR_SECRETS.forEach(value => assert.ok(!all.includes(value), 'a secret of the test servers found in an output'));
   });
 
   check('the configuration files are read (control of the trace)', () => {
@@ -1566,6 +1643,536 @@ function trustNetwork() {
 }
 
 // ---------------------------------------------------------------------------
+// pigeon doctor
+
+// Other values that no output may hold: the passwords and passphrases of the
+// test servers, and the test keys.
+const DOCTOR_SECRETS = [];
+const DOCTOR_HOST = 'doctor.example.test';
+const SSH_FOLDER = path.join(HOME, '.ssh');
+
+const lineFingerprint = line => fingerprintOf(Buffer.from(line.split(' ')[1], 'base64'));
+const doctorStatuses = doc => doc.checks.map(item => `${item.check} ${item.status}${item.code ? ` ${item.code}` : ''}`);
+
+function doctor(ws, options) {
+  return json(['doctor', '--workspace', ws], options);
+}
+
+function destinationIdOf(ws) {
+  const result = json(['targets', '--workspace', ws]);
+  assert.strictEqual(result.status, 0, result.stdout);
+  return result.doc.targets[0].destination.id;
+}
+
+function writePolicy(text, { fileMode = 0o600, folderMode = 0o700 } = {}) {
+  fs.mkdirSync(STORE_FOLDER, { recursive: true });
+  fs.chmodSync(STORE_FOLDER, folderMode);
+  fs.rmSync(POLICY, { force: true });
+  fs.writeFileSync(POLICY, text);
+  fs.chmodSync(POLICY, fileMode);
+}
+
+// A policy that allows reading these workspaces only.
+function allowOnly(...folders) {
+  writePolicy(JSON.stringify({ version: 1, destinations: folders.map(folder => ({ id: destinationIdOf(folder), allow: ['read'] })) }));
+}
+
+// Trusts a host key without any connection (--key).
+function trustLine(ws, line, hop = 1) {
+  const result = json(['trust', '--workspace', ws, '--hop', String(hop), '--fingerprint', lineFingerprint(line), '--key', line]);
+  assert.strictEqual(result.status, 0, result.stdout);
+}
+
+function writeKey(name, content, mode = 0o600) {
+  const file = path.join(SSH_FOLDER, name);
+  write(file, content);
+  fs.chmodSync(SSH_FOLDER, 0o700);
+  fs.chmodSync(file, mode);
+  return file;
+}
+
+// The run stopped at `check` with `code` and `exitCode`; the checks before
+// passed and the ones after were skipped.
+function failedAt(result, check, code, exitCode) {
+  assert.strictEqual(result.status, exitCode, result.stdout);
+  assert.strictEqual(result.doc.error.code, code, result.stdout);
+  const names = result.doc.checks.map(item => item.check);
+  const index = names.indexOf(check);
+  result.doc.checks.forEach((item, position) => {
+    const expected = position < index ? 'ok' : position === index ? 'failed' : 'skipped';
+    assert.strictEqual(item.status, expected, `${item.check}: ${item.status}, ${expected} expected (${result.stdout})`);
+  });
+  assert.strictEqual(result.doc.checks[index].code, code);
+}
+
+const opensOf = (result, file) =>
+  result.watch.filter(entry => entry.kind === 'fs' && /open|readFile|createReadStream/.test(entry.name) && entry.path === file);
+const touches = (result, file) => result.watch.filter(entry => entry.kind === 'fs' && entry.path === file);
+const loadsSsh2 = result => result.watch.some(entry => entry.kind === 'ssh2');
+
+function doctorOffline() {
+  const base = { protocol: 'sftp', host: DOCTOR_HOST, port: 2222, username: 'tester', remotePath: '/upload', connectTimeout: 5000 };
+  const ws = workspace({ ...base, password: SENTINELS.password });
+  const hostKey = newHostKey();
+  const hopKey = newHostKey();
+
+  // Client keys made here: RSA in PEM, which ssh2 reads, one of them
+  // encrypted with the passphrase sentinel.
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const plainKey = writeKey('doctor_rsa', privateKey.export({ type: 'pkcs1', format: 'pem' }));
+  const encryptedKey = writeKey(
+    'doctor_rsa_encrypted',
+    privateKey.export({ type: 'pkcs1', format: 'pem', cipher: 'aes-256-cbc', passphrase: SENTINELS.passphrase })
+  );
+  const publicKeyFile = writeKey('doctor_rsa.pub', `${hostKey.line}\n`);
+  const textFile = writeKey('doctor_text', `${SENTINELS.keyContent}\n`);
+  const outsideKey = path.join(BASE, 'keys', 'doctor_rsa');
+  write(outsideKey, privateKey.export({ type: 'pkcs1', format: 'pem' }));
+  fs.chmodSync(outsideKey, 0o600);
+  const linkedKey = path.join(SSH_FOLDER, 'doctor_link');
+  fs.symlinkSync(outsideKey, linkedKey);
+
+  check('doctor: without a policy, an empty one or another id: refused (5), no trust store read, no ssh2, no connection', () => {
+    resetStore();
+    trustLine(ws, hostKey.line);
+    const other = workspace({ ...base, host: 'other.example.test', password: SENTINELS.password });
+    const policies = [
+      null,
+      JSON.stringify({ version: 1, destinations: [] }),
+      JSON.stringify({ version: 1, destinations: [{ id: destinationIdOf(other), allow: ['read'] }] }),
+    ];
+    policies.forEach(text => {
+      if (text === null) {
+        fs.rmSync(POLICY, { force: true });
+      } else {
+        writePolicy(text);
+      }
+      const result = doctor(ws);
+      failedAt(result, 'policy', 'DESTINATION_NOT_ALLOWED', 5);
+      assert.deepStrictEqual(result.doc.policy, { file: POLICY, allowed: false });
+      assert.strictEqual(loadsSsh2(result), false);
+      assert.deepStrictEqual(touches(result, STORE), []);
+      assert.deepStrictEqual(result.connections, []);
+    });
+  });
+
+  check('doctor: an invalid policy is refused (5) without any of its values', () => {
+    resetStore();
+    trustLine(ws, hostKey.line);
+    const id = destinationIdOf(ws);
+    const valid = JSON.stringify({ version: 1, destinations: [{ id, allow: ['read'], comment: SENTINELS.argument }] });
+    const cases = [
+      ['not JSON', () => writePolicy(`${SENTINELS.argument} {`)],
+      ['unknown access', () => writePolicy(JSON.stringify({ version: 1, destinations: [{ id, allow: ['write'] }] }))],
+      ['repeated key', () => writePolicy(`{"version": 1, "version": 1, "destinations": [{"id": "${id}", "allow": ["read"]}]}`)],
+      ['file writable by others', () => writePolicy(valid, { fileMode: 0o666 })],
+      ['folder writable by others', () => writePolicy(valid, { folderMode: 0o777 })],
+      ['link', () => {
+        const target = path.join(BASE, 'policy-target.json');
+        write(target, valid);
+        fs.chmodSync(target, 0o600);
+        writePolicy(valid);
+        fs.rmSync(POLICY);
+        fs.symlinkSync(target, POLICY);
+      }],
+      ['too large', () => writePolicy(`${valid}${' '.repeat(1024 * 1024)}`)],
+      ['not UTF-8', () => writePolicy(Buffer.concat([Buffer.from(valid.slice(0, -2)), Buffer.from([0xff, 0xfe]), Buffer.from(']}')]))],
+    ];
+    cases.forEach(([name, make]) => {
+      make();
+      const result = doctor(ws);
+      try {
+        failedAt(result, 'policy', 'POLICY_INVALID', 5);
+        assert.ok(!result.stdout.includes(SENTINELS.argument), 'a value of the policy in the output');
+        assert.strictEqual(loadsSsh2(result), false);
+        assert.deepStrictEqual(result.connections, []);
+      } catch (error) {
+        error.message = `${name}: ${error.message}`;
+        throw error;
+      } finally {
+        fs.chmodSync(STORE_FOLDER, 0o700);
+        fs.rmSync(POLICY, { force: true });
+      }
+    });
+  });
+
+  check('doctor: a policy inside the workspace (HOME = workspace) is refused (5) and not read', () => {
+    const home = workspace({ ...base, password: SENTINELS.password });
+    const result = doctor(home, { env: { HOME: home, USERPROFILE: home } });
+    failedAt(result, 'policy', 'POLICY_INSIDE_WORKSPACE', 5);
+    assert.ok(isUnder(result.doc.policy.file, home));
+    assert.deepStrictEqual(touches(result, result.doc.policy.file), []);
+    assert.strictEqual(loadsSsh2(result), false);
+  });
+
+  check('doctor: FTP and a chain of three connections are refused (2) before the policy', () => {
+    const ftp = doctor(workspace({ ...base, protocol: 'ftp', port: 21, password: SENTINELS.password }));
+    failedAt(ftp, 'protocol', 'PROTOCOL_UNSUPPORTED', 2);
+    const chain = doctor(workspace({ ...base, password: SENTINELS.password, hop: [{ host: 'a.example.test' }, { host: 'b.example.test' }] }));
+    failedAt(chain, 'protocol', 'HOP_CHAIN_UNSUPPORTED', 2);
+    [ftp, chain].forEach(result => {
+      assert.strictEqual(result.doc.policy.allowed, null);
+      assert.strictEqual(loadsSsh2(result), false);
+      assert.deepStrictEqual(result.connections, []);
+    });
+  });
+
+  check('doctor: options that change the user, the agent or the timeouts are refused (2) before the policy', () => {
+    const refused = [
+      { authHandler: [{ type: 'agent', username: 'root', agent: '/tmp/agent' }] },
+      { authHandler: ['password'] },
+      { user: 'root' },
+      { agentForward: true },
+      { readyTimeout: 1000 },
+      { connectTimeout: 0 },
+      { hop: { host: '10.0.0.5', username: 'tester', password: SENTINELS.password, tryKeyboard: true } },
+    ];
+    refused.forEach(extra => {
+      const result = doctor(workspace({ ...base, password: SENTINELS.password, ...extra }));
+      failedAt(result, 'protocol', 'CONFIG_UNSUPPORTED', 2);
+      assert.strictEqual(loadsSsh2(result), false);
+      assert.deepStrictEqual(result.connections, []);
+    });
+  });
+
+  check('doctor: without a trusted host key, for the server or for the one behind the bastion: refused (3), no connection', () => {
+    resetStore();
+    allowOnly(ws);
+    const unknown = doctor(ws);
+    failedAt(unknown, 'hostKeys', 'HOST_KEY_UNKNOWN', 3);
+    assert.deepStrictEqual(unknown.doc.error.details, { server: `[${DOCTOR_HOST}]:2222` });
+    assert.deepStrictEqual(unknown.connections, []);
+    const chain = workspace({ ...base, password: SENTINELS.password, hop: { host: '10.0.0.5', username: 'tester', password: SENTINELS.password } });
+    trustLine(chain, hostKey.line);
+    allowOnly(chain);
+    const behind = doctor(chain);
+    failedAt(behind, 'hostKeys', 'HOST_KEY_UNKNOWN', 3);
+    assert.deepStrictEqual(behind.doc.error.details, { server: '10.0.0.5' });
+    assert.deepStrictEqual(behind.connections, []);
+  });
+
+  check('doctor: credentials that need a prompt are refused (3) without any connection or read of stdin', () => {
+    resetStore();
+    const cases = [
+      {},
+      { privateKey: `-----BEGIN RSA PRIVATE KEY-----\n${SENTINELS.inlineKey}\n-----END RSA PRIVATE KEY-----\n` },
+      { privateKeyPath: plainKey, passphrase: true },
+      { privateKeyPath: encryptedKey },
+      { password: SENTINELS.password, interactiveAuth: true },
+      { password: SENTINELS.password, hop: { host: '10.0.0.5', username: 'tester' } },
+    ];
+    cases.forEach(extra => {
+      const folder = workspace({ ...base, ...extra });
+      trustLine(folder, hostKey.line);
+      if (extra.hop) {
+        trustLine(folder, hopKey.line, 2);
+      }
+      allowOnly(folder);
+      const result = doctor(folder);
+      failedAt(result, 'credentials', 'AUTH_INTERACTIVE_REQUIRED', 3);
+      assert.deepStrictEqual(result.connections, []);
+    });
+  });
+
+  check('doctor: a key that cannot be used is refused (3) without any connection; a key outside ~/.ssh is not opened', () => {
+    resetStore();
+    const cases = [
+      [{ privateKeyPath: encryptedKey, passphrase: 'wrong-passphrase' }, 'CREDENTIALS_INVALID'],
+      [{ privateKeyPath: textFile }, 'CREDENTIALS_INVALID'],
+      [{ privateKeyPath: publicKeyFile }, 'CREDENTIALS_INVALID'],
+      [{ password: SENTINELS.password, hop: { host: '10.0.0.5', username: 'tester', privateKeyPath: plainKey } }, 'CREDENTIALS_UNSUPPORTED'],
+    ];
+    cases.forEach(([extra, code]) => {
+      const folder = workspace({ ...base, ...extra });
+      trustLine(folder, hostKey.line);
+      if (extra.hop) {
+        trustLine(folder, hopKey.line, 2);
+      }
+      allowOnly(folder);
+      const result = doctor(folder);
+      failedAt(result, 'credentials', code, 3);
+      assert.deepStrictEqual(result.connections, []);
+      assert.ok(!result.stdout.includes(SENTINELS.passphrase));
+    });
+    // Refused by the configuration itself, before the policy.
+    [outsideKey, linkedKey, 'doctor_rsa'].forEach(privateKeyPath => {
+      const result = doctor(workspace({ ...base, privateKeyPath }));
+      failedAt(result, 'configuration', 'ACCESS_REFUSED', 2);
+      assert.deepStrictEqual(opensOf(result, outsideKey), []);
+      assert.deepStrictEqual(result.connections, []);
+    });
+  });
+
+  check('doctor: text output', () => {
+    resetStore();
+    const result = pigeon(['doctor', '--workspace', ws]);
+    assert.strictEqual(result.status, 5);
+    assert.match(result.stdout, /\[failed\] policy DESTINATION_NOT_ALLOWED: /);
+    assert.match(result.stdout, /\[skipped\] connection\n/);
+    assert.match(result.stdout, /pigeon doctor failed \(DESTINATION_NOT_ALLOWED\)\.\n$/);
+    assert.strictEqual(result.stderr, '');
+  });
+
+  check('doctor: help', () => {
+    const result = pigeon(['doctor', '--help']);
+    assert.strictEqual(result.status, 0);
+    assert.match(result.stdout, /destinations\.json/);
+  });
+  resetStore();
+}
+
+// The disposable servers, through docker: their logs, processes and trees.
+const DOCKER =
+  SSH_SERVERS.length > 1 &&
+  SSH_SERVERS.every(server => server.container) &&
+  SSH_SERVERS.every(server => {
+    const inspected = spawnSync('docker', ['inspect', '-f', '{{.State.Running}}', server.container], { encoding: 'utf8' });
+    return inspected.status === 0 && inspected.stdout.trim() === 'true';
+  });
+
+function dockerOut(args) {
+  const result = spawnSync('docker', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  assert.strictEqual(result.status, 0, `docker ${args.join(' ')}: ${result.stderr}`);
+  return result.stdout + result.stderr;
+}
+
+const sshLog = server => dockerOut(['logs', server.container]).split('\n');
+
+// The tree of the account: types, modes, owners, sizes, times, link targets
+// and contents.
+function remoteTree(server) {
+  return dockerOut([
+    'exec', server.container, 'sh', '-c',
+    "find /home/tester -xdev -printf '%y %m %U %G %s %T@ %p -> %l\\n' | sort; find /home/tester -xdev -type f -exec sha256sum {} + | sort",
+  ]);
+}
+
+// The lines that each server logged during `body`, once every SSH connection
+// that it opened is closed (within two seconds).
+function withSshLogs(body) {
+  if (!DOCKER) {
+    return { result: body(), logs: null };
+  }
+  const before = SSH_SERVERS.map(server => sshLog(server).length);
+  const result = body();
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    const logs = SSH_SERVERS.map((server, index) => sshLog(server).slice(before[index] - 1));
+    const open = logs.map(lines => unclosedConnections(lines));
+    if (open.every(ports => ports.length === 0)) {
+      return { result, logs: Object.fromEntries(SSH_SERVERS.map((server, index) => [server.name, logs[index]])) };
+    }
+    assert.ok(Date.now() < deadline, `SSH connections still open: ${JSON.stringify(open)}`);
+    spawnSync('sleep', ['0.2']);
+  }
+}
+
+// The client ports of the connections that a log opens and does not close.
+function unclosedConnections(lines) {
+  const opened = lines.map(line => /^Connection from \S+ port ([0-9]+) on /.exec(line)).filter(Boolean).map(match => match[1]);
+  const closing = /^(Closing connection to|Connection closed by|Connection reset by|Disconnected from|Received disconnect from|Timeout before authentication for)\b.* port ([0-9]+)\b/;
+  const closed = new Set(lines.map(line => closing.exec(line)).filter(Boolean).map(match => match[2]));
+  return opened.filter(port => !closed.has(port));
+}
+
+// The authentications that a server accepted.
+const acceptedLines = lines => lines.filter(line => /^Accepted (password|publickey) for /.test(line));
+const authenticationLines = lines => lines.filter(line => /userauth-request|^Accepted |^Failed |^Postponed /.test(line));
+
+// pigeon doctor against the servers: the logs of the servers, and the times
+// of the process (A11: it ends by itself within 2 seconds of its output).
+function doctorOn(ws, options = {}) {
+  const { result, logs } = withSshLogs(() => doctor(ws, options));
+  result.logs = logs;
+  if (result.times && result.times.lastOutputAt !== null) {
+    assert.ok(result.times.exitAt - result.times.lastOutputAt < 2000, `ended ${result.times.exitAt - result.times.lastOutputAt} ms after its output`);
+  }
+  return result;
+}
+
+function doctorNetwork() {
+  if (SSH_SERVERS.length < 2 || !SSH_SERVERS[1].clientKeys) {
+    console.log('# pigeon doctor: no --ssh-servers with the bastion, the cases that connect are skipped');
+    return;
+  }
+  if (!DOCKER) {
+    console.log('# pigeon doctor: docker cannot reach the servers, their logs and trees are not checked');
+  }
+  const [sftp, bastion] = SSH_SERVERS;
+  const PASSWORD = 'it-fake-password';
+  DOCTOR_SECRETS.push(PASSWORD, sftp.clientKeys.passphrase);
+  [sftp, bastion].forEach(server => {
+    DOCTOR_SECRETS.push(server.clientKeys.plain.split('\n')[1], server.clientKeys.encrypted.split('\n')[1]);
+  });
+  const sftpKey = writeKey('doctor_sftp_ed25519', sftp.clientKeys.plain);
+  const sftpEncrypted = writeKey('doctor_sftp_encrypted', sftp.clientKeys.encrypted);
+  const bastionKey = writeKey('doctor_bastion_ed25519', bastion.clientKeys.plain);
+  const direct = (extra = {}) => ({
+    protocol: 'sftp',
+    host: sftp.host,
+    port: sftp.port,
+    username: 'tester',
+    password: PASSWORD,
+    remotePath: '/upload/site',
+    connectTimeout: 10000,
+    ...extra,
+  });
+  const throughBastion = (hop = {}, extra = {}) => ({
+    ...direct({ host: bastion.host, port: bastion.port, ...extra }),
+    hop: { host: sftp.internal.host, port: sftp.internal.port, username: 'tester', password: PASSWORD, ...hop },
+  });
+  // A workspace allowed by the policy, with the host keys trusted: a new
+  // trust store each time.
+  const ready = (config, keys) => {
+    resetStore();
+    const folder = workspace(config);
+    keys.forEach((line, index) => trustLine(folder, line, index + 1));
+    allowOnly(folder);
+    return folder;
+  };
+  const trees = DOCKER ? SSH_SERVERS.map(remoteTree) : null;
+
+  check('doctor (network): a password, a key, an encrypted key with its passphrase: every check passes (0)', () => {
+    resetStore();
+    [direct(), direct({ password: undefined, privateKeyPath: sftpKey }), direct({ password: undefined, privateKeyPath: '~/.ssh/doctor_sftp_encrypted', passphrase: sftp.clientKeys.passphrase })].forEach(config => {
+      const result = doctorOn(ready(config, [sftp.hostKey]));
+      assert.strictEqual(result.status, 0, result.stdout);
+      assert.deepStrictEqual(doctorStatuses(result.doc), ['configuration ok', 'protocol ok', 'policy ok', 'hostKeys ok', 'credentials ok', 'connection ok', 'remotePath ok']);
+      assert.deepStrictEqual(result.connections, [`${sftp.host}:${sftp.port}`]);
+      if (result.logs) {
+        assert.strictEqual(acceptedLines(result.logs.sftp).length, 1);
+      }
+    });
+    assert.ok(fs.existsSync(sftpEncrypted));
+  });
+
+  check('doctor (network): through the bastion, each server verified and authenticated (0)', () => {
+    resetStore();
+    const configs = [throughBastion(), throughBastion({ password: undefined, localPrivateKeyPath: sftpKey }, { password: undefined, privateKeyPath: bastionKey })];
+    configs.forEach(config => {
+      const result = doctorOn(ready(config, [bastion.hostKey, sftp.hostKey]));
+      assert.strictEqual(result.status, 0, result.stdout);
+      assert.ok(result.doc.checks.every(item => item.status === 'ok'));
+      assert.deepStrictEqual(result.connections, [`${bastion.host}:${bastion.port}`]);
+      assert.strictEqual(result.doc.destination.chain.length, 2);
+      if (result.logs) {
+        assert.strictEqual(acceptedLines(result.logs.bastion).length, 1);
+        assert.deepStrictEqual(acceptedLines(result.logs.sftp).map(line => / from (\S+) /.exec(line)[1]), [bastion.internal.host]);
+      }
+    });
+  });
+
+  check('doctor (network): a missing remote path is a warning (0); a file or a link is refused (2)', () => {
+    resetStore();
+    const missing = doctorOn(ready(direct({ remotePath: '/upload/missing' }), [sftp.hostKey]));
+    assert.strictEqual(missing.status, 0, missing.stdout);
+    assert.deepStrictEqual(missing.doc.checks[6], {
+      check: 'remotePath',
+      status: 'warning',
+      code: 'REMOTE_PATH_MISSING',
+      message: 'The remote path does not exist yet: a first upload will create it.',
+    });
+    ['/upload/file.txt', '/upload/link', '/upload/outside-link'].forEach(remotePath => {
+      const result = doctorOn(ready(direct({ remotePath }), [sftp.hostKey]));
+      failedAt(result, 'remotePath', 'REMOTE_PATH_NOT_FOLDER', 2);
+    });
+  });
+
+  check('doctor (network): a wrong password is refused (3) without the password in the output', () => {
+    resetStore();
+    const result = doctorOn(ready(direct({ password: SENTINELS.password }), [sftp.hostKey]));
+    failedAt(result, 'connection', 'AUTH_FAILED', 3);
+    assert.strictEqual(result.doc.error.message, 'The server refused the authentication.');
+    if (result.logs) {
+      assert.ok(result.logs.sftp.some(line => line.startsWith('Failed password for tester')));
+    }
+  });
+
+  check('doctor (network): a changed host key is refused (3) before any authentication, also behind the bastion', () => {
+    resetStore();
+    const other = newHostKey();
+    const changed = doctorOn(ready(direct(), [other.line]));
+    failedAt(changed, 'connection', 'HOST_KEY_CHANGED', 3);
+    assert.deepStrictEqual(changed.doc.error.details, { server: `[${sftp.host}]:${sftp.port}` });
+    const behind = doctorOn(ready(throughBastion(), [bastion.hostKey, other.line]));
+    failedAt(behind, 'connection', 'HOST_KEY_CHANGED', 3);
+    assert.deepStrictEqual(behind.doc.error.details, { server: sftp.internal.host });
+    const ofBastion = doctorOn(ready(throughBastion(), [other.line, sftp.hostKey]));
+    failedAt(ofBastion, 'connection', 'HOST_KEY_CHANGED', 3);
+    assert.deepStrictEqual(ofBastion.doc.error.details, { server: `[${bastion.host}]:${bastion.port}` });
+    if (changed.logs) {
+      assert.deepStrictEqual(authenticationLines(changed.logs.sftp), []);
+      assert.deepStrictEqual(authenticationLines(behind.logs.sftp), []);
+      assert.strictEqual(acceptedLines(behind.logs.bastion).length, 1);
+      assert.deepStrictEqual(authenticationLines(ofBastion.logs.bastion), []);
+      assert.ok(!ofBastion.logs.sftp.some(line => line.startsWith('Connection from')));
+    }
+  });
+
+  check('doctor (network): a bastion that refuses to forward, a closed port, a server that closes after its banner: NETWORK_ERROR (3)', () => {
+    resetStore();
+    const noForward = doctorOn(
+      ready(direct({ hop: { host: bastion.internal.host, port: bastion.internal.port, username: 'tester', password: PASSWORD } }), [sftp.hostKey, bastion.hostKey])
+    );
+    failedAt(noForward, 'connection', 'NETWORK_ERROR', 3);
+    const [closedHost, closedPort] = CLOSED_PORT.split(':');
+    const closed = doctorOn(ready(direct({ host: closedHost, port: Number(closedPort) }), [newHostKey().line]));
+    failedAt(closed, 'connection', 'NETWORK_ERROR', 3);
+    assert.deepStrictEqual(closed.connections, [CLOSED_PORT]);
+    const banner = doctorOn(ready(direct({ host: '127.0.0.1', port: BANNER_PORT }), [newHostKey().line]), { runner: { servers: { banner: BANNER_PORT } } }); // DevSkim: ignore DS162092
+    failedAt(banner, 'connection', 'NETWORK_ERROR', 3);
+    [noForward, closed, banner].forEach(result => assert.strictEqual(result.doc.error.message, 'The connection to the server failed.'));
+  });
+
+  check('doctor (network): a server that never answers: CONNECTION_TIMEOUT (3) after connectTimeout', () => {
+    resetStore();
+    const result = doctorOn(ready(direct({ host: '127.0.0.1', port: MUTE_PORT, connectTimeout: 1500 }), [newHostKey().line]), { runner: { servers: { mute: MUTE_PORT } } }); // DevSkim: ignore DS162092
+    failedAt(result, 'connection', 'CONNECTION_TIMEOUT', 3);
+    assert.ok(result.times.exitAt < 6000, `ended after ${result.times.exitAt} ms`);
+  });
+
+  check('doctor (network): SIGINT, SIGTERM or SIGHUP while it connects: CANCELLED (130) within 5 seconds', () => {
+    resetStore();
+    const folder = ready(direct({ host: '127.0.0.1', port: MUTE_PORT, connectTimeout: 60000 }), [newHostKey().line]); // DevSkim: ignore DS162092
+    ['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(name => {
+      const result = doctorOn(folder, { runner: { servers: { mute: MUTE_PORT }, signal: { name, after: 'connect', delay: 300 } } });
+      failedAt(result, 'connection', 'CANCELLED', 130);
+      assert.ok(result.times.signalAt !== null, 'no signal sent');
+      assert.ok(result.times.exitAt - result.times.signalAt < 5000, `${name}: ended ${result.times.exitAt - result.times.signalAt} ms after the signal`);
+    });
+  });
+
+  check('doctor (network): a server that never closes its side: the process ends by itself (0)', () => {
+    resetStore();
+    const result = doctorOn(ready(direct({ host: '127.0.0.1', port: PROXY_PORT }), [sftp.hostKey]), { // DevSkim: ignore DS162092
+      runner: { servers: { proxy: { port: PROXY_PORT, target: { host: sftp.host, port: sftp.port } } } },
+    });
+    assert.strictEqual(result.status, 0, result.stdout);
+    assert.ok(result.times.exitAt < 5000, `ended after ${result.times.exitAt} ms`);
+  });
+
+  check('trust (network): SIGINT while it connects still stops it', () => {
+    resetStore();
+    const folder = workspace(direct({ host: '127.0.0.1', port: MUTE_PORT })); // DevSkim: ignore DS162092
+    const result = pigeon(['trust', '--workspace', folder, '--fingerprint', sftp.ed25519], {
+      runner: { servers: { mute: MUTE_PORT }, signal: { name: 'SIGINT', after: 'connect', delay: 300 } },
+      expectSignal: 'SIGINT',
+    });
+    assert.strictEqual(result.signal, 'SIGINT');
+    assert.ok(result.times.exitAt - result.times.signalAt < 2000);
+    assert.strictEqual(fs.existsSync(STORE), false);
+  });
+
+  check('doctor (network): the remote trees are unchanged', () => {
+    if (!trees) {
+      return;
+    }
+    assert.deepStrictEqual(SSH_SERVERS.map(remoteTree), trees);
+  });
+  resetStore();
+}
+
+// ---------------------------------------------------------------------------
 
 setUpHome();
 console.log(`# ${BIN}`);
@@ -1581,6 +2188,8 @@ try {
   outputs_();
   trustOffline();
   trustNetwork();
+  doctorOffline();
+  doctorNetwork();
   secrets();
 } finally {
   // Make the locked files removable.

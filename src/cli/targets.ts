@@ -37,6 +37,14 @@ export interface TargetResult {
   warnings: CliWarning[];
 }
 
+// The resolved configuration of each valid target, for the commands that
+// connect. It is never written in an output: it holds the credentials.
+const resolvedConfigs = new WeakMap<TargetResult, any>();
+
+export function resolvedConfigOf(target: TargetResult): any {
+  return resolvedConfigs.get(target);
+}
+
 export interface EntryProblem {
   entry: number;
   code: string;
@@ -266,6 +274,7 @@ function evaluateTarget(entry: Entry, profile: string | null, workspace: string,
       cliPorts.ports
     );
     result.destination = destinationOf(config);
+    resolvedConfigs.set(result, config);
   } catch (error) {
     result.status = 'error';
     result.error = resolutionError(error);
