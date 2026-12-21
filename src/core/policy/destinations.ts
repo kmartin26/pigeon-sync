@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { readProtectedText, TrustStoreError, trustStorePath } from '../hostKeys/store';
+import { readProtectedText, TrustStoreError, trustStorePath } from '../hostKeys/protectedFile';
 
 // The destination policy: the destinations that the user lets the command line
 // interface reach, in `destinations.json` beside the trust store, outside of
