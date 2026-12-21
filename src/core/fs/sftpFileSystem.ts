@@ -201,10 +201,12 @@ export default class SFTPFileSystem extends RemoteFileSystem {
   }
 
   // A dropped connection fails its streams: a stream that waits for its reader
-  // or its source sends no request, and would never end.
+  // or its source sends no request, and would never end. A stream that ended
+  // or failed leaves the connection: ssh2 does not close a stream whose file
+  // the caller keeps open (`autoClose: false`).
   private failWhenDropped(stream: Readable | Writable) {
     const leave = this.onDropped(error => stream.destroy(error));
-    stream.once('close', leave);
+    ['end', 'finish', 'error', 'close'].forEach(event => stream.once(event, leave));
   }
 
   // Resolves once the remote file is open: a file that cannot be opened
@@ -488,7 +490,9 @@ export default class SFTPFileSystem extends RemoteFileSystem {
         return reject(failure);
       }
       const writer: WriteStream = this.sftp.createWriteStream(path, option);
-      writer.once('error', reject).once('finish', resolve); // transffered
+      // ssh2 can emit more than one error, for example when a dropped
+      // connection fails the opening of a file to append to: take them all.
+      writer.on('error', reject).once('finish', resolve); // transffered
       // A source that sends nothing more would keep the upload waiting.
       this.failWhenDropped(writer);
 

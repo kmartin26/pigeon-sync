@@ -30,7 +30,7 @@ import { ConnectionSession } from '../../src/core/session';
 import { createCorePorts } from '../../src/modules/corePorts';
 
 const { PASSWORD, SERVERS, inServer } = require('./servers');
-const { Server } = require('ssh2');
+const { Server, utils } = require('ssh2');
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -140,8 +140,9 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     socket.destroy();
   });
   const heldPort = await listen(held);
-  // An SFTP server that never answers the requests. RSA: an Ed25519 key of
-  // Node.js is sometimes refused by ssh2.
+  // An SFTP server that never answers the requests, except the opening of a
+  // file and the change of its mode. RSA: an Ed25519 key of Node.js is
+  // sometimes refused by ssh2.
   const { privateKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 2048,
     privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
@@ -156,7 +157,17 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
       client.on('session', accept => {
         accept().on('sftp', acceptSftp => {
           const sftp = acceptSftp();
-          ['REALPATH', 'STAT', 'LSTAT', 'OPENDIR', 'READDIR'].forEach(type => sftp.on(type, () => sftpRequests.push(type)));
+          ['REALPATH', 'STAT', 'LSTAT', 'OPENDIR', 'READDIR', 'FSTAT', 'CLOSE'].forEach(type =>
+            sftp.on(type, () => sftpRequests.push(type))
+          );
+          sftp.on('OPEN', (id: number) => {
+            sftpRequests.push('OPEN');
+            sftp.handle(id, Buffer.from('appended'));
+          });
+          sftp.on('FSETSTAT', (id: number) => {
+            sftpRequests.push('FSETSTAT');
+            sftp.status(id, utils.sftp.STATUS_CODE.OK);
+          });
         });
       });
     });
@@ -238,6 +249,7 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
       find('opening') &&
       accepted.length === 2 &&
       sftpRequests.includes('OPENDIR') &&
+      sftpRequests.includes('FSTAT') &&
       ['stall-queue MKD', 'stall-fs MKD'].every(command => stalledCommands.includes(command));
     while (!ready() && !find('error') && Date.now() < deadline) {
       await delay(50);
@@ -245,6 +257,8 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     expect(find('error')).toBeUndefined();
     expect(accepted).toHaveLength(2);
     expect(sftpRequests).toContain('OPENDIR');
+    // The upload that appends waits for the size of its file.
+    expect(sftpRequests).toContain('FSTAT');
     // The second MKD of the library waits in its queue.
     expect(stalledCommands.filter(command => command.endsWith('MKD'))).toEqual(['stall-queue MKD', 'stall-fs MKD']);
     expect(reached).toHaveLength(0);
@@ -275,6 +289,8 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     );
     expect([missing, report()]).toEqual([[], report()]);
     expect(find('sftp open').entries).toContain('listed.txt');
+    // Transfers that keep their file open leave no listener on the connection.
+    expect(find('kept').listeners).toEqual([0, 0]);
     expect(find('ftp open').entries).toContain('listed.txt');
     // SFTP, FTP and SSH without TCP connection, still opening.
     expect(find('pending').results).toEqual(Array(3).fill('The connection was closed'));
@@ -284,6 +300,7 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     expect(find('streams').results).toEqual({
       'sftp-get': 'stream: No response from server',
       'sftp-put': 'No response from server',
+      'sftp-append': 'No response from server',
     });
     expect(find('after').result).toBe('The connection was closed');
     // Before the answers of the FTP server: the FTP commands still wait, and

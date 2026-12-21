@@ -1,7 +1,8 @@
 const { EventEmitter } = require('events');
-const { Readable, Writable } = require('stream');
+const { PassThrough, Readable, Writable } = require('stream');
 const { inspect } = require('util');
 const { utils } = require('ssh2');
+const { SFTP } = require('ssh2/lib/protocol/SFTP');
 // `src/core` must be loaded first: the modules import each other.
 const { TransferTask, TransferDirection, FileType } = require('../../src/core');
 const { default: FileService } = require('../../src/core/fileService');
@@ -1230,6 +1231,116 @@ describe('sessions', () => {
     ]);
     expect(ftp.getClient().isClosed).toBe(true);
     expect(ftp.getClient().isDropped).toBe(false);
+  });
+
+  // An SFTP channel with the streams of ssh2. It answers at once, except the
+  // requests named in `held`: their callbacks wait in `waiting`.
+  class StreamSftp extends EventEmitter {
+    constructor(held = []) {
+      super();
+      this.held = held;
+      this.waiting = {};
+    }
+
+    answer(type, cb, ...args) {
+      if (this.held.includes(type)) {
+        this.waiting[type] = cb;
+      } else {
+        process.nextTick(cb, ...args);
+      }
+    }
+
+    open(path, flags, mode, cb) {
+      this.answer('open', cb, null, Buffer.from(path));
+    }
+
+    close(handle, cb) {
+      this.answer('close', cb, null);
+    }
+
+    fchmod(handle, mode, cb) {
+      this.answer('fchmod', cb, null);
+    }
+
+    fstat(handle, cb) {
+      this.answer('fstat', cb, null, { size: 0 });
+    }
+
+    stat(path, cb) {
+      this.answer('stat', cb, null, { size: 0 });
+    }
+
+    write(handle, data, offset, length, position, cb) {
+      this.answer('write', cb, null, length);
+    }
+
+    // The end of the file.
+    read(handle, buffer, offset, length, position, cb) {
+      this.answer('read', cb, null, 0);
+    }
+  }
+  StreamSftp.prototype.createReadStream = SFTP.prototype.createReadStream;
+  StreamSftp.prototype.createWriteStream = SFTP.prototype.createWriteStream;
+
+  const failure = stream => new Promise(resolve => stream.once('error', error => resolve(error.message)));
+
+  test('the streams of an SFTP connection leave it once they end, also when the caller keeps the file open', async () => {
+    const session = new ConnectionSession();
+    const sftp = new StreamSftp();
+    const fs = await open(createService({}, portsOf(session)), undefined, sftp);
+    const ending = fs.getClient()._ending;
+    const before = ending.size;
+    // As a transfer does: ssh2 closes neither stream.
+    for (let i = 0; i < 3; i++) {
+      const fd = await fs.open('/file', 'w');
+      await fs.put(Readable.from([Buffer.from('content')]), '/file', { fd, autoClose: false });
+      const download = await fs.get('/file', { handle: fd.handle, autoClose: false });
+      download.resume();
+      await new Promise(resolve => download.once('end', resolve));
+      await fs.close(fd);
+    }
+    expect(ending.size).toBe(before);
+
+    // A read that fails: ssh2 does not close the stream either.
+    sftp.read = (handle, buffer, offset, length, position, cb) => process.nextTick(cb, new Error('read failed'));
+    const failed = await fs.get('/file', { handle: Buffer.from('/file'), autoClose: false });
+    const failedRead = failure(failed);
+    failed.resume();
+    expect(await failedRead).toBe('read failed');
+    expect(ending.size).toBe(before);
+
+    // A stream in progress still fails when the session closes.
+    const active = await fs.get('/file', { handle: Buffer.from('/file'), autoClose: false });
+    expect(ending.size).toBe(before + 1);
+    const dropped = failure(active);
+    session.close();
+    expect(await dropped).toBe('The connection was closed');
+  });
+
+  test('an upload that appends fails once when the session closes while ssh2 opens it', async () => {
+    const session = new ConnectionSession();
+    const sftp = new StreamSftp(['fstat']);
+    const fs = await open(createService({}, portsOf(session)), undefined, sftp);
+    let result = 'pending';
+    fs.put(new PassThrough(), '/file', { flags: 'a' }).then(
+      () => {
+        result = 'done';
+      },
+      error => {
+        result = error.message;
+      }
+    );
+    await flush();
+    expect(sftp.waiting.fstat).toEqual(expect.any(Function));
+
+    session.close();
+    // ssh2 fails the requests of the closed channel: the stream tries `stat`,
+    // which is refused, and emits a second error.
+    sftp.waiting.fstat(new Error('No response from server'));
+    await flush();
+    await flush();
+    // The first error, whichever comes first; the second one is not thrown.
+    expect(['The connection was closed', 'No response from server']).toContain(result);
   });
 
   const hop = { host: 'target', username: 'user', localPrivateKeyPath: '/keys/target' };

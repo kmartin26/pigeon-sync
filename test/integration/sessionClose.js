@@ -9,22 +9,24 @@
 // servers, then starts an SSH and an FTP connection to the listener, which
 // never answers, and an SSH connection whose TCP connection never completes
 // (its `connect` is held by this process). It lists a folder on the SFTP
-// server that never answers the requests, opens a download on the SFTP server
-// without reading it, and an upload whose source sends nothing. On the stalled
-// FTP server, which answers MKD once the parent tells it, it creates folders
-// on two connections: through the library, one MKD in progress and one in the
-// queue of the library (user `stall-queue`); through the file system, one
-// MKD in progress (user `stall-fs`). It prints `opening` and waits for a
-// line on stdin, then closes the session three times, sends a request on the
-// closed SFTP connection, and prints `ftp waiting` with the state of the FTP
-// commands. Each event is a JSON line on stdout. Nothing ends the process but
-// the end of its connections and timers.
+// server that never answers the requests, and starts there an upload that
+// appends, which waits for the size of its file. On the SFTP server, it
+// uploads and downloads a file as a transfer does, with the file kept open,
+// then opens a download without reading it, and an upload whose source sends
+// nothing. On the stalled FTP server, which answers MKD once the parent tells
+// it, it creates folders on two connections: through the library, one MKD in
+// progress and one in the queue of the library (user `stall-queue`); through
+// the file system, one MKD in progress (user `stall-fs`). It prints `opening`
+// and waits for a line on stdin, then closes the session three times, sends a
+// request on the closed SFTP connection, and prints `ftp waiting` with the
+// state of the FTP commands. Each event is a JSON line on stdout. Nothing ends
+// the process but the end of its connections and timers.
 
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
-const { PassThrough } = require('stream');
+const { PassThrough, Readable } = require('stream');
 const { installEditorGuard, ROOT } = require('../core/editorGuard');
 const { PASSWORD, SERVERS } = require('./servers');
 
@@ -149,13 +151,34 @@ process.once('beforeExit', () => {
   const mute = createService({ protocol: 'sftp', port: Number(mutePort), remotePath: '/' });
   const muteFs = await mute.getRemoteFileSystem(mute.getConfig());
   const muteList = outcome(muteFs.list('/'));
+  // ssh2 sends `fstat` after the opening: its failure, then the one of `stat`,
+  // fail the stream again once the connection is dropped.
+  const append = outcome(muteFs.put(new PassThrough(), '/appended', { flags: 'a' }));
+
+  // Transfers that keep their file open, as a transfer task does: ssh2 closes
+  // none of their streams.
+  const { remotePath } = SERVERS.sftp.config;
+  const sftpFs = openFs.sftp;
+  const listeners = () => sftpFs.getClient()._ending.size;
+  const kept = [listeners()];
+  const keptPath = `${remotePath}/kept.txt`;
+  for (let i = 0; i < 3; i++) {
+    const written = await sftpFs.open(keptPath, 'w');
+    await sftpFs.put(Readable.from([Buffer.from('kept')]), keptPath, { fd: written, autoClose: false });
+    await sftpFs.close(written);
+    const read = await sftpFs.open(keptPath, 'r');
+    const reader = await sftpFs.get(keptPath, { handle: read.handle, autoClose: false });
+    reader.resume();
+    await new Promise(resolve => reader.once('end', resolve));
+    await sftpFs.close(read);
+  }
+  kept.push(listeners());
+  print({ event: 'kept', listeners: kept });
 
   // An SFTP download that is not read, and an upload whose source sends
   // nothing: no request is in progress.
-  const { remotePath } = SERVERS.sftp.config;
-  const sftpFs = openFs.sftp;
   const download = await sftpFs.get(`${remotePath}/listed.txt`);
-  const streams = { 'sftp-get': streamOutcome(download) };
+  const streams = { 'sftp-get': streamOutcome(download), 'sftp-append': append };
   const uploaded = `${remotePath}/silent.txt`;
   streams['sftp-put'] = outcome(sftpFs.put(new PassThrough(), uploaded));
   // The server answers in order: the file is open once it is seen.
