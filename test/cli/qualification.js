@@ -1319,6 +1319,20 @@ function trustOffline() {
     assert.strictEqual(trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line]).doc.status, 'already-trusted');
   });
 
+  check('trust --key: a host with ASCII capitals is named in lower case', () => {
+    resetStore();
+    const upper = workspace(server({ host: 'Web.Example.TEST', port: 2222 }));
+    const added = trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line], upper);
+    assert.strictEqual(added.status, 0);
+    assert.strictEqual(added.doc.status, 'added');
+    assert.deepStrictEqual(added.doc.endpoint, { host: 'Web.Example.TEST', port: 2222, hop: 1, name: '[web.example.test]:2222' });
+    assert.deepStrictEqual(added.connections, []);
+    assert.strictEqual(storeContent(), `[web.example.test]:2222 ${keyA.line}\n`);
+    // The same server, named in lower case, finds the key.
+    assert.strictEqual(trust(['--fingerprint', keyA.fingerprint, '--key', keyA.line]).doc.status, 'already-trusted');
+    resetStore();
+  });
+
   check('trust --key with another fingerprint: refused (3), nothing written', () => {
     resetStore();
     const result = trust(['--fingerprint', keyB.fingerprint, '--key', keyA.line]);
