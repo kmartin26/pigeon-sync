@@ -31,6 +31,12 @@ function withLevel(error: any, level: string) {
   return error;
 }
 
+// The end of a connection that comes from the library (the server or a hop
+// closed it), with the message of any other end.
+function closedByLibrary(): Error {
+  return withLevel(new Error('The connection was closed'), 'connection-closed');
+}
+
 // The error of ssh2 for a connection, with the host in its message, and its
 // `level` and `code` kept.
 function connectionError(host: string, cause: any): Error {
@@ -249,7 +255,7 @@ export default class SSHClient extends RemoteClient {
           throw error;
         }
         // Without this hop, the next ones cannot be reached.
-        client.onDisconnected(() => this.end());
+        client.onDisconnected(() => this.end(closedByLibrary()));
         if (client._isEnded) {
           this.end();
         }
@@ -443,8 +449,9 @@ export default class SSHClient extends RemoteClient {
       try {
         ({ address } = await dns.lookup(host, family));
       } catch (err) {
-        const error = new Error(
-          `[${option.host}]: Error while looking up IPv${family} address for '${host}': ${err}`
+        const error = withLevel(
+          new Error(`[${option.host}]: Error while looking up IPv${family} address for '${host}': ${err}`),
+          'client-dns'
         );
         this.end(error);
         throw error;
@@ -513,8 +520,8 @@ export default class SSHClient extends RemoteClient {
           this._endFromLibrary(error);
           reject(error);
         })
-        .on('close', () => this._endFromLibrary())
-        .on('end', () => this._endFromLibrary())
+        .on('close', () => this._endFromLibrary(closedByLibrary()))
+        .on('end', () => this._endFromLibrary(closedByLibrary()))
         .connect({
           keepaliveInterval: 1000 * 30, // 30 secs, original
           // keepaliveInterval: 1000 * 600, // 10 mins

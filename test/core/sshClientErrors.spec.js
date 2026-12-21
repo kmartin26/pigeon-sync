@@ -1,4 +1,5 @@
 const { EventEmitter } = require('events');
+const dns = require('dns');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const { default: logger } = require('../../src/logger');
 
@@ -18,6 +19,11 @@ describe('SSHClient kind of a connection failure', () => {
       clients.push(client);
       client.connect = jest.fn(options => {
         process.nextTick(() => {
+          if (failures.closeAfterBanner && failures.closeAfterBanner(options.host)) {
+            client.emit('end');
+            client.emit('close');
+            return;
+          }
           const failure = failures.connect && failures.connect(options.host);
           if (failure) {
             client.emit('error', failure);
@@ -30,6 +36,16 @@ describe('SSHClient kind of a connection failure', () => {
       client.end = jest.fn();
       client.destroy = jest.fn();
       client.forwardOut = jest.fn((srcHost, srcPort, dstHost, dstPort, cb) => {
+        if (failures.closeDuringForward) {
+          // The bastion goes away before it answers: ssh2 emits end and close,
+          // then fails the pending channel open.
+          process.nextTick(() => {
+            client.emit('end');
+            client.emit('close');
+            cb(new Error('No response from server'));
+          });
+          return;
+        }
         if (failures.forward) {
           cb(failures.forward);
           return;
@@ -137,5 +153,50 @@ describe('SSHClient kind of a connection failure', () => {
     expect(error).toBe(refusal);
     expect(error.message).toBe('Unable to start subsystem: sftp');
     expect(error.level).toBe('sftp-subsystem');
+  });
+  test('a server that closes the connection after its banner gives the level connection-closed', async () => {
+    failures.closeAfterBanner = () => true;
+
+    const error = await connect(DIRECT).catch(failure => failure);
+
+    expect(error.message).toBe('The connection was closed');
+    expect(error.level).toBe('connection-closed');
+  });
+
+  test('the server behind the bastion that closes after its banner gives the level connection-closed', async () => {
+    failures.closeAfterBanner = host => host === 'server';
+
+    const error = await connect(HOPPED).catch(failure => failure);
+
+    expect(error.message).toBe('The connection was closed');
+    expect(error.level).toBe('connection-closed');
+  });
+
+  test('a bastion that goes away while it forwards gives the level connection-closed', async () => {
+    failures.closeDuringForward = true;
+
+    const error = await connect(HOPPED).catch(failure => failure);
+
+    expect(error.message).toBe('The connection was closed');
+    expect(error.level).toBe('connection-closed');
+  });
+
+  test('a DISCONNECT of the server keeps its numeric reason, without a level', async () => {
+    failures.connect = () => ssh2Error('No more authentication methods available', { code: 14 });
+
+    const error = await connect(DIRECT).catch(failure => failure);
+
+    expect(error.message).toBe('[server]: No more authentication methods available');
+    expect(error.code).toBe(14);
+    expect(error).not.toHaveProperty('level');
+  });
+
+  test('the address lookup of forceIPv4 that fails gives the level client-dns, with the message of before', async () => {
+    jest.spyOn(dns.promises, 'lookup').mockRejectedValue(new Error('getaddrinfo ENOTFOUND server'));
+
+    const error = await connect({ ...DIRECT, forceIPv4: true }).catch(failure => failure);
+
+    expect(error.message).toBe("[server]: Error while looking up IPv4 address for 'server': Error: getaddrinfo ENOTFOUND server");
+    expect(error.level).toBe('client-dns');
   });
 });
