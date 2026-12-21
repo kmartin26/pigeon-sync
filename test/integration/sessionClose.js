@@ -12,7 +12,8 @@
 // an SSH connection whose TCP connection never completes (its `connect` is
 // held by this process); an SSH connection to a host whose lookup is held
 // until the session is closed; an SSH connection to the SFTP server that never
-// answers the requests, which waits for the silent agent. It lists a folder on
+// answers the requests, which waits for the silent agent, and another one whose
+// ready timeout ends it while it waits for the agent. It lists a folder on
 // that server, and starts there an upload that appends, which waits for the
 // size of its file. On the SFTP server, it uploads and downloads a file as a
 // transfer does, with the file kept open, then opens a download without
@@ -165,6 +166,9 @@ process.once('beforeExit', () => {
     ['sftp', heldPort],
     ['sftp', listenerPort, { host: HELD_HOST, forceIPv4: true }],
     ['sftp', mutePort, { username: 'agent', password: undefined, agent: agentPath }],
+    // Fails before the close: its ready timeout ends it while it waits for the
+    // agent.
+    ['sftp', mutePort, { username: 'agent', password: undefined, agent: agentPath, connectTimeout: 500 }],
   ];
   const pending = opening.map(([protocol, port, config]) => {
     const service = createService({ protocol, port: Number(port), remotePath: '/', ...config });
@@ -232,6 +236,8 @@ process.once('beforeExit', () => {
   command('file system', singleFs.mkdir('/created'));
 
   await until(() => held === 1 && heldLookups.length === 1);
+  // The connection whose ready timeout ends it fails before the close.
+  await pending[pending.length - 1];
   print({ event: 'opening', held, lookups: heldLookups.length });
 
   await new Promise(resolve => process.stdin.once('data', resolve));

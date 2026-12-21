@@ -1,6 +1,7 @@
-import { Client, createAgent, utils as sshUtils } from 'ssh2';
+import { Client, createAgent, OpenSSHAgent, utils as sshUtils } from 'ssh2';
 import { promises as dns } from 'dns';
 import { EventEmitter } from 'events';
+import { Socket } from 'net';
 import upath from '../upath';
 import RemoteClient, { ErrorCode, ConnectOption, Config } from './remoteClient';
 import localFs from '../localFs';
@@ -66,6 +67,28 @@ function hostVerifierOf(verifier: HostKeyVerifier, endpoint: HostKeyEndpoint) {
     }
   };
   return { hostVerifier, state };
+}
+
+// A stream to an OpenSSH agent, as `OpenSSHAgent.getStream` of ssh2 (1.17)
+// opens it, except that `keep` gets the socket as soon as it is created: ssh2
+// gives it only once it is connected.
+function openSshAgentStream(socketPath: string, keep: (socket: Socket) => void, cb) {
+  let called = false;
+  const done = (error, socket?: Socket) => {
+    if (!called) {
+      called = true;
+      cb(error, socket);
+    }
+  };
+  const socket = new Socket();
+  keep(socket);
+  const fail = () => {
+    socket.destroy();
+    done(new Error('Failed to connect to agent'));
+  };
+  socket.on('connect', () => done(null, socket));
+  socket.on('close', fail).on('end', fail).on('error', fail);
+  socket.connect(socketPath);
 }
 
 // The methods of an ssh2 channel that its own code calls.
@@ -390,8 +413,8 @@ export default class SSHClient extends RemoteClient {
     }
 
     // ssh2 opens a stream to the agent for each of its requests, and waits for
-    // the answer without a timeout: keep them, so that a forced end destroys
-    // them.
+    // the answer without a timeout: keep them, so that the end of the client
+    // destroys them.
     if (typeof option.agent === 'string' && option.agent.length > 0) {
       verifiedOption = { ...verifiedOption, agent: this._trackedAgent(createAgent(option.agent)) };
     }
@@ -515,23 +538,38 @@ export default class SSHClient extends RemoteClient {
     });
   }
 
-  // The agent of ssh2, whose streams are kept while they are open. A stream
-  // that comes after a forced end is destroyed at once.
+  // The agent of ssh2, whose streams are kept while they are open: from their
+  // creation for an OpenSSH agent, from their connection for the other ones.
+  // Once the client is ended, the agent is not asked any more, and a stream
+  // that comes is destroyed at once.
   private _trackedAgent(agent: any) {
-    const getStream = agent.getStream.bind(agent);
-    agent.getStream = cb =>
+    const keep = stream => {
+      if (!this.agentStreams.has(stream)) {
+        this.agentStreams.add(stream);
+        stream.once('close', () => this.agentStreams.delete(stream));
+      }
+    };
+    const getStream =
+      Object.getPrototypeOf(agent) === OpenSSHAgent.prototype
+        ? cb => openSshAgentStream(agent.socketPath, keep, cb)
+        : agent.getStream.bind(agent);
+    agent.getStream = cb => {
+      if (this._isEnded) {
+        process.nextTick(cb, new Error('The connection was closed'));
+        return;
+      }
       getStream((error, stream) => {
-        if (stream && this.isDropped) {
+        if (stream && this._isEnded) {
           stream.destroy();
           cb(new Error('The connection was closed'));
           return;
         }
         if (stream) {
-          this.agentStreams.add(stream);
-          stream.once('close', () => this.agentStreams.delete(stream));
+          keep(stream);
         }
         cb(error, stream);
       });
+    };
     return agent;
   }
 
@@ -556,19 +594,19 @@ export default class SSHClient extends RemoteClient {
   }
 
   // A forced end destroys the socket, also while it connects: ssh2 then fails
-  // the requests in progress and clears its timers. It also destroys the
-  // streams to the agent.
+  // the requests in progress and clears its timers. Any end destroys the
+  // streams to the agent, which ssh2 waits for without a timeout.
   _endClient(force: boolean) {
     if (force) {
       if (this.sftp) {
         refuseRequests(this.sftp);
       }
       this._client.destroy();
-      this.agentStreams.forEach(stream => stream.destroy());
-      this.agentStreams.clear();
     } else {
       this._client.end();
     }
+    this.agentStreams.forEach(stream => stream.destroy());
+    this.agentStreams.clear();
 
     if (this.hoppingClients) {
       // last connect first end

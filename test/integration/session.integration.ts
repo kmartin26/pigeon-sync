@@ -274,9 +274,8 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     expect(sftpRequests).toContain('OPENDIR');
     // The upload that appends waits for the size of its file.
     expect(sftpRequests).toContain('FSTAT');
-    // The connection of the user `agent` waits for the agent.
+    // The connections of the user `agent` wait for the agent.
     expect(agentRequests).toBeGreaterThan(0);
-    expect(agentClosed).toHaveLength(0);
     // The second MKD of the library waits in its queue.
     expect(stalledCommands.filter(command => command.endsWith('MKD'))).toEqual(['stall-queue MKD', 'stall-fs MKD']);
     expect(reached).toHaveLength(0);
@@ -311,11 +310,16 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     expect(find('kept').listeners).toEqual([0, 0]);
     expect(find('ftp open').entries).toContain('listed.txt');
     // SFTP, FTP and SSH without TCP connection, still opening; SSH whose host
-    // is still looked up, and SSH that waits for the agent.
-    expect(find('pending').results).toEqual(Array(5).fill('The connection was closed'));
+    // is still looked up, and SSH that waits for the agent. The last one failed
+    // before the close.
+    expect(find('pending').results).toEqual([
+      ...Array(5).fill('The connection was closed'),
+      '[127.0.0.1]: Timed out while waiting for handshake',
+    ]);
     // The lookup ends after the close, and opens nothing.
     expect(accepted).toHaveLength(2);
-    expect([agentClosed.length, agentClosed[0] <= answeredAt]).toEqual([1, true]);
+    // Both connections to the agent are closed.
+    expect([agentClosed.length, agentClosed.every(at => at <= answeredAt)]).toEqual([2, true]);
     // ssh2 fails the requests of the destroyed connection, and the close of the
     // files of its streams.
     expect(find('mute').result).toBe('No response from server');

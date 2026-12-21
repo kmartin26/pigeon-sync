@@ -440,11 +440,11 @@ describe('SSHClient forced end while it connects', () => {
     expect(clients[0].connect.mock.calls[0][0]).toMatchObject({ host: 'name.example', ...extra });
   });
 
-  test('destroys the streams to an agent that does not answer on a forced end', async () => {
+  // An agent that reads the requests and never answers.
+  async function silentAgent(test) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-'));
     const socketPath = path.join(dir, 'agent.sock');
     const accepted = [];
-    // An agent that reads the requests and never answers.
     const agentServer = net.createServer(socket => {
       accepted.push(socket);
       socket.on('error', () => undefined);
@@ -452,11 +452,20 @@ describe('SSHClient forced end while it connects', () => {
     });
     await new Promise(resolve => agentServer.listen(socketPath, resolve));
     try {
+      await test(socketPath, accepted);
+    } finally {
+      accepted.forEach(socket => socket.destroy());
+      await new Promise(resolve => agentServer.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test('destroys the streams to an agent that does not answer on a forced end', async () => {
+    await silentAgent(async (socketPath, accepted) => {
       const { client } = start({ password: undefined, agent: socketPath });
       await flush();
-      const [option] = clients[0].connect.mock.calls[0];
       let answer;
-      option.agent.getIdentities(error => {
+      clients[0].connect.mock.calls[0][0].agent.getIdentities(error => {
         answer = error ? error.message : 'answered';
       });
       while (accepted.length === 0) {
@@ -468,29 +477,79 @@ describe('SSHClient forced end while it connects', () => {
       await closed;
       await flush();
       expect(answer).toBe('Failed to retrieve identities from agent');
-    } finally {
-      accepted.forEach(socket => socket.destroy());
-      await new Promise(resolve => agentServer.close(resolve));
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    });
   });
 
-  test('destroys a stream to the agent that comes after a forced end, and keeps the streams after an end that is not forced', async () => {
+  test.each([
+    ['forced', true],
+    ['not forced', false],
+  ])('after an end %s, destroys a stream to the agent that comes, and does not ask the agent again', async (name, force) => {
     const pending = [];
     jest.spyOn(ssh2, 'createAgent').mockImplementation(() => ({ getStream: cb => pending.push(cb) }));
-    const dropped = start({ agent: '/agent.sock' });
-    const ended = start({ agent: '/agent.sock' });
+    const { client } = start({ agent: '/agent.sock' });
     await flush();
+    const { agent } = clients[0].connect.mock.calls[0][0];
     const answers = [];
-    clients.forEach(fake => fake.connect.mock.calls[0][0].agent.getStream((error, stream) => answers.push(error ? error.message : stream)));
+    const answer = (error, stream) => answers.push(error ? error.message : stream);
+    agent.getStream(answer);
 
-    dropped.client.end(undefined, true);
-    ended.client.end();
-    const streams = [new PassThrough(), new PassThrough()];
-    pending.forEach((cb, index) => cb(null, streams[index]));
+    client.end(undefined, force);
+    const stream = new PassThrough();
+    pending[0](null, stream);
+    agent.getStream(answer);
+    await flush();
 
-    expect(streams.map(stream => stream.destroyed)).toEqual([true, false]);
-    expect(answers).toEqual(['The connection was closed', streams[1]]);
+    expect(stream.destroyed).toBe(true);
+    expect(pending).toHaveLength(1);
+    expect(answers).toEqual(['The connection was closed', 'The connection was closed']);
+  });
+
+  test('destroys the streams to an agent that does not answer when the connection fails', async () => {
+    await silentAgent(async (socketPath, accepted) => {
+      const { client, state } = start({ password: undefined, agent: socketPath });
+      await flush();
+      let answer;
+      clients[0].connect.mock.calls[0][0].agent.getIdentities(error => {
+        answer = error ? error.message : 'answered';
+      });
+      while (accepted.length === 0) {
+        await flush();
+      }
+      const closed = new Promise(resolve => accepted[0].once('close', resolve));
+
+      // As ssh2 reports its ready timeout.
+      clients[0].emit('error', new Error('Timed out while waiting for handshake'));
+      await closed;
+      await flush();
+      expect(state()).toBe('[name.example]: Timed out while waiting for handshake');
+      expect(client.isDropped).toBe(false);
+      expect(answer).toBe('Failed to retrieve identities from agent');
+    });
+  });
+
+  test('destroys a socket to an OpenSSH agent that is still connecting', async () => {
+    const connect = net.Socket.prototype.connect;
+    const held = [];
+    jest.spyOn(net.Socket.prototype, 'connect').mockImplementation(function (...args) {
+      if (args[0] === '/held/agent.sock') {
+        held.push(this);
+        this.connecting = true;
+        return this;
+      }
+      return connect.apply(this, args);
+    });
+    const { client } = start({ agent: '/held/agent.sock' });
+    await flush();
+    let answer;
+    clients[0].connect.mock.calls[0][0].agent.getIdentities(error => {
+      answer = error ? error.message : 'answered';
+    });
+    expect(held).toHaveLength(1);
+
+    client.end(undefined, true);
+    await flush();
+    expect(held[0].destroyed).toBe(true);
+    expect(answer).toBe('Failed to connect to agent');
   });
 });
 
