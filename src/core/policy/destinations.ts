@@ -62,6 +62,44 @@ function onlyKeys(value: Record<string, unknown>, keys: string[]): boolean {
 
 class FormatError extends Error {}
 
+// Whether an object of a valid JSON text repeats a key: JSON.parse keeps the
+// last value of a repeated key, so a policy could hide a value behind another
+// one. The names are compared once decoded ("a" and "\u0061" are the same).
+function repeatsKey(text: string): boolean {
+  const frames: Array<{ keys: Set<string> | null; expectKey: boolean }> = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '"') {
+      let end = index + 1;
+      while (text[end] !== '"') {
+        end += text[end] === '\\' ? 2 : 1;
+      }
+      const frame = frames[frames.length - 1];
+      if (frame && frame.keys !== null && frame.expectKey) {
+        const key = JSON.parse(text.slice(index, end + 1));
+        if (frame.keys.has(key)) {
+          return true;
+        }
+        frame.keys.add(key);
+        frame.expectKey = false;
+      }
+      index = end;
+    } else if (char === '{') {
+      frames.push({ keys: new Set(), expectKey: true });
+    } else if (char === '[') {
+      frames.push({ keys: null, expectKey: false });
+    } else if (char === '}' || char === ']') {
+      frames.pop();
+    } else if (char === ',') {
+      const frame = frames[frames.length - 1];
+      if (frame && frame.keys !== null) {
+        frame.expectKey = true;
+      }
+    }
+  }
+  return false;
+}
+
 // Reads the text of a policy. Throws a FormatError, whose message quotes no
 // value of the file.
 export function parseDestinationPolicy(text: string): DestinationPolicy {
@@ -70,6 +108,9 @@ export function parseDestinationPolicy(text: string): DestinationPolicy {
     document = JSON.parse(text);
   } catch (error) {
     throw new FormatError('it is not valid JSON');
+  }
+  if (repeatsKey(text)) {
+    throw new FormatError('an object repeats a key');
   }
   if (!isPlainObject(document) || !onlyKeys(document, ['version', 'destinations'])) {
     throw new FormatError('it must be an object with the keys "version" and "destinations" only');

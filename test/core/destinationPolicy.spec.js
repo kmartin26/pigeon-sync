@@ -123,6 +123,32 @@ describe('the format of the policy', () => {
     expect(caught.message).not.toContain(SECRET);
   });
 
+  test.each([
+    ['a repeated version', `{"version":2,"version":1,"destinations":[]}`],
+    ['repeated destinations', `{"version":1,"destinations":[{"id":"${ID}","allow":["read"]}],"destinations":[]}`],
+    ['a repeated allow, the empty list hidden', `{"version":1,"destinations":[{"id":"${ID}","allow":[],"allow":["read"]}]}`],
+    ['a repeated id in one entry', `{"version":1,"destinations":[{"id":"${OTHER_ID}","id":"${ID}","allow":["read"]}]}`],
+    ['a key repeated through an escape', `{"version":1,"destinations":[{"id":"${ID}","allow":[],"\u0061llow":["read"]}]}`],
+  ])('%s is refused, without quoting the file', (name, text) => {
+    expect(() => JSON.parse(text)).not.toThrow();
+    let caught;
+    try {
+      parseDestinationPolicy(text);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeDefined();
+    expect(caught.message).toBe('an object repeats a key');
+  });
+
+  test('the same key in two objects, and braces or quotes inside a comment, are not a repetition', () => {
+    const text = policyText([
+      { id: ID, allow: ['read'], comment: '{"allow": [], "id": "x"} \\" ,' },
+      { id: OTHER_ID, allow: ['read'], comment: '[{' },
+    ]);
+    expect(parseDestinationPolicy(text).destinations).toHaveLength(2);
+  });
+
   test('a comment of 1000 characters is accepted', () => {
     expect(() => parseDestinationPolicy(policyText([{ id: ID, allow: ['read'], comment: 'x'.repeat(1000) }]))).not.toThrow();
   });
@@ -200,6 +226,26 @@ describe('reading the policy', () => {
   test('a file that is not UTF-8', () => {
     writePolicy(Buffer.from([0x7b, 0xff, 0x7d]));
     refusal(/not valid UTF-8/);
+  });
+
+  test('a file that cannot be opened: POLICY_INVALID, without the message of the system', () => {
+    writePolicy(policyText([{ id: ID, allow: ['read'] }]), { fileMode: 0o000 });
+    if (process.getuid() === 0) {
+      return;
+    }
+    const error = refusal(/cannot be read \(EACCES\)/);
+    expect(error.message).not.toContain('permission denied');
+  });
+
+  test('an error of the system while the file is read: POLICY_INVALID with its code only', () => {
+    writePolicy(policyText([{ id: ID, allow: ['read'] }]));
+    const readSync = fs.readSync;
+    jest.spyOn(fs, 'readSync').mockImplementation(() => {
+      throw Object.assign(new Error('EIO: i/o error, read /secret/path'), { code: 'EIO', syscall: 'read' });
+    });
+    const error = refusal(/cannot be read \(EIO\)/);
+    expect(error.message).not.toContain('/secret/path');
+    fs.readSync = readSync;
   });
 
   test('a folder instead of the file', () => {
