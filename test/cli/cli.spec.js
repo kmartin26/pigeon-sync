@@ -302,12 +302,13 @@ describe('run', () => {
 });
 
 describe('trust', () => {
-  const { utils, Client } = require('ssh2');
+  const { Client } = require('ssh2');
+  const { generateKeyPair } = require('../helper/sshKeys');
   const net = require('net');
   const { fingerprintOf } = require('../../src/core/hostKeys/fingerprint');
 
   // Keys are generated at test time.
-  const publicKey = () => utils.generateKeyPairSync('ed25519').public;
+  const publicKey = () => generateKeyPair('ed25519').public;
   const keyA = publicKey();
   const keyB = publicKey();
   const fingerprint = key => fingerprintOf(Buffer.from(key.split(' ')[1], 'base64'));
@@ -341,7 +342,7 @@ describe('trust', () => {
     [['--remove', '--replace'], '--remove takes no'],
     [['--hop', '2', '--fingerprint', fingerprint(keyA)], '--hop 2 needs --key'],
     [['--fingerprint', fingerprint(keyA), '--key', 'ssh-ed25519 not-base64!'], '--key needs a public host key'],
-    [['--fingerprint', fingerprint(keyA), `--key=${utils.generateKeyPairSync('ed25519').private}`], '--key needs a public host key'],
+    [['--fingerprint', fingerprint(keyA), `--key=${generateKeyPair('ed25519').private}`], '--key needs a public host key'],
     [['--fingerprint', fingerprint(keyA), '--key', keyA, '--key-type', 'ssh-ed25519'], '--key-type applies'],
     [['--fingerprint', fingerprint(keyA), '--key-type', 'ssh-dss'], '--key-type takes one of'],
   ])('usage error %#', async (argv, message) => {

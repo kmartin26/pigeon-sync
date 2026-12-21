@@ -1,7 +1,7 @@
 const { EventEmitter } = require('events');
 const { inspect } = require('util');
 const { Readable } = require('stream');
-const { utils } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 // `src/core` must be loaded first: the modules import each other.
 require('../../src/core');
 const { default: FileService } = require('../../src/core/fileService');
@@ -16,7 +16,7 @@ const { getConnectionIdentity } = require('../../src/core/remoteFs');
 const { session } = createCorePorts();
 
 // Keys are generated at test time, so no private key is committed.
-const privateKey = utils.generateKeyPairSync('ed25519').private;
+const privateKey = generateKeyPair('ed25519').private;
 
 let bastion;
 let bastionCount = 0;

@@ -2,7 +2,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const stream = require('stream');
-const { Client, Server, utils } = require('ssh2');
+const { Client, Server } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const { ErrorCode } = require('../../src/core/remote-client/remoteClient');
 const { createStoreVerifier, fingerprintOf, parseHostKeyText, updateTrustStore, withKeyAdded } = require('../../src/core/hostKeys');
@@ -40,7 +41,7 @@ function duplexPair(alterB = chunk => chunk) {
 
 // Keys are generated at test time.
 function hostKey() {
-  const pair = utils.generateKeyPairSync('ed25519');
+  const pair = generateKeyPair('ed25519');
   return { private: pair.private, public: pair.public, blob: Buffer.from(pair.public.split(' ')[1], 'base64') };
 }
 

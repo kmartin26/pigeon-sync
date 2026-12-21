@@ -1,12 +1,12 @@
 const { EventEmitter } = require('events');
 const { Readable } = require('stream');
-const { utils } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const localFs = require('../../src/core/localFs').default;
 const { default: logger } = require('../../src/logger');
 
 // Keys are generated at test time, so no private key is committed.
-const generateKey = () => utils.generateKeyPairSync('ed25519').private;
+const generateKey = () => generateKeyPair('ed25519').private;
 const localKey = generateKey();
 const remoteKey = generateKey();
 const REMOTE_PATH = '/home/hopa/.ssh/id_rsa';

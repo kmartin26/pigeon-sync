@@ -1,5 +1,5 @@
 const { EventEmitter } = require('events');
-const { utils } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 const {
   default: SSHClient,
   isEncryptedKeyWithoutPassphrase,
@@ -9,12 +9,12 @@ const localFs = require('../../src/core/localFs').default;
 const { default: logger } = require('../../src/logger');
 
 // Keys are generated at test time, so no private key is committed.
-const encryptedKey = utils.generateKeyPairSync('ed25519', {
+const encryptedKey = generateKeyPair('ed25519', {
   passphrase: 'secret',
   cipher: 'aes256-ctr',
   rounds: 1,
 }).private;
-const plainKey = utils.generateKeyPairSync('ed25519').private;
+const plainKey = generateKeyPair('ed25519').private;
 
 function createFakeClient() {
   const client = new EventEmitter();

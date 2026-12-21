@@ -1,7 +1,7 @@
 const { EventEmitter } = require('events');
 const { PassThrough, Readable, Writable } = require('stream');
 const { inspect } = require('util');
-const { utils } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 const { SFTP } = require('ssh2/lib/protocol/SFTP');
 // `src/core` must be loaded first: the modules import each other.
 const { TransferTask, TransferDirection, FileType } = require('../../src/core');
@@ -17,7 +17,7 @@ const { createCorePorts } = require('../../src/modules/corePorts');
 const { ConnectionSession } = require('../../src/core/session');
 
 // Keys are generated at test time, so no private key is committed.
-const encryptedKey = utils.generateKeyPairSync('ed25519', {
+const encryptedKey = generateKeyPair('ed25519', {
   passphrase: 'secret',
   cipher: 'aes256-ctr',
   rounds: 1,

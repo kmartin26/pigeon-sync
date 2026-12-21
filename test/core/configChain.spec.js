@@ -7,13 +7,13 @@ jest.mock('fs');
 
 const { EventEmitter } = require('events');
 const { Readable } = require('stream');
-const { utils } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 const { vol } = require('memfs');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const localFs = require('../../src/core/localFs').default;
 const { readConfigsFromFile, validateConfig, resolveServiceConfig, destinationIdentity } = require('../../src/core/config');
 
-const KEY = utils.generateKeyPairSync('ed25519').private;
+const KEY = generateKeyPair('ed25519').private;
 const CONFIG_FILE = '/ws/.vscode/sftp.json';
 
 let connections;

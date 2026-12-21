@@ -6,7 +6,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const net = require('net');
-const { Client, utils } = require('ssh2');
+const { Client } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 
 const mockCreateConnection = jest.fn();
 // How many times a registry of modules loaded connection.ts, and so ssh2.
@@ -26,9 +27,9 @@ const { FileType } = require('../../src/core/fs');
 const { fingerprintOf } = require('../../src/core/hostKeys/fingerprint');
 
 // Keys are generated at test time.
-const hostKey = utils.generateKeyPairSync('ed25519').public;
-const plainKey = utils.generateKeyPairSync('ed25519').private;
-const encryptedKey = utils.generateKeyPairSync('ed25519', { passphrase: 'fake-passphrase', cipher: 'aes256-cbc' }).private;
+const hostKey = generateKeyPair('ed25519').public;
+const plainKey = generateKeyPair('ed25519').private;
+const encryptedKey = generateKeyPair('ed25519', { passphrase: 'fake-passphrase', cipher: 'aes256-cbc' }).private;
 const fingerprint = key => fingerprintOf(Buffer.from(key.split(' ')[1], 'base64'));
 
 const SECRET = 'fake-doctor-secret';
