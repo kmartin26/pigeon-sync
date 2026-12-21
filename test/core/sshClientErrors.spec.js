@@ -88,7 +88,7 @@ describe('SSHClient kind of a connection failure', () => {
   };
 
   test.each([
-    ['client-socket', 'ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:22'],
+    ['client-socket', 'ECONNREFUSED', 'connect ECONNREFUSED 192.0.2.10:22'],
     ['client-timeout', undefined, 'Timed out while waiting for handshake'],
     ['client-authentication', undefined, 'All configured authentication methods failed'],
     ['client-dns', 'ENOTFOUND', 'getaddrinfo ENOTFOUND server'],
