@@ -49,21 +49,19 @@ jest.mock('../shared', () => ({
   refreshRemoteExplorer: jest.fn(),
 }));
 
-jest.mock('../../core/remoteFs', () => ({
-  createRemoteIfNoneExist: jest.fn(),
-  releaseRemoteFs: jest.fn(),
-}));
-
 import { vol } from 'memfs';
 import * as path from 'path';
 import { FileService, FileType } from '../../core';
 import { createCorePorts } from '../../modules/corePorts';
-import { createRemoteIfNoneExist } from '../../core/remoteFs';
 import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
 import { upload, download } from '../transfer';
 import logger from '../../logger';
 import { isSafeName, isWindowsName, withSafeNames } from '../../core/fileName';
+
+// The connections of the services: the file system of each test.
+const session = { connect: jest.fn(), release: jest.fn(), close: jest.fn() };
+const servicePorts = () => ({ ...createCorePorts(), session } as any);
 
 // What the commands that do not apply the ignore setting pass.
 const NO_IGNORE = { ignore: null };
@@ -80,14 +78,14 @@ function createService(config = {}) {
     remoteTimeOffsetInHours: 0,
     concurrency: 1,
     ...config,
-  } as any, createCorePorts());
+  } as any, servicePorts());
 }
 
 beforeEach(() => {
   service = createService();
   // The remote side resolves paths with `upath`, as in production.
   remoteFs = new RemoteFs(upath, { clientOption: {} as any, remoteTimeOffsetInHours: 0 });
-  (createRemoteIfNoneExist as jest.Mock).mockImplementation(async () => remoteFs);
+  session.connect.mockImplementation(async () => remoteFs);
   vol.fromJSON(
     {
       '/local/dir/local.txt': 'local',

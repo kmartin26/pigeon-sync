@@ -2,12 +2,10 @@ import { createHmac, randomBytes } from 'crypto';
 import upath from './upath';
 import { ConnectOption } from './remote-client/remoteClient';
 import {
-  FileSystem,
   RemoteFileSystem,
   SFTPFileSystem,
   FTPFileSystem,
 } from './fs';
-import localFs from './localFs';
 import { maskFtpCommand } from '../helper/mask';
 import { HostKeyVerifier, ServicePorts } from './ports';
 
@@ -63,8 +61,8 @@ interface Acquisition {
 
 // One attempt to connect and, once open, its connection. It owns its file
 // system and is never opened again after it is closed: a late event of an
-// attempt cannot reach the one that replaced it in the cache.
-class RemoteConnection {
+// attempt cannot reach the one that replaced it in its session.
+export class RemoteConnection {
   private isOpen: boolean = false;
 
   private isClosed: boolean = false;
@@ -79,12 +77,14 @@ class RemoteConnection {
   private acquisitions: Map<object, Acquisition> = new Map();
 
   constructor(
-    private identity: string,
+    readonly identity: string,
     option: ConnectOption & {
       protocol: string;
       remoteTimeOffsetInHours: number;
     },
     private ports: ServicePorts,
+    // Called once, when the connection is closed.
+    private onClose: (connection: RemoteConnection) => void,
     private hostKeyVerifier?: HostKeyVerifier
   ) {
     const { logger } = ports;
@@ -193,48 +193,23 @@ class RemoteConnection {
     }
   }
 
-  private close() {
+  // Every owner loses the connection: the requests that still wait for it fail
+  // with the error. The commands in progress are dropped when the protocol can
+  // (SSH); otherwise the connection ends as usual.
+  shutdown(error: Error) {
+    const acquisitions = Array.from(this.acquisitions.values());
+    this.acquisitions.clear();
+    acquisitions.forEach(acquisition => acquisition.cancel(error));
+    this.close(true);
+  }
+
+  private close(force: boolean = false) {
     if (this.isClosed) {
       return;
     }
 
     this.isClosed = true;
-    if (connections.get(this.identity) === this) {
-      connections.delete(this.identity);
-    }
-    this.fs.end();
+    this.onClose(this);
+    this.fs.end(force);
   }
-}
-
-const connections = new Map<string, RemoteConnection>();
-
-// The connection stays open until each of its owners releases it. A connection
-// keeps the services of the owner that opened it.
-export async function createRemoteIfNoneExist(
-  option,
-  owner: object,
-  ports: ServicePorts
-): Promise<FileSystem> {
-  if (option.protocol === 'local') {
-    return localFs;
-  }
-
-  // A connection opened with a verifier is not shared with a file service that
-  // has none, and the reverse: a change of the setting applies to the next
-  // connection.
-  const hostKeyVerifier = option.protocol === 'sftp' && ports.hostKeys ? ports.hostKeys.verifier() : undefined;
-  const identity = getConnectionIdentity(option) + (hostKeyVerifier ? ' verified' : '');
-  let connection = connections.get(identity);
-  if (connection === undefined) {
-    connection = new RemoteConnection(identity, option, ports, hostKeyVerifier);
-    connections.set(identity, connection);
-    connection.open();
-  }
-
-  return connection.acquire(owner);
-}
-
-// Release all the connections of an owner, including the ones that are opening.
-export function releaseRemoteFs(owner: object) {
-  connections.forEach(connection => connection.release(owner));
 }

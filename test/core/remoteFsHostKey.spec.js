@@ -4,9 +4,11 @@ require('../../src/core');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
 const { default: logger } = require('../../src/logger');
-const { createRemoteIfNoneExist, releaseRemoteFs } = require('../../src/core/remoteFs');
+const { ConnectionSession } = require('../../src/core/session');
 
-// The host key policy of the ports, as the cache of connections uses it.
+const session = new ConnectionSession();
+
+// The host key policy of the ports, as the session uses it.
 
 let count = 0;
 let connects;
@@ -59,14 +61,14 @@ test('without a verifier: unverified() once per connection opened, none for a co
   const policy = { verifier: jest.fn(() => undefined), unverified: jest.fn() };
   const option = sftpOption();
   const [first, second] = [{}, {}];
-  const fs1 = await createRemoteIfNoneExist(option, first, ports(policy));
-  const fs2 = await createRemoteIfNoneExist(option, second, ports(policy));
+  const fs1 = await session.connect(option, first, ports(policy));
+  const fs2 = await session.connect(option, second, ports(policy));
   expect(fs1).toBe(fs2);
   expect(policy.unverified).toHaveBeenCalledTimes(1);
   expect(policy.verifier).toHaveBeenCalledTimes(2);
   expect(Object.prototype.hasOwnProperty.call(connects[0], 'hostVerifier')).toBe(false);
-  releaseRemoteFs(first);
-  releaseRemoteFs(second);
+  session.release(first);
+  session.release(second);
 });
 
 test('with a verifier: the connection is verified, never shared with an unverified one', async () => {
@@ -74,21 +76,21 @@ test('with a verifier: the connection is verified, never shared with an unverifi
   const verified = { verifier: () => trusting, unverified: jest.fn() };
   const unverified = { verifier: () => undefined, unverified: jest.fn() };
   const [a, b] = [{}, {}];
-  const fsVerified = await createRemoteIfNoneExist(option, a, ports(verified));
+  const fsVerified = await session.connect(option, a, ports(verified));
   expect(typeof connects[0].hostVerifier).toBe('function');
   expect(verified.unverified).not.toHaveBeenCalled();
-  const fsUnverified = await createRemoteIfNoneExist(option, b, ports(unverified));
+  const fsUnverified = await session.connect(option, b, ports(unverified));
   expect(fsUnverified).not.toBe(fsVerified);
   expect(connects).toHaveLength(2);
-  releaseRemoteFs(a);
-  releaseRemoteFs(b);
+  session.release(a);
+  session.release(b);
 });
 
 test('ports without a policy: no verification, as before', async () => {
   const owner = {};
-  await createRemoteIfNoneExist(sftpOption(), owner, ports());
+  await session.connect(sftpOption(), owner, ports());
   expect(Object.prototype.hasOwnProperty.call(connects[0], 'hostVerifier')).toBe(false);
-  releaseRemoteFs(owner);
+  session.release(owner);
 });
 
 test('FTP: no policy call', async () => {
@@ -100,8 +102,8 @@ test('FTP: no policy call', async () => {
   });
   const policy = { verifier: jest.fn(), unverified: jest.fn() };
   const owner = {};
-  await createRemoteIfNoneExist({ ...sftpOption(), protocol: 'ftp', port: 21 }, owner, ports(policy));
+  await session.connect({ ...sftpOption(), protocol: 'ftp', port: 21 }, owner, ports(policy));
   expect(policy.verifier).not.toHaveBeenCalled();
   expect(policy.unverified).not.toHaveBeenCalled();
-  releaseRemoteFs(owner);
+  session.release(owner);
 });

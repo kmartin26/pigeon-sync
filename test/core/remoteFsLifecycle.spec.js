@@ -12,6 +12,7 @@ const { default: app } = require('../../src/app');
 const host = require('../../src/host');
 const { default: logger } = require('../../src/logger');
 const { createCorePorts } = require('../../src/modules/corePorts');
+const { ConnectionSession } = require('../../src/core/session');
 
 // Keys are generated at test time, so no private key is committed.
 const encryptedKey = utils.generateKeyPairSync('ed25519', {
@@ -26,6 +27,9 @@ class FakeClient extends EventEmitter {
     super();
     this.connect = jest.fn();
     this.end = jest.fn();
+    this.destroy = jest.fn();
+    // The commands of an FTP client.
+    this._queue = [];
     this.sftp = jest.fn(cb => {
       this.sftpOpened = cb;
     });
@@ -36,6 +40,11 @@ class FakeClient extends EventEmitter {
 
   get isEnded() {
     return this.end.mock.calls.length > 0;
+  }
+
+  // Ended without waiting for the commands in progress (FTP).
+  get isDropped() {
+    return this.destroy.mock.calls.length > 0;
   }
 
   // The SSH connection is authenticated and its SFTP channel is open.
@@ -54,7 +63,7 @@ let prompts;
 
 beforeEach(() => {
   app.state.subscribe(() => undefined);
-  // The cache of connections outlives a test: use another host in each one.
+  // The session of the extension outlives a test: use another host in each one.
   server = `server-${++count}.example.com`;
   clients = [];
   prompts = [];
@@ -83,7 +92,7 @@ function flush() {
 
 const failed = expect.stringMatching(/^failed: /);
 
-function createService(config) {
+function createService(config, ports = createCorePorts()) {
   return new FileService('/workspace', '/workspace', {
     protocol: 'sftp',
     host: server,
@@ -95,7 +104,7 @@ function createService(config) {
     // Never read the SSH config of the machine that runs the tests.
     sshConfigPath: '/nonexistent/ssh_config',
     ...config,
-  }, createCorePorts());
+  }, ports);
 }
 
 // Start to open a connection. `state()` tells what its caller got so far:
@@ -559,7 +568,7 @@ describe('connection with a hop closed before it is ready', () => {
 });
 
 describe('FTP connection', () => {
-  // The client keeps its timeout after the connection.
+  // The client keeps its timeout after the connection, until it ends.
   beforeEach(() => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
   });
@@ -1056,5 +1065,318 @@ describe('steps of an ended connection', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe('sessions', () => {
+  // The ports of the services of a session.
+  function portsOf(session) {
+    return { ...createCorePorts(), session };
+  }
+
+  const closed = 'failed: The connection was closed';
+
+  test('two sessions do not share a connection', async () => {
+    const a = await open(createService({}, portsOf(new ConnectionSession())));
+    const b = await open(createService({}, portsOf(new ConnectionSession())));
+
+    expect(a === b).toBe(false);
+    expect(clients).toHaveLength(2);
+  });
+
+  test('a release in one session keeps the connection of the other', async () => {
+    const a = createService({}, portsOf(new ConnectionSession()));
+    const b = createService({}, portsOf(new ConnectionSession()));
+    await open(a);
+    const fs = await open(b);
+    a.dispose();
+
+    expect(clients.map(client => client.isEnded)).toEqual([true, false]);
+    expect((await start(b).promise) === fs).toBe(true);
+    expect(clients).toHaveLength(2);
+  });
+
+  test('closing a session keeps the connections of the other, open or opening', async () => {
+    const first = new ConnectionSession();
+    const second = new ConnectionSession();
+    // In each session, an open connection, then one that is still opening.
+    const opening = [];
+    for (const session of [first, second]) {
+      await open(createService({}, portsOf(session)));
+      opening.push(start(createService({ port: 2222 }, portsOf(session))));
+      await flush();
+    }
+    first.close();
+
+    expect(await opening[0].state()).toBe(closed);
+    expect(await opening[1].state()).toBe('pending');
+    // A closed session destroys the sockets of its connections.
+    expect(clients.map(client => client.isDropped)).toEqual([true, true, false, false]);
+    expect(clients.map(client => client.isEnded)).toEqual([false, false, false, false]);
+    await clients[3].open();
+    expect(await opening[1].state()).toBe('open');
+    expect(clientOf(await start(createService({}, portsOf(second))).promise)).toBe(2);
+  });
+
+  test('a failure in one session is not seen in the other', async () => {
+    const a = start(createService({}, portsOf(new ConnectionSession())));
+    const b = start(createService({}, portsOf(new ConnectionSession())));
+    await flush();
+    clients[0].emit('error', new Error('refused'));
+    clients[0].emit('close');
+
+    expect(await a.state()).toEqual(failed);
+    expect(await b.state()).toBe('pending');
+    await clients[1].open();
+    expect(await b.state()).toBe('open');
+  });
+
+  test('the owners of a session share its connection', async () => {
+    const session = new ConnectionSession();
+    const a = createService({}, portsOf(session));
+    const b = createService({}, portsOf(session));
+    const attempts = [start(a), start(b), start(a)];
+    await flush();
+    expect(clients).toHaveLength(1);
+    await clients[0].open();
+
+    const [first, ...others] = await Promise.all(attempts.map(({ promise }) => promise));
+    expect(others.every(fs => fs === first)).toBe(true);
+    a.dispose();
+    expect(clients[0].isEnded).toBe(false);
+    b.dispose();
+    expect(clients[0].isEnded).toBe(true);
+  });
+
+  test('closing a session closes its connections, open or opening', async () => {
+    const session = new ConnectionSession();
+    const fs = await open(createService({}, portsOf(session)));
+    const opening = start(createService({ port: 2222 }, portsOf(session)));
+    await flush();
+    session.close();
+
+    expect(await opening.state()).toBe(closed);
+    expect(clients.map(client => client.isDropped)).toEqual([true, true]);
+    expect(fs.getClient().isClosed).toBe(true);
+  });
+
+  test('a request for an open connection fails when the session closes in the same turn', async () => {
+    const session = new ConnectionSession();
+    const owner = createService({}, portsOf(session));
+    await open(owner);
+    // From its owner, then from another service.
+    const attempts = [start(owner), start(createService({}, portsOf(session)))];
+    session.close();
+
+    expect(await Promise.all(attempts.map(({ state }) => state()))).toEqual([closed, closed]);
+  });
+
+  test('a session closed by the host key policy opens no connection', async () => {
+    const session = new ConnectionSession();
+    const hostKeys = {
+      verifier() {
+        session.close();
+        return () => true;
+      },
+    };
+    const { state } = start(createService({}, { ...portsOf(session), hostKeys }));
+
+    expect(await state()).toBe('failed: The session is closed');
+    expect(clients).toHaveLength(0);
+  });
+
+  test('a listener that throws does not keep the connections open', async () => {
+    const session = new ConnectionSession();
+    const fs = await open(createService({}, portsOf(session)));
+    const opening = start(createService({ port: 2222 }, portsOf(session)));
+    await flush();
+    fs.getClient().onEnd(() => {
+      throw new Error('listener');
+    });
+    fs.getClient().onEnd(() => {
+      throw new Error('next listener');
+    });
+    // An operation of the same connection that waits for its end.
+    const waiting = jest.fn();
+    fs.getClient().onEnd(waiting);
+
+    // The first exception, once everything ran.
+    expect(() => session.close()).toThrow(/^listener$/);
+    expect(waiting).toHaveBeenCalledWith(new Error('The connection was closed'));
+    expect(clients.map(client => client.isDropped)).toEqual([true, true]);
+    expect(await opening.state()).toBe(closed);
+  });
+
+  test('closing a session drops its SFTP connections, and ends its FTP connections as a release does', async () => {
+    const session = new ConnectionSession();
+    const service = createService({ protocol: 'ftp' }, portsOf(session));
+    const released = createService({ protocol: 'ftp', port: 2121 }, portsOf(session));
+    for (const owner of [service, released]) {
+      const { promise } = start(owner);
+      await flush();
+      clients[clients.length - 1].emit('ready');
+      await promise;
+    }
+    const ftp = await service.getRemoteFileSystem(service.getConfig());
+    await open(createService({}, portsOf(session)));
+    released.dispose();
+    session.close();
+
+    // The FTP library waits for the commands in progress.
+    expect(clients.map(client => [client.isEnded, client.isDropped])).toEqual([
+      [true, false],
+      [true, false],
+      [false, true],
+    ]);
+    expect(ftp.getClient().isClosed).toBe(true);
+    expect(ftp.getClient().isDropped).toBe(false);
+  });
+
+  const hop = { host: 'target', username: 'user', localPrivateKeyPath: '/keys/target' };
+  // The client of a hop is created after the one of the target.
+  const BASTION = 1;
+
+  test.each([
+    ['before it is ready', {}, async () => undefined],
+    ['during the password prompt', { password: undefined }, async () => expect(prompts).toHaveLength(1)],
+    [
+      'during the passphrase prompt',
+      { password: undefined, localPrivateKeyPath: '/keys/a' },
+      async () => expect(prompts).toHaveLength(1),
+    ],
+    [
+      'while the SFTP channel opens',
+      {},
+      async () => {
+        clients[0].emit('ready');
+        await flush();
+      },
+    ],
+    ['while the hop opens', { hop }, async () => undefined],
+    ['while the tunnel opens', { hop }, () => clients[BASTION].open()],
+    ['FTP, before it is ready', { protocol: 'ftp' }, async () => undefined],
+  ])('closing a session closes a connection %s', async (name, config, reach) => {
+    const session = new ConnectionSession();
+    const { state } = start(createService(config, portsOf(session)));
+    await flush();
+    await reach();
+    session.close();
+
+    expect(await state()).toBe(closed);
+    expect(clients.length > 0 && clients.every(client => client.isEnded || client.isDropped)).toBe(true);
+    // Late events of the closed connection.
+    const count = clients.length;
+    prompts.forEach(prompt => prompt.answer('secret'));
+    clients.forEach(client => client.emit('ready'));
+    clients.forEach(client => client.emit('close'));
+    await flush();
+    expect(await state()).toBe(closed);
+    expect(clients).toHaveLength(count);
+  });
+
+  test.each([
+    ['SFTP', {}],
+    ['local', { protocol: 'local' }],
+  ])('a closed session opens no %s connection', async (name, config) => {
+    const session = new ConnectionSession();
+    session.close();
+    const { state } = start(createService(config, portsOf(session)));
+
+    expect(await state()).toBe('failed: The session is closed');
+    expect(clients).toHaveLength(0);
+  });
+
+  test('a connection asked for while the session closes is not opened', async () => {
+    const ports = portsOf(new ConnectionSession());
+    const fs = await open(createService({}, ports));
+    await open(createService({ port: 2222 }, ports));
+    let attempt;
+    fs.getClient().onEnd(() => {
+      attempt = start(createService({}, ports));
+    });
+    ports.session.close();
+
+    expect(await attempt.state()).toBe('failed: The session is closed');
+    expect(clients).toHaveLength(2);
+    expect(clients.map(client => client.isDropped)).toEqual([true, true]);
+  });
+
+  test('closing again or releasing after the close changes nothing', async () => {
+    const session = new ConnectionSession();
+    const service = createService({}, portsOf(session));
+    await open(service);
+    session.close();
+    session.close();
+    service.dispose();
+
+    expect(clients[0].destroy).toHaveBeenCalledTimes(1);
+    expect(clients[0].end).not.toHaveBeenCalled();
+  });
+
+  test('a connection that its owners released ends normally, and the close does not drop it', async () => {
+    const session = new ConnectionSession();
+    const service = createService({}, portsOf(session));
+    await open(service);
+    service.dispose();
+    session.close();
+
+    expect(clients[0].end).toHaveBeenCalledTimes(1);
+    expect(clients[0].destroy).not.toHaveBeenCalled();
+  });
+
+  test('a failure is seen by every owner in the session, then a new request can succeed', async () => {
+    const session = new ConnectionSession();
+    const a = createService({}, portsOf(session));
+    const b = createService({}, portsOf(session));
+    const attempts = [start(a), start(b)];
+    await flush();
+    clients[0].emit('error', new Error('refused'));
+    clients[0].emit('close');
+
+    expect(await Promise.all(attempts.map(({ state }) => state()))).toEqual([failed, failed]);
+    expect(clientOf(await open(a))).toBe(1);
+  });
+
+  test('a service released while the connection opens keeps it for the other owners', async () => {
+    const session = new ConnectionSession();
+    const a = createService({}, portsOf(session));
+    const b = createService({}, portsOf(session));
+    const first = start(a);
+    const second = start(b);
+    await flush();
+    a.dispose();
+
+    expect(await first.state()).toEqual(failed);
+    await clients[0].open();
+    expect(await second.state()).toBe('open');
+    expect(clients).toHaveLength(1);
+  });
+});
+
+describe('connections of the extension', () => {
+  test('every service of the extension uses the same session', () => {
+    expect(createCorePorts().session === createCorePorts().session).toBe(true);
+  });
+
+  test('its services share one connection per profile, as before', async () => {
+    // The user name makes the profiles specific to the test.
+    const config = {
+      username: server,
+      profiles: { dev: { host: 'dev.example.com' }, prod: { host: 'prod.example.com' } },
+    };
+    // Each service gets its own ports.
+    const a = createService(config, createCorePorts());
+    const b = createService(config, createCorePorts());
+    const fs = await open(a, 'dev');
+    expect((await start(b, 'dev').promise) === fs).toBe(true);
+    expect(clients).toHaveLength(1);
+    await open(b, 'prod');
+    expect(clients).toHaveLength(2);
+    a.dispose();
+    b.dispose();
+    expect(clients.map(client => client.isEnded)).toEqual([true, true]);
+
+    const reloaded = createService(config, createCorePorts());
+    expect(clientOf(await open(reloaded, 'dev'))).toBe(2);
   });
 });

@@ -230,3 +230,102 @@ describe('SSHClient limit of open files with hops', () => {
     expect(await limitsOf(createOption({}))).toEqual({ hopa: 400, hopb: 400, target: 400 });
   });
 });
+
+describe('SSHClient end of a connection with hops', () => {
+  let clients;
+
+  beforeEach(() => {
+    clients = [];
+    jest.spyOn(SSHClient.prototype, '_initClient').mockImplementation(() => {
+      const client = new EventEmitter();
+      client.connect = jest.fn(() => process.nextTick(() => client.emit('ready')));
+      client.end = jest.fn();
+      client.destroy = jest.fn();
+      client.forwardOut = jest.fn((srcHost, srcPort, dstHost, dstPort, cb) =>
+        cb(null, new EventEmitter())
+      );
+      client.sftp = jest.fn(cb =>
+        cb(
+          null,
+          Object.assign(new EventEmitter(), {
+            readdir: jest.fn(),
+            createReadStream: jest.fn(),
+          })
+        )
+      );
+      clients.push(client);
+      return client;
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  async function connect() {
+    const option = {
+      host: 'hopa',
+      port: 22,
+      username: 'user',
+      password: 'p',
+      hop: [{ host: 'target', port: 22, username: 'user', password: 'p' }],
+    };
+    const client = new SSHClient(option);
+    await client.connect(option, { askForPasswd: jest.fn().mockResolvedValue(undefined), logger });
+    return client;
+  }
+
+  const calls = method => clients.map(client => client[method].mock.calls.length);
+
+  test('ends each connection, or destroys them when forced', async () => {
+    const ended = await connect();
+    ended.end();
+    expect(calls('end')).toEqual([1, 1]);
+    expect(calls('destroy')).toEqual([0, 0]);
+    // The connection to the target (created first) before the hop.
+    expect(clients[0].end.mock.invocationCallOrder[0]).toBeLessThan(
+      clients[1].end.mock.invocationCallOrder[0]
+    );
+
+    clients = [];
+    const dropped = await connect();
+    dropped.end(undefined, true);
+    expect(calls('end')).toEqual([0, 0]);
+    expect(calls('destroy')).toEqual([1, 1]);
+    expect(dropped.isDropped).toBe(true);
+  });
+
+  test('fails the SFTP requests sent after a forced end, also by the streams already open', async () => {
+    const client = await connect();
+    // A stream keeps the channel itself.
+    const sftp = client.getFsClient();
+    const { readdir, createReadStream } = sftp;
+    client.end(undefined, true);
+
+    expect(client.getFsClient()).toBe(sftp);
+    const callback = jest.fn();
+    sftp.readdir('/', callback);
+    // On the next tick, as an answer would be.
+    expect(callback).not.toHaveBeenCalled();
+    await new Promise(resolve => process.nextTick(resolve));
+    expect(callback).toHaveBeenCalledWith(new Error('The connection was closed'));
+    // A stream takes no callback.
+    expect(() => sftp.createReadStream('/file')).toThrow('The connection was closed');
+    expect(readdir).not.toHaveBeenCalled();
+    expect(createReadStream).not.toHaveBeenCalled();
+    // The events of the channel stay.
+    const listener = jest.fn();
+    sftp.on('close', listener);
+    sftp.emit('close');
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps the requests of the SFTP channel after an end that is not forced', async () => {
+    const client = await connect();
+    const sftp = client.getFsClient();
+    const { readdir } = sftp;
+    client.end();
+    expect(client.getFsClient()).toBe(sftp);
+    expect(sftp.readdir).toBe(readdir);
+  });
+});

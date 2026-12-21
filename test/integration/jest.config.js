@@ -10,8 +10,8 @@ module.exports = {
   globalSetup: '<rootDir>/test/integration/globalSetup.js',
   globalTeardown: '<rootDir>/test/integration/globalTeardown.js',
   testTimeout: 120000,
-  // The FTP client keeps its connection timer for `connectTimeout` after it
-  // connects.
+  // Some waits of the tests (`within` in openHandleLimit.integration.ts) keep
+  // their timer for up to 10 seconds after the run.
   openHandlesTimeout: 10000,
   verbose: true,
 };

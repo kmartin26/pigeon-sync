@@ -42,7 +42,6 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { FileService } from '../../src/core';
-import { releaseRemoteFs } from '../../src/core/remoteFs';
 import { createCorePorts } from '../../src/modules/corePorts';
 import { renameRemote } from '../../src/fileHandlers/rename';
 
@@ -117,7 +116,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
 
   afterEach(() => {
     service.dispose();
-    releaseRemoteFs(service);
+    createCorePorts().session.release(service);
   });
 
   test('renames a file', async () => {

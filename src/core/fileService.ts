@@ -2,7 +2,6 @@ import { EventEmitter } from 'events';
 import EndEvent, { OnEnd } from './endEvent';
 import { FileSystem } from './fs';
 import Scheduler from './scheduler';
-import { createRemoteIfNoneExist, releaseRemoteFs } from './remoteFs';
 import TransferTask from './transferTask';
 import localFs from './localFs';
 import { DocumentHost, Logger, ServicePorts } from './ports';
@@ -311,7 +310,7 @@ export default class FileService {
   async getRemoteFileSystem(config: ServiceConfig): Promise<FileSystem> {
     // Nothing would release this connection.
     this.assertActive();
-    const remoteFs = await createRemoteIfNoneExist(getHostInfo(config), this, this._ports);
+    const remoteFs = await this._ports.session.connect(getHostInfo(config), this, this._ports);
     // Another service can keep the connection open.
     this.assertActive();
     return remoteFs;
@@ -384,6 +383,6 @@ export default class FileService {
 
   // Whatever the active profile is.
   private _disposeFileSystem() {
-    releaseRemoteFs(this);
+    this._ports.session.release(this);
   }
 }

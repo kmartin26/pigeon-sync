@@ -1,6 +1,6 @@
 import FileSystem, { FileEntry, FileOption } from './fileSystem';
 import { assertRenameAllowed } from './renameCheck';
-import { OnEnd } from '../endEvent';
+import { EndListener, OnEnd } from '../endEvent';
 import { RemoteClient, ConnectOption, RemoteClientConfig } from '../remote-client';
 
 interface RFSOptionDefaults {
@@ -66,8 +66,8 @@ export default abstract class RemoteFileSystem extends FileSystem {
     this.client.onDisconnected(cb);
   }
 
-  end() {
-    this.client.end();
+  end(force: boolean = false) {
+    this.client.end(undefined, force);
   }
 
   get isClosed(): boolean {
@@ -85,6 +85,18 @@ export default abstract class RemoteFileSystem extends FileSystem {
   // or its connection is closed. Nothing is checked outside a guarded view.
   protected assertCanContinue(): void {
     return;
+  }
+
+  // Calls the listener when the connection is dropped (a forced end), at once
+  // if it already is: nothing of the connection answers then. Returns a
+  // function that removes it.
+  protected onDropped(listener: EndListener): () => void {
+    const client = this.getClient();
+    return client.onEnd(error => {
+      if (client.isDropped) {
+        listener(error);
+      }
+    });
   }
 
   // Refuse also the changes that would not be answered.

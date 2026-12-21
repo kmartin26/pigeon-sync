@@ -46,7 +46,6 @@ import * as os from 'os';
 import * as path from 'path';
 import { Readable } from 'stream';
 import { FileService } from '../../src/core';
-import { releaseRemoteFs } from '../../src/core/remoteFs';
 import { createCorePorts } from '../../src/modules/corePorts';
 import upath from '../../src/core/upath';
 import { ERROR_MSG_STREAM_INTERRUPT } from '../../src/core/fs/fileSystem';
@@ -164,7 +163,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
   afterEach(() => {
     services.splice(0).forEach(created => {
       created.dispose();
-      releaseRemoteFs(created);
+      createCorePorts().session.release(created);
     });
   });
 
@@ -235,7 +234,7 @@ describe.each(Object.keys(SERVERS))('%s server', (name: string) => {
         const entries = await remoteFs.list(server.config.remotePath);
         expect(entries.map(entry => entry.name)).toContain('listed.txt');
         fresh.dispose();
-        releaseRemoteFs(fresh);
+        createCorePorts().session.release(fresh);
       }
       expect(logs.filter(line => line.startsWith('> USER'))).toHaveLength(count);
     }

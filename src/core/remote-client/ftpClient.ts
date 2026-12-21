@@ -137,6 +137,15 @@ Client.prototype.setLastMod = function(path: string, date: Date, cb) {
 export default class FTPClient extends RemoteClient {
   private connected: boolean = false;
 
+  // The library cannot abort its commands: a forced end ends the connection
+  // as usual. The library still sends the commands of its queue; with an empty
+  // queue, it closes the connection at once, and the command in progress gets
+  // no answer.
+  protected readonly canDrop = false;
+
+  // Ends a client that does not connect in time.
+  private _connectTimer: ReturnType<typeof setTimeout> | undefined;
+
   _initClient() {
     return new Client();
   }
@@ -152,7 +161,7 @@ export default class FTPClient extends RemoteClient {
 
     const { username, connectTimeout = 3 * 1000, ...option } = connectOption;
     return new Promise<void>((resolve, reject) => {
-      setTimeout(() => { // DevSkim: ignore DS172411
+      this._connectTimer = setTimeout(() => { // DevSkim: ignore DS172411
         if (!this.connected) {
           this.end(new Error('Timeout while connecting to server'));
         }
@@ -187,6 +196,8 @@ export default class FTPClient extends RemoteClient {
   }
 
   _endClient() {
+    // A closed client keeps no timer.
+    clearTimeout(this._connectTimer);
     this._client.end();
   }
 

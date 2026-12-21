@@ -1,4 +1,5 @@
 import { Client, utils as sshUtils } from 'ssh2';
+import { EventEmitter } from 'events';
 import upath from '../upath';
 import RemoteClient, { ErrorCode, ConnectOption, Config } from './remoteClient';
 import localFs from '../localFs';
@@ -64,6 +65,42 @@ function hostVerifierOf(verifier: HostKeyVerifier, endpoint: HostKeyEndpoint) {
     }
   };
   return { hostVerifier, state };
+}
+
+// The methods of an ssh2 channel that its own code calls.
+const CHANNEL_METHODS = new Set(['constructor', 'push', 'end', 'destroy']);
+
+// ssh2 drops without an answer the requests sent on a closed channel, also by
+// the streams that are already open. After a forced end, each request of the
+// channel fails on the next tick instead, or throws when it takes no callback
+// (a new stream).
+function refuseRequests(sftp: any) {
+  const refuse = (...args: any[]) => {
+    const error = new Error('The connection was closed');
+    const callback = args[args.length - 1];
+    if (typeof callback !== 'function') {
+      throw error;
+    }
+    process.nextTick(callback, error);
+  };
+  for (
+    let owner = sftp;
+    owner && owner !== EventEmitter.prototype && owner !== Object.prototype;
+    owner = Object.getPrototypeOf(owner)
+  ) {
+    Object.getOwnPropertyNames(owner).forEach(name => {
+      const descriptor = Object.getOwnPropertyDescriptor(owner, name);
+      if (
+        descriptor &&
+        typeof descriptor.value === 'function' &&
+        !name.startsWith('_') &&
+        !CHANNEL_METHODS.has(name) &&
+        !(name in EventEmitter.prototype)
+      ) {
+        sftp[name] = refuse;
+      }
+    });
+  }
 }
 
 export default class SSHClient extends RemoteClient {
@@ -461,12 +498,21 @@ export default class SSHClient extends RemoteClient {
     });
   }
 
-  _endClient() {
-    this._client.end();
+  // A forced end destroys the socket, also while it connects: ssh2 then fails
+  // the requests in progress and clears its timers.
+  _endClient(force: boolean) {
+    if (force) {
+      if (this.sftp) {
+        refuseRequests(this.sftp);
+      }
+      this._client.destroy();
+    } else {
+      this._client.end();
+    }
 
     if (this.hoppingClients) {
       // last connect first end
-      this.hoppingClients.reverse().forEach(client => client.end());
+      this.hoppingClients.reverse().forEach(client => client.end(undefined, force));
     }
   }
 

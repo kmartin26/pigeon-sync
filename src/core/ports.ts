@@ -1,3 +1,5 @@
+import type { ConnectionSession } from './session';
+
 // The services that the core receives from the program that uses it. The core
 // never creates them: the VS Code extension gives its own in
 // src/modules/corePorts.ts.
@@ -130,4 +132,6 @@ export interface ServicePorts extends ConfigPorts {
   hostKeys?: HostKeyPolicy;
   // Saved before their upload, and kept by a sync when they have changes.
   documents: DocumentHost;
+  // The connections that the file service opens and releases.
+  session: ConnectionSession;
 }

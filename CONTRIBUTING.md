@@ -57,7 +57,7 @@ the Node.js runtime bundled with the minimum supported VS Code version;
 | Extension lifecycle and command discovery | `src/extension.ts`, `src/initCommands.ts` |
 | Command handlers and public IDs | `src/commands/`, `src/constants.ts` |
 | Configuration loading, validation, and resolution | `src/core/config/`, `src/modules/config.ts`, `schema/` |
-| Protocol clients, filesystems, and scheduling | `src/core/` |
+| Protocol clients, connection sessions, filesystems, and scheduling | `src/core/` |
 | Transfer and synchronization behavior | `src/fileHandlers/`, `src/core/sync/` |
 | Remote Explorer and editor integration | `src/modules/remoteExplorer/`, `src/host.ts`, `src/ui/` |
 | Command line interface | `src/cli/`, `cli/`, `webpack.cli.config.js` |
