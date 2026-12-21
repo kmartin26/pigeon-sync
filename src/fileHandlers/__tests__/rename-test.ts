@@ -46,11 +46,6 @@ jest.mock('../shared', () => ({
   refreshRemoteExplorer: jest.fn(),
 }));
 
-jest.mock('../../core/remoteFs', () => ({
-  createRemoteIfNoneExist: jest.fn(),
-  releaseRemoteFs: jest.fn(),
-}));
-
 import { Readable } from 'stream';
 import { vol } from 'memfs';
 import * as path from 'path';
@@ -58,11 +53,14 @@ import { FileService } from '../../core';
 import { createCorePorts } from '../../modules/corePorts';
 import { FTPFileSystem, SFTPFileSystem, FileType } from '../../core/fs';
 import { assertRenameAllowed, RenameCheck } from '../../core/fs/renameCheck';
-import { createRemoteIfNoneExist } from '../../core/remoteFs';
 import localFs from '../../core/localFs';
 import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
 import { renameRemote } from '../rename';
+
+// The connections of the services: the file system of each test.
+const session = { connect: jest.fn(), release: jest.fn(), close: jest.fn() };
+const servicePorts = () => ({ ...createCorePorts(), session } as any);
 
 const FtpLibrary = require('ftp');
 const FtpParser = require('ftp/lib/parser');
@@ -74,9 +72,9 @@ let service: FileService;
 let remoteFs: any;
 
 beforeEach(() => {
-  service = new FileService('/local', '/local', {} as any, createCorePorts());
+  service = new FileService('/local', '/local', {} as any, servicePorts());
   remoteFs = new RemoteFs(path, { clientOption: {} as any, remoteTimeOffsetInHours: 0 });
-  (createRemoteIfNoneExist as jest.Mock).mockImplementation(async () => remoteFs);
+  session.connect.mockImplementation(async () => remoteFs);
   vol.fromJSON(
     {
       '/local/dir/new': 'renamed locally',
@@ -782,7 +780,7 @@ describe('FTP: rename', () => {
     });
 
     test('the operations of another service go on', async () => {
-      const other = new FileService('/other', '/other', {} as any, createCorePorts());
+      const other = new FileService('/other', '/other', {} as any, servicePorts());
       const state = start();
       await settle();
       await client.replyUntil('LIST /remote/dir');

@@ -49,22 +49,20 @@ jest.mock('../shared', () => ({
   refreshRemoteExplorer: jest.fn(),
 }));
 
-jest.mock('../../core/remoteFs', () => ({
-  createRemoteIfNoneExist: jest.fn(),
-  releaseRemoteFs: jest.fn(),
-}));
-
 import * as fs from 'fs';
 import { vol } from 'memfs';
 import * as path from 'path';
 import { FileService } from '../../core';
 import { createCorePorts } from '../../modules/corePorts';
-import { createRemoteIfNoneExist } from '../../core/remoteFs';
 import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
 import { diffFiles } from '../../host';
 import { upload, uploadFile, download, downloadFile, sync2Remote, sync2Local } from '../transfer';
 import { diff } from '../diff';
+
+// The connections of the services: the file system of each test.
+const session = { connect: jest.fn(), release: jest.fn(), close: jest.fn() };
+const servicePorts = () => ({ ...createCorePorts(), session } as any);
 
 const CONFIG_FILE = '.vscode/sftp.json';
 const REFUSED = 'a config file can contain credentials';
@@ -82,13 +80,13 @@ function createService(config = {}) {
     remoteTimeOffsetInHours: 0,
     concurrency: 1,
     ...config,
-  } as any, createCorePorts());
+  } as any, servicePorts());
 }
 
 beforeEach(() => {
   service = createService();
   const remoteFs = new RemoteFs(path, { clientOption: {} as any, remoteTimeOffsetInHours: 0 });
-  (createRemoteIfNoneExist as jest.Mock).mockImplementation(async () => remoteFs);
+  session.connect.mockImplementation(async () => remoteFs);
   vol.fromJSON(
     {
       '/local/.vscode/sftp.json': 'local config',

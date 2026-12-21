@@ -23,6 +23,7 @@ const REQUIRED = [
   'src/core/config/resolve.ts',
   'src/core/config/identity.ts',
   'src/core/remoteFs.ts',
+  'src/core/session.ts',
   'src/core/transferTask.ts',
   'src/core/fileName.ts',
   'src/core/localFs.ts',

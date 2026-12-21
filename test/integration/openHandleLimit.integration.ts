@@ -46,7 +46,6 @@ import { Readable } from 'stream';
 import { FileService } from '../../src/core';
 import { InactiveServiceError } from '../../src/core/fileService';
 import { TransferIncompleteError } from '../../src/helper';
-import { releaseRemoteFs } from '../../src/core/remoteFs';
 import { createCorePorts } from '../../src/modules/corePorts';
 import localFs from '../../src/core/localFs';
 import upath from '../../src/core/upath';
@@ -259,7 +258,7 @@ beforeEach(() => {
 afterEach(() => {
   services.splice(0).forEach(created => {
     created.dispose();
-    releaseRemoteFs(created);
+    createCorePorts().session.release(created);
   });
   Object.assign(SFTP.prototype, originals);
   jest.restoreAllMocks();

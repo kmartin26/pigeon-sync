@@ -1,4 +1,7 @@
-import { Client, utils as sshUtils } from 'ssh2';
+import { Client, createAgent, OpenSSHAgent, utils as sshUtils } from 'ssh2';
+import { promises as dns } from 'dns';
+import { EventEmitter } from 'events';
+import { Socket } from 'net';
 import upath from '../upath';
 import RemoteClient, { ErrorCode, ConnectOption, Config } from './remoteClient';
 import localFs from '../localFs';
@@ -66,9 +69,69 @@ function hostVerifierOf(verifier: HostKeyVerifier, endpoint: HostKeyEndpoint) {
   return { hostVerifier, state };
 }
 
+// A stream to an OpenSSH agent, as `OpenSSHAgent.getStream` of ssh2 (1.17)
+// opens it, except that `keep` gets the socket as soon as it is created: ssh2
+// gives it only once it is connected.
+function openSshAgentStream(socketPath: string, keep: (socket: Socket) => void, cb) {
+  let called = false;
+  const done = (error, socket?: Socket) => {
+    if (!called) {
+      called = true;
+      cb(error, socket);
+    }
+  };
+  const socket = new Socket();
+  keep(socket);
+  const fail = () => {
+    socket.destroy();
+    done(new Error('Failed to connect to agent'));
+  };
+  socket.on('connect', () => done(null, socket));
+  socket.on('close', fail).on('end', fail).on('error', fail);
+  socket.connect(socketPath);
+}
+
+// The methods of an ssh2 channel that its own code calls.
+const CHANNEL_METHODS = new Set(['constructor', 'push', 'end', 'destroy']);
+
+// ssh2 drops without an answer the requests sent on a closed channel, also by
+// the streams that are already open. After a forced end, each request of the
+// channel fails on the next tick instead, or throws when it takes no callback
+// (a new stream).
+function refuseRequests(sftp: any) {
+  const refuse = (...args: any[]) => {
+    const error = new Error('The connection was closed');
+    const callback = args[args.length - 1];
+    if (typeof callback !== 'function') {
+      throw error;
+    }
+    process.nextTick(callback, error);
+  };
+  for (
+    let owner = sftp;
+    owner && owner !== EventEmitter.prototype && owner !== Object.prototype;
+    owner = Object.getPrototypeOf(owner)
+  ) {
+    Object.getOwnPropertyNames(owner).forEach(name => {
+      const descriptor = Object.getOwnPropertyDescriptor(owner, name);
+      if (
+        descriptor &&
+        typeof descriptor.value === 'function' &&
+        !name.startsWith('_') &&
+        !CHANNEL_METHODS.has(name) &&
+        !(name in EventEmitter.prototype)
+      ) {
+        sftp[name] = refuse;
+      }
+    });
+  }
+}
+
 export default class SSHClient extends RemoteClient {
   private sftp: any;
   private hoppingClients: SSHClient[];
+  // The open streams to the SSH agent.
+  private readonly agentStreams: Set<any> = new Set();
 
   _initClient() {
     return new Client();
@@ -349,6 +412,35 @@ export default class SSHClient extends RemoteClient {
       verifiedOption = { ...rest, hostVerifier: verification.hostVerifier };
     }
 
+    // ssh2 opens a stream to the agent for each of its requests, and waits for
+    // the answer without a timeout: keep them, so that the end of the client
+    // destroys them.
+    if (typeof option.agent === 'string' && option.agent.length > 0) {
+      verifiedOption = { ...verifiedOption, agent: this._trackedAgent(createAgent(option.agent)) };
+    }
+
+    // With one address family forced, ssh2 looks the host up before it
+    // connects, and connects once the answer comes, even after a forced end.
+    // Look it up here instead, where the end is checked. The host key is
+    // verified for the configured name all the same.
+    const opt = option as any;
+    if (!opt.sock && [opt.forceIPv4, opt.forceIPv6].filter(Boolean).length === 1) {
+      const family = opt.forceIPv4 ? 4 : 6;
+      const host = opt.hostname || opt.host || 'localhost'; // DevSkim: ignore DS162092
+      let address: string;
+      try {
+        ({ address } = await dns.lookup(host, family));
+      } catch (err) {
+        const error = new Error(
+          `[${option.host}]: Error while looking up IPv${family} address for '${host}': ${err}`
+        );
+        this.end(error);
+        throw error;
+      }
+      this._throwIfEnded();
+      verifiedOption = { ...verifiedOption, host: address, hostname: address, forceIPv4: false, forceIPv6: false };
+    }
+
     return new Promise<void>((resolve, reject) => {
       if (interactiveAuth) {
         // Predefined answers, if any. Each one is sent once, in the order of the
@@ -406,11 +498,11 @@ export default class SSHClient extends RemoteClient {
             refusal !== undefined
               ? new CustomError(ErrorCode.HOST_KEY_REFUSED, refusal)
               : new Error(`[${option.host}]: ${err.message}`);
-          this.end(error);
+          this._endFromLibrary(error);
           reject(error);
         })
-        .on('close', () => this.end())
-        .on('end', () => this.end())
+        .on('close', () => this._endFromLibrary())
+        .on('end', () => this._endFromLibrary())
         .connect({
           keepaliveInterval: 1000 * 30, // 30 secs, original
           // keepaliveInterval: 1000 * 600, // 10 mins
@@ -426,6 +518,11 @@ export default class SSHClient extends RemoteClient {
           ...verifiedOption,
           tryKeyboard: !!interactiveAuth,
         });
+      // A listener called while ssh2 starts the connection, such as its debug
+      // logger, can drop it: ssh2 then connects the destroyed socket again.
+      if (this.isDropped) {
+        client.destroy();
+      }
     });
   }
 
@@ -439,6 +536,41 @@ export default class SSHClient extends RemoteClient {
         resolve(sftp);
       });
     });
+  }
+
+  // The agent of ssh2, whose streams are kept while they are open: from their
+  // creation for an OpenSSH agent, from their connection for the other ones.
+  // Once the client is ended, the agent is not asked any more, and a stream
+  // that comes is destroyed at once.
+  private _trackedAgent(agent: any) {
+    const keep = stream => {
+      if (!this.agentStreams.has(stream)) {
+        this.agentStreams.add(stream);
+        stream.once('close', () => this.agentStreams.delete(stream));
+      }
+    };
+    const getStream =
+      Object.getPrototypeOf(agent) === OpenSSHAgent.prototype
+        ? cb => openSshAgentStream(agent.socketPath, keep, cb)
+        : agent.getStream.bind(agent);
+    agent.getStream = cb => {
+      if (this._isEnded) {
+        process.nextTick(cb, new Error('The connection was closed'));
+        return;
+      }
+      getStream((error, stream) => {
+        if (stream && this._isEnded) {
+          stream.destroy();
+          cb(new Error('The connection was closed'));
+          return;
+        }
+        if (stream) {
+          keep(stream);
+        }
+        cb(error, stream);
+      });
+    };
+    return agent;
   }
 
   private _makeHopping(sshClient: SSHClient, dstHost, dstPort, logger: Logger): Promise<any> {
@@ -461,12 +593,24 @@ export default class SSHClient extends RemoteClient {
     });
   }
 
-  _endClient() {
-    this._client.end();
+  // A forced end destroys the socket, also while it connects: ssh2 then fails
+  // the requests in progress and clears its timers. Any end destroys the
+  // streams to the agent, which ssh2 waits for without a timeout.
+  _endClient(force: boolean) {
+    if (force) {
+      if (this.sftp) {
+        refuseRequests(this.sftp);
+      }
+      this._client.destroy();
+    } else {
+      this._client.end();
+    }
+    this.agentStreams.forEach(stream => stream.destroy());
+    this.agentStreams.clear();
 
     if (this.hoppingClients) {
       // last connect first end
-      this.hoppingClients.reverse().forEach(client => client.end());
+      this.hoppingClients.reverse().forEach(client => client.end(undefined, force));
     }
   }
 

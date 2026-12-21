@@ -45,6 +45,9 @@ export default abstract class RemoteClient {
   protected _client: any;
   protected _option: ConnectOption;
   protected _isEnded: boolean = false;
+  private _isDropped: boolean = false;
+  // Whether a forced end can drop the connection without waiting for it.
+  protected readonly canDrop: boolean = true;
   private _rejectConnect: ((error: Error) => void) | undefined;
   private readonly _ending: EndEvent = new EndEvent();
 
@@ -57,8 +60,9 @@ export default abstract class RemoteClient {
   protected abstract _doConnect(connectOption: ConnectOption, config: Config): Promise<void>;
   protected abstract _hasProvideAuth(connectOption: ConnectOption): boolean;
   protected abstract _initClient(): any;
-  // Release the resources, called once.
-  protected abstract _endClient(): void;
+  // Release the resources, called once. A forced end (`isDropped`) also drops
+  // the commands that are in progress.
+  protected abstract _endClient(force: boolean): void;
 
   // Fail as soon as the client is ended, even when the current step of the
   // connection (a prompt, for example) never completes.
@@ -79,18 +83,34 @@ export default abstract class RemoteClient {
     return this._isEnded;
   }
 
-  // A client that is ended cannot be connected again.
-  end(error: Error = new Error('The connection was closed')): void {
+  // Ended by a forced end: nothing of the connection is waited for.
+  get isDropped(): boolean {
+    return this._isDropped;
+  }
+
+  // A client that is ended cannot be connected again. A forced end destroys
+  // its sockets, without waiting for the commands in progress or for the
+  // server: for a program that stops. A client that cannot drop its
+  // connection ends it as usual. A listener that throws keeps neither the
+  // other listeners nor the release of the connection from running; its
+  // exception is thrown after them.
+  end(error: Error = new Error('The connection was closed'), force: boolean = false): void {
     if (this._isEnded) {
       return;
     }
 
     this._isEnded = true;
-    this._ending.emit(error);
-    if (this._rejectConnect) {
-      this._rejectConnect(error);
+    // Known by the listeners of the end.
+    this._isDropped = force && this.canDrop;
+    try {
+      this._ending.emit(error);
+    } finally {
+      // A listener that throws does not keep the connection open.
+      if (this._rejectConnect) {
+        this._rejectConnect(error);
+      }
+      this._endClient(this._isDropped);
     }
-    this._endClient();
   }
 
   // To call after each wait and before opening a resource: the client can be
@@ -118,16 +138,40 @@ export default abstract class RemoteClient {
     return this._doConnect({ ...connectOption, password }, config);
   }
 
+  // The callback runs in an event of the library: see `_fromLibrary`.
   onDisconnected(cb) {
     this._client
       .on('end', () => {
-        cb('end');
+        this._fromLibrary(() => cb('end'));
       })
       .on('close', () => {
-        cb('close');
+        this._fromLibrary(() => cb('close'));
       })
       .on('error', err => {
-        cb('error');
+        this._fromLibrary(() => cb('error'));
       });
+  }
+
+  // Ends the client from an event of the library.
+  protected _endFromLibrary(error?: Error) {
+    this._fromLibrary(() => this.end(error));
+  }
+
+  // Runs an action in an event of the library, which goes on after its
+  // listeners: ssh2, for example, fails its requests and cleans its channels
+  // after `close`. An exception of the action, such as the one of a listener of
+  // the end, is thrown once the library returns.
+  protected _fromLibrary(action: () => void) {
+    try {
+      action();
+    } catch (failure) {
+      this._throwLater(failure);
+    }
+  }
+
+  protected _throwLater(failure: unknown) {
+    process.nextTick(() => {
+      throw failure;
+    });
   }
 }

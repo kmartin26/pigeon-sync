@@ -50,13 +50,6 @@ jest.mock('../shared', () => ({
   refreshRemoteExplorer: jest.fn(),
 }));
 
-// The connection stays open after the service is disposed, like one that
-// another service uses.
-jest.mock('../../core/remoteFs', () => ({
-  createRemoteIfNoneExist: jest.fn(),
-  releaseRemoteFs: jest.fn(),
-}));
-
 import { EventEmitter } from 'events';
 import { vol } from 'memfs';
 import * as path from 'path';
@@ -64,7 +57,6 @@ import { FileService, TransferTask, TransferDirection, FileType } from '../../co
 import { createCorePorts } from '../../modules/corePorts';
 import logger from '../../logger';
 import { SFTPFileSystem, FTPFileSystem } from '../../core/fs';
-import { createRemoteIfNoneExist, releaseRemoteFs } from '../../core/remoteFs';
 import { getOpenTextDocuments } from '../../host';
 import FTPClient from '../../core/remote-client/ftpClient';
 import SSHClient from '../../core/remote-client/sshClient';
@@ -73,9 +65,18 @@ import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
 import { uploadFile, uploadFolder, downloadFolder, sync2Remote, sync2Local } from '../transfer';
 import { planSync } from '../../core/sync/syncPlan';
+import { ConnectionSession } from '../../core/session';
 import { removeRemote } from '../remove';
 import { createRemoteFile, createRemoteFolder } from '../create';
 import { renameRemote } from '../rename';
+
+// The connections of the services: the file system of each test. The
+// connection stays open after the service is disposed, like one that another
+// service uses.
+const session = { connect: jest.fn(), release: jest.fn(), close: jest.fn() };
+// For the tests that open a connection with a fake client.
+const realSession = new ConnectionSession();
+const servicePorts = () => ({ ...createCorePorts(), session } as any);
 
 const FtpLibrary = require('ftp');
 const { SFTP } = require('ssh2/lib/protocol/SFTP');
@@ -86,9 +87,9 @@ let service: FileService;
 let remoteFs: any;
 
 beforeEach(() => {
-  service = new FileService('/local', '/local', {} as any, createCorePorts());
+  service = new FileService('/local', '/local', {} as any, servicePorts());
   remoteFs = new RemoteFs(path, { clientOption: {} as any, remoteTimeOffsetInHours: 0 });
-  (createRemoteIfNoneExist as jest.Mock).mockImplementation(async () => remoteFs);
+  session.connect.mockImplementation(async () => remoteFs);
   vol.fromJSON(
     {
       '/local/file': 'local file',
@@ -485,7 +486,7 @@ describe('change in progress', () => {
   });
 
   test('the file system of the other services is not changed', async () => {
-    const other = new FileService('/other', '/other', {} as any, createCorePorts());
+    const other = new FileService('/other', '/other', {} as any, servicePorts());
     service.dispose();
     await removeRemote({ ...createContext('dir/only-remote'), fileService: other });
 
@@ -830,7 +831,6 @@ describe('SFTP: connection closed during the listing of a folder to delete', () 
   const CLOSE = 4;
   const directory = { isDirectory: () => true, isFile: () => false, mode: 0o755, size: 1, mtime: 1, atime: 1 };
   const file = { ...directory, isDirectory: () => false, isFile: () => true };
-  const remote = jest.requireActual('../../core/remoteFs');
   const sizes = () => [remoteFs.getClient()._ending.size, (service as any)._ending.size];
   let client;
   let sftp;
@@ -862,11 +862,11 @@ describe('SFTP: connection closed during the listing of a folder to delete', () 
     client.end = jest.fn();
     client.sftp = cb => cb(null, sftp);
     jest.spyOn(SSHClient.prototype, '_initClient').mockReturnValue(client);
-    (createRemoteIfNoneExist as jest.Mock).mockImplementation(async (...args) => {
-      remoteFs = await remote.createRemoteIfNoneExist(...args);
+    session.connect.mockImplementation(async (...args) => {
+      remoteFs = await realSession.connect(...(args as [any, object, any]));
       return remoteFs;
     });
-    (releaseRemoteFs as jest.Mock).mockImplementation(remote.releaseRemoteFs);
+    session.release.mockImplementation(owner => realSession.release(owner));
 
     const config = { ...DELETE, host: 'ssh.example.com', username: 'user', password: 'p', remoteTimeOffsetInHours: 0 };
     state = follow(sync2Remote(createContext('empty', config)));
@@ -878,9 +878,9 @@ describe('SFTP: connection closed during the listing of a folder to delete', () 
   });
 
   afterEach(() => {
-    // Leave nothing in the cache of connections.
+    // Leave nothing in the session.
     client.emit('close');
-    (releaseRemoteFs as jest.Mock).mockReset();
+    session.release.mockReset();
   });
 
   // Like ssh2, which tells first that the connection is closed.
@@ -956,7 +956,7 @@ describe('SFTP: connection closed during the listing of a folder to delete', () 
     const request: any = Object.values(sftp._requests)[0];
     sftp._requests = {};
     // The failure is handled: the service is not active any more.
-    (releaseRemoteFs as jest.Mock).mockReset();
+    session.release.mockReset();
     service.dispose();
     request.cb(new Error('denied'));
     (Object.values(sftp._requests)[0] as any).cb();
@@ -982,9 +982,7 @@ describe('FTP: connection closed during the deletions of a sync', () => {
     client.ftp.connect = jest.fn(() => client.ftp.emit('ready'));
     client.ftp.end = jest.fn();
     jest.spyOn(FTPClient.prototype, '_initClient').mockReturnValue(client.ftp);
-    (createRemoteIfNoneExist as jest.Mock).mockImplementation(
-      jest.requireActual('../../core/remoteFs').createRemoteIfNoneExist
-    );
+    session.connect.mockImplementation((...args) => realSession.connect(...(args as [any, object, any])));
     const config = {
       ...DELETE,
       protocol: 'ftp',
@@ -1009,7 +1007,7 @@ describe('FTP: connection closed during the deletions of a sync', () => {
   });
 
   afterEach(() => {
-    // Leave nothing in the cache of connections.
+    // Leave nothing in the session.
     client.ftp.emit('close');
   });
 
@@ -1132,7 +1130,7 @@ describe('FTP: a change that is over', () => {
       await client.reply(error);
       expect(state()).toBe(error ? NOT_ACTIVE : 'done');
       expect(sizes()).toEqual([0, 0]);
-      service = new FileService('/local', '/local', {} as any, createCorePorts());
+      service = new FileService('/local', '/local', {} as any, servicePorts());
     }
   });
 
@@ -1244,7 +1242,7 @@ describe('FTP: deletion of a folder', () => {
   });
 
   test('of another service goes on after it is refused', async () => {
-    const other = new FileService('/other', '/other', {} as any, createCorePorts());
+    const other = new FileService('/other', '/other', {} as any, servicePorts());
     await replyUntil('LIST /remote/dir');
     const otherState = follow(removeRemote({ ...createContext('dir'), fileService: other }));
     await settle();

@@ -44,7 +44,6 @@ import * as os from 'os';
 import * as path from 'path';
 import { Readable } from 'stream';
 import { FileService } from '../../src/core';
-import { releaseRemoteFs } from '../../src/core/remoteFs';
 import { createCorePorts } from '../../src/modules/corePorts';
 import upath from '../../src/core/upath';
 import { upload, sync2Remote } from '../../src/fileHandlers/transfer';
@@ -183,7 +182,7 @@ describe('FTP paths with a line break', () => {
 
   afterEach(() => {
     service.dispose();
-    releaseRemoteFs(service);
+    createCorePorts().session.release(service);
     sh(`rm -f '${HOME}/${victim}'`);
   });
 

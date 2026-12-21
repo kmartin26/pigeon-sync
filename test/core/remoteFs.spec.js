@@ -10,11 +10,10 @@ const { default: localFs } = require('../../src/core/localFs');
 const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
 const { default: logger } = require('../../src/logger');
 const { createCorePorts } = require('../../src/modules/corePorts');
-const {
-  createRemoteIfNoneExist,
-  releaseRemoteFs,
-  getConnectionIdentity,
-} = require('../../src/core/remoteFs');
+const { getConnectionIdentity } = require('../../src/core/remoteFs');
+
+// The connections of the extension.
+const { session } = createCorePorts();
 
 // Keys are generated at test time, so no private key is committed.
 const privateKey = utils.generateKeyPairSync('ed25519').private;
@@ -25,7 +24,7 @@ let clients;
 let remoteReads;
 
 beforeEach(() => {
-  // The cache of connections outlives a test: use another host in each one.
+  // The session of the extension outlives a test: use another host in each one.
   bastion = `bastion-${++bastionCount}.example.com`;
   clients = [];
   remoteReads = [];
@@ -284,14 +283,14 @@ describe('closing a connection', () => {
     const prod = createOption('prod.example.com');
     const devOwner = {};
     const prodOwner = {};
-    const devFs = await createRemoteIfNoneExist(dev, devOwner, createCorePorts());
-    const prodFs = await createRemoteIfNoneExist(prod, prodOwner, createCorePorts());
-    releaseRemoteFs(devOwner);
+    const devFs = await session.connect(dev, devOwner, createCorePorts());
+    const prodFs = await session.connect(prod, prodOwner, createCorePorts());
+    session.release(devOwner);
 
-    expect((await createRemoteIfNoneExist(prod, prodOwner, createCorePorts())) === prodFs).toBe(true);
+    expect((await session.connect(prod, prodOwner, createCorePorts())) === prodFs).toBe(true);
     expect(prodFs.getClient()._client.end).not.toHaveBeenCalled();
     expect(devFs.getClient()._client.end).toHaveBeenCalled();
-    expect((await createRemoteIfNoneExist(dev, devOwner, createCorePorts())) === devFs).toBe(false);
+    expect((await session.connect(dev, devOwner, createCorePorts())) === devFs).toBe(false);
   });
 
   test('disposing the service closes its connection', async () => {
@@ -321,13 +320,13 @@ describe('connection identity', () => {
     expect(identity).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  test('cannot be compared with the one of another session', () => {
+  test('cannot be compared with the one of another load of the module', () => {
     const identity = getConnectionIdentity(option);
     jest.resetModules();
     require('../../src/core');
-    const otherSession = require('../../src/core/remoteFs');
+    const otherLoad = require('../../src/core/remoteFs');
 
-    expect(otherSession.getConnectionIdentity(option)).not.toBe(identity);
+    expect(otherLoad.getConnectionIdentity(option)).not.toBe(identity);
   });
 });
 

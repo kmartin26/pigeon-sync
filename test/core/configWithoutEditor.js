@@ -108,11 +108,13 @@ function createPorts(refuse) {
     secretPrompt: () => Promise.resolve(undefined),
     connectionIndicator: { connecting() {}, connected() {} },
     activeProfile: () => null,
+    session: new ConnectionSession(),
   };
 }
 
 const config = require(path.join(ROOT, 'src/core/config'));
 const { default: FileService } = require(path.join(ROOT, 'src/core/fileService'));
+const { ConnectionSession } = require(path.join(ROOT, 'src/core/session'));
 
 function summary(resolved) {
   return {

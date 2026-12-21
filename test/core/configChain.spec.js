@@ -38,7 +38,8 @@ beforeEach(() => {
         host: option.sock ? option.sock.toHost : option.hostname || option.host || 'localhost',
         port: option.sock ? option.sock.toPort : option.port || 22,
         username: typeof option.username === 'string' ? option.username : option.user,
-        agent: option.agent,
+        // The socket of the agent: ssh2 gets the agent created from the path.
+        agent: option.agent && typeof option.agent === 'object' ? option.agent.socketPath : option.agent,
         // The socket forwarded by the preceding connection, if any.
         through: option.sock ? option.sock.from : null,
       });

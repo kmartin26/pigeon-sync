@@ -3,12 +3,21 @@ import logger from '../logger';
 import { getOpenTextDocuments, getUserSetting, promptForPassword } from '../host';
 import { SETTING_KEY_REMOTE } from '../constants';
 import { ServicePorts } from '../core/ports';
+import { ConnectionSession } from '../core/session';
 import { createHostKeyPolicy } from './hostKeyPolicy';
+
+// The connections of the extension: one session for its whole process, created
+// when the first service asks for it. A connection is closed when the last file
+// service that uses it is disposed; the session itself is never closed.
+let extensionSession: ConnectionSession | undefined;
 
 // The services that the extension gives to the core. Each one reads the module
 // that it uses when it is called, as the core did when it imported them: a
 // module that is still loading is not read too early.
 export function createCorePorts(): ServicePorts {
+  if (extensionSession === undefined) {
+    extensionSession = new ConnectionSession();
+  }
   return {
     logger,
     secretPrompt: prompt => promptForPassword(prompt),
@@ -42,5 +51,6 @@ export function createCorePorts(): ServicePorts {
     documents: {
       openDocuments: () => getOpenTextDocuments(),
     },
+    session: extensionSession,
   };
 }
