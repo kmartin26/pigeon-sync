@@ -150,6 +150,9 @@ describe('credentials', () => {
     ['a password of the hop that is not a string', { ...direct, hop: { host: 'h', username: 'u', password: 123 } }, 'CREDENTIALS_INVALID'],
     ['an agent that is not a string', { ...direct, password: undefined, agent: true }, 'CREDENTIALS_INVALID'],
     ['a passphrase that is not a string', { ...direct, privateKeyPath: '/home/u/.ssh/plain', passphrase: 7 }, 'CREDENTIALS_INVALID'],
+    ['an empty agent of the hop', { ...direct, hop: { host: 'h', username: 'u', agent: '' } }, 'CREDENTIALS_INVALID'],
+    ['an empty key path', { ...direct, password: undefined, privateKeyPath: '' }, 'CREDENTIALS_INVALID'],
+    ['an empty local key path of the hop', { ...direct, hop: { host: 'h', username: 'u', localPrivateKeyPath: '' } }, 'CREDENTIALS_INVALID'],
   ])('refuses %s, without any secret in the message', (name, config, code) => {
     const error = failure(config);
     expect(error).toMatchObject({ code, exitCode: 3 });
@@ -404,6 +407,31 @@ describe('pigeon doctor', () => {
     const { exitCode, doc } = await doctor(config);
     expect(exitCode).toBe(3);
     expect(statuses(doc)).toContain('credentials failed AUTH_INTERACTIVE_REQUIRED');
+  });
+
+  test('an agent that is not the one of SSH_AUTH_SOCK, true included: refused with the configuration (2)', async () => {
+    const chain = { ...direct, hop: { host: '10.0.0.5', username: 'u', agent: true } };
+    const { exitCode, doc } = await doctor(chain);
+    expect(exitCode).toBe(2);
+    expect(statuses(doc)).toEqual([
+      'configuration failed ACCESS_REFUSED', 'protocol skipped', 'policy skipped', 'hostKeys skipped',
+      'credentials skipped', 'connection skipped', 'remotePath skipped',
+    ]);
+  });
+
+  test.each([
+    ['an empty agent', { agent: '' }],
+    ['an empty privateKeyPath', { privateKeyPath: '' }],
+    ['an empty localPrivateKeyPath', { localPrivateKeyPath: '' }],
+  ])('a hop that gives %s, which ssh2 would ignore: refused (3) before any connection', async (name, credentials) => {
+    const chain = { ...direct, hop: { host: '10.0.0.5', username: 'u', ...credentials } };
+    await allow(chain);
+    await trust(chain);
+    await execute(['trust', '--json', '--hop', '2', '--fingerprint', fingerprint(hostKey), '--key', hostKey], chain);
+    const { exitCode, doc } = await doctor(chain);
+    expect(exitCode).toBe(3);
+    expect(statuses(doc)).toContain('credentials failed CREDENTIALS_INVALID');
+    expect(statuses(doc)).toContain('connection skipped');
   });
 
   describe('with a fake connection', () => {

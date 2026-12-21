@@ -219,8 +219,9 @@ asked either: the command fails with `AUTH_INTERACTIVE_REQUIRED`, before any
 connection, when a connection gives no password, agent or key path (a
 `privateKey` written in the configuration does not count, as in the
 extension), sets `passphrase: true` or `interactiveAuth`, or names an
-encrypted key without its `passphrase`. A prompt that the server asks during
-the authentication fails the same way.
+encrypted key without its `passphrase`. The command never offers the
+keyboard-interactive method: a server that accepts no other method refuses the
+authentication (`AUTH_FAILED`).
 
 Private keys: `localPrivateKeyPath`, then `privateKeyPath`, as the extension
 chooses them. The command reads them itself, in `~/.ssh` only (see the
@@ -241,8 +242,10 @@ to the opening of the SFTP channel, must end within the sum of the timeouts of
 the connections (`connectTimeout` of each one, or 20000 milliseconds for a hop
 without it) plus the `connectTimeout` of the configuration; the read of the
 remote path within the `connectTimeout` of the configuration
-(`CONNECTION_TIMEOUT` otherwise). Credentials that are not strings are refused
-(`CREDENTIALS_INVALID`).
+(`CONNECTION_TIMEOUT` otherwise). Credentials that are not strings, and an
+empty `agent`, `privateKeyPath` or `localPrivateKeyPath`, are refused
+(`CREDENTIALS_INVALID`). An `agent` other than the one of `SSH_AUTH_SOCK`,
+`true` included, is refused with the configuration (`ACCESS_REFUSED`, exit 2).
 
 Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the command: it closes its
 connections and exits with 130 (`CANCELLED`). The output is written at once.

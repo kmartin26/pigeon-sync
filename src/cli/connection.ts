@@ -122,6 +122,12 @@ export function prepareCredentials(config: any, readPrivateKey: (target: string)
         `Connection ${connection} of the configuration gives "${wrongType}" as another value than a string.`
       );
     }
+    // ssh2 ignores an empty agent or key path too. An empty password is a
+    // password.
+    const empty = ['agent', 'privateKeyPath', 'localPrivateKeyPath'].find(key => entry[key] === '');
+    if (empty !== undefined) {
+      throw networkError('CREDENTIALS_INVALID', `Connection ${connection} of the configuration gives an empty "${empty}".`);
+    }
     if (!givesCredentials(entry)) {
       throw interactiveRequired(connection, 'a password');
     }
