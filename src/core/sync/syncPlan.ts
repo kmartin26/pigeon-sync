@@ -15,6 +15,9 @@ import { DocumentHost } from '../ports';
 import { isTempName } from '../tempFile';
 import { isConfigTransfer, realpath } from '../configFile';
 import { isSafeName, isWindowsName, unsafeNameError } from '../fileName';
+import { normalizeSelection, SelectionError } from './selection';
+
+export { normalizeSelection, SelectionError };
 import { isFileModified } from './compare';
 
 /*
@@ -38,6 +41,9 @@ export interface SyncOption {
   update?: boolean;
   // make newest file to be present in both locations.
   bothDiretions?: boolean;
+  // Report the entries that only the target has, in `extraneous`, without
+  // deleting them. Not with `delete` nor `bothDiretions`.
+  reportExtraneous?: boolean;
 }
 
 export interface SyncEndpoint {
@@ -64,6 +70,9 @@ export interface SyncPlanConfig {
   ends: OnEnd[];
   // A local file with unsaved changes is not replaced by a sync both ways.
   documents: DocumentHost;
+  // Only these paths of the source, relative to its root with `/` separators,
+  // and what they contain: see normalizeSelection. Absent: the whole root.
+  select?: string[];
 }
 
 export interface PlannedFolder {
@@ -91,6 +100,11 @@ export interface PlannedTransfer {
   replaces?: FileStats;
   // An upload of a new folder saves its open document first, as an upload does.
   saveBeforeUpload?: boolean;
+  // The entry of the source as the comparison listed it, and the entry of the
+  // target that the transfer replaces, whatever its side (none for a new
+  // entry). The execution does not read them: it reads `replaces`.
+  sourceEntry: FileStats;
+  targetEntry?: FileStats;
 }
 
 export interface PlannedDeletion {
@@ -103,6 +117,11 @@ export interface PlannedDeletion {
 }
 
 export type KeptReason = 'excluded' | 'ftp-hidden';
+
+// Why a selected path has no place in the plan: it is not in the source, it
+// or a folder above it is excluded, a path above it is not a folder of the
+// source, or it is neither a folder, nor a file, nor a link.
+export type UnmatchedReason = 'missing' | 'excluded' | 'not-folder' | 'unsupported';
 
 export interface SyncPlan {
   config: SyncPlanConfig;
@@ -122,6 +141,23 @@ export interface SyncPlan {
   unsupported: string[];
   // The ignore setting excludes the folder itself: nothing is planned.
   excludedRoot?: boolean;
+  // The selection, normalized; absent when the whole root is planned.
+  selection?: string[];
+  // The selected paths that the plan does not reach, sorted.
+  unmatched: { path: string; reason: UnmatchedReason }[];
+  // With `reportExtraneous`: the entries that only the target has. A folder is
+  // reported once, without its content.
+  extraneous: { fsPath: string; type: FileType }[];
+  // With `reportExtraneous`: the entries of the source that are neither a
+  // folder, nor a file, nor a link, which no sync transfers.
+  skippedSource: { fsPath: string }[];
+  // With `reportExtraneous` and a local source: the identity (device and
+  // inode) of each folder of the source that the comparison listed, below
+  // the root, as its parent listed it.
+  sourceFolders: Map<string, string>;
+  // With `reportExtraneous` and a local source: the real path of the root and
+  // the identity of that folder, the same before and after its listing.
+  sourceRoot?: { realpath: string; id: string };
 }
 
 export class SyncPlanError extends Error {
@@ -132,6 +168,12 @@ export class SyncPlanError extends Error {
         : `Nothing was synced, because of ${problems.length} problems:\n- ${problems.join('\n- ')}`
     );
   }
+}
+
+type Scope = 'inside' | 'ancestor' | 'outside';
+
+function childPath(relDir: string, name: string): string {
+  return relDir === '' ? name : `${relDir}/${name}`;
 }
 
 const isDirectory = (entry: { type: FileType }) => entry.type === FileType.Directory;
@@ -210,8 +252,19 @@ class Planner {
   // By side, which can share a file system in the tests.
   private readonly indexes = { source: new SideIndex(), target: new SideIndex() };
   private stopped = false;
+  private readonly selection?: string[];
+  // The selected paths that the comparison reached, or why it did not.
+  private readonly reached = new Map<string, UnmatchedReason | 'matched'>();
 
   constructor(private readonly config: SyncPlanConfig) {
+    const { option } = config;
+    const reports = config.select !== undefined || !!option.reportExtraneous;
+    if (reports && (option.delete || option.bothDiretions || option.skipCreate || option.ignoreExisting)) {
+      throw new Error('A selection or the report of extraneous entries cannot be planned with delete, bothDiretions, skipCreate or ignoreExisting');
+    }
+    if (config.select !== undefined) {
+      this.selection = normalizeSelection(config.select);
+    }
     this.plan = {
       config,
       createTargetRoot: false,
@@ -220,7 +273,65 @@ class Planner {
       deletions: [],
       kept: [],
       unsupported: [],
+      unmatched: [],
+      extraneous: [],
+      skippedSource: [],
+      sourceFolders: new Map(),
     };
+    if (this.selection) {
+      this.plan.selection = this.selection;
+    }
+  }
+
+  // Where a path of the comparison stands against the selection.
+  private scopeOf(relPath: string): Scope {
+    if (!this.selection) {
+      return 'inside';
+    }
+    let scope: Scope = 'outside';
+    for (const selected of this.selection) {
+      if (relPath === selected || relPath.startsWith(`${selected}/`)) {
+        return 'inside';
+      }
+      if (selected.startsWith(`${relPath}/`)) {
+        scope = 'ancestor';
+      }
+    }
+    return scope;
+  }
+
+  // The selected paths at or under this path did not get a place in the plan.
+  private markUnreached(relPath: string, reason: UnmatchedReason) {
+    (this.selection || []).forEach(selected => {
+      if ((selected === relPath || selected.startsWith(`${relPath}/`)) && !this.reached.has(selected)) {
+        this.reached.set(selected, reason);
+      }
+    });
+  }
+
+  // A source entry within the scope: a selected path is reached by it, and an
+  // entry that no sync transfers is reported.
+  private noteSourceEntry(entry: FileEntry, relPath: string) {
+    const supported = isDirectory(entry) || isFileLike(entry);
+    if (this.selection && this.selection.includes(relPath)) {
+      this.reached.set(relPath, supported ? 'matched' : 'unsupported');
+      return;
+    }
+    if (!supported && this.config.option.reportExtraneous) {
+      this.plan.skippedSource.push({ fsPath: entry.fspath });
+    }
+  }
+
+  private finishSelection() {
+    if (!this.selection) {
+      return;
+    }
+    this.selection.forEach(selected => {
+      const state = this.reached.get(selected);
+      if (state !== 'matched') {
+        this.plan.unmatched.push({ path: selected, reason: state || 'missing' });
+      }
+    });
   }
 
   async run(): Promise<SyncPlan> {
@@ -247,6 +358,8 @@ class Planner {
     // A folder that the ignore setting excludes is not synced at all.
     if (this.isRootIgnored(source, true) || this.isRootIgnored(target, true)) {
       this.plan.excludedRoot = true;
+      (this.selection || []).forEach(selected => this.reached.set(selected, 'excluded'));
+      this.finishSelection();
       return this.plan;
     }
 
@@ -265,11 +378,20 @@ class Planner {
       }
     }
 
+    const rootBefore = await this.sourceRootIdentity();
     const sourceEntries = await this.list(source.fs, source.root);
+    if (rootBefore) {
+      // The root, a link for instance, still leads to the folder it led to.
+      const rootAfter = await this.sourceRootIdentity();
+      if (!rootAfter || rootAfter.realpath !== rootBefore.realpath || rootAfter.id !== rootBefore.id) {
+        throw new SyncPlanError([`${source.root} changed during the comparison: it is not the folder that was listed`]);
+      }
+      this.plan.sourceRoot = rootBefore;
+    }
     if (targetRoot.exists) {
       targetEntries = await this.list(target.fs, target.root);
     }
-    await this.compare(source.root, sourceEntries, target.root, targetEntries);
+    await this.compare(source.root, sourceEntries, target.root, targetEntries, '');
 
     this.problems.push(...this.indexes.source.conflicts(), ...this.indexes.target.conflicts());
     if (this.problems.length) {
@@ -277,6 +399,7 @@ class Planner {
     }
 
     this.plan.folders.sort((a, b) => depth(a.fsPath) - depth(b.fsPath));
+    this.finishSelection();
     return this.plan;
   }
 
@@ -456,7 +579,8 @@ class Planner {
     srcDir: string,
     srcEntries: FileEntry[],
     targetDir: string,
-    targetEntries: FileEntry[]
+    targetEntries: FileEntry[],
+    relDir: string
   ) {
     const { source, target, option, direction } = this.config;
     const reverse = reverseOf(direction);
@@ -486,13 +610,34 @@ class Planner {
     for (const srcEntry of srcEntries) {
       const targetEntry = targetTable.get(srcEntry.name);
       targetTable.delete(srcEntry.name);
+      const relPath = childPath(relDir, srcEntry.name);
+      const scope = this.scopeOf(relPath);
+      if (scope === 'outside') {
+        // Outside the selection: left alone, and still in the indexes.
+        continue;
+      }
       if (excluded.has(srcEntry.name)) {
         if (targetEntry) {
           targetIndex.occupy(targetEntry.fspath, 'excluded');
         }
         srcIndex.occupy(srcEntry.fspath, 'excluded');
+        this.markUnreached(relPath, 'excluded');
         continue;
       }
+      if (scope === 'ancestor') {
+        // Only a folder leads to the selected paths under it.
+        if (!isDirectory(srcEntry)) {
+          this.markUnreached(relPath, 'not-folder');
+        } else if (!targetEntry) {
+          work.push(this.createFolder(srcEntry.fspath, target.fs.pathResolver.join(targetDir, srcEntry.name), direction, relPath, srcEntry.id));
+        } else if (isDirectory(targetEntry)) {
+          work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath, relPath, srcEntry.id));
+        } else {
+          this.fail(`${srcEntry.fspath} and ${targetEntry.fspath} are not both folders`);
+        }
+        continue;
+      }
+      this.noteSourceEntry(srcEntry, relPath);
 
       // files exist on both side
       if (targetEntry) {
@@ -502,7 +647,7 @@ class Planner {
 
         if (isDirectory(srcEntry) || isDirectory(targetEntry)) {
           if (isDirectory(srcEntry) && isDirectory(targetEntry)) {
-            work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath));
+            work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath, relPath, srcEntry.id));
           } else {
             this.fail(
               `${srcEntry.fspath} and ${targetEntry.fspath} are not both folders`
@@ -513,6 +658,9 @@ class Planner {
 
         if (isFileLike(srcEntry) && isFileLike(targetEntry)) {
           work.push(this.compareFiles(srcEntry, targetEntry));
+        } else if (option.reportExtraneous && isFileLike(srcEntry)) {
+          // A plan that reports does not hide a file behind a target of another type.
+          this.fail(`${srcEntry.fspath} and ${targetEntry.fspath} are not both files or both links`);
         }
         continue;
       }
@@ -523,7 +671,7 @@ class Planner {
       }
       const fsPath = target.fs.pathResolver.join(targetDir, srcEntry.name);
       if (isDirectory(srcEntry)) {
-        work.push(this.createFolder(srcEntry.fspath, fsPath, direction));
+        work.push(this.createFolder(srcEntry.fspath, fsPath, direction, relPath, srcEntry.id));
       } else if (isFileLike(srcEntry)) {
         this.addTransfer({
           direction,
@@ -537,6 +685,10 @@ class Planner {
 
     // files exist only on target
     targetTable.forEach(entry => {
+      const scope = this.scopeOf(childPath(relDir, entry.name));
+      if (scope === 'outside') {
+        return;
+      }
       if (excluded.has(entry.name)) {
         if (option.delete && !option.bothDiretions) {
           this.plan.kept.push({ fsPath: entry.fspath, reason: 'excluded' });
@@ -551,7 +703,7 @@ class Planner {
         }
         const fsPath = source.fs.pathResolver.join(srcDir, entry.name);
         if (isDirectory(entry)) {
-          work.push(this.createFolder(entry.fspath, fsPath, reverse));
+          work.push(this.createFolder(entry.fspath, fsPath, reverse, childPath(relDir, entry.name)));
         } else if (isFileLike(entry)) {
           this.addTransfer({
             direction: reverse,
@@ -563,13 +715,46 @@ class Planner {
         }
       } else if (option.delete) {
         work.push(this.planRemoval(entry, targetDir).then(() => undefined));
+      } else if (option.reportExtraneous && scope === 'inside') {
+        this.plan.extraneous.push({ fsPath: entry.fspath, type: entry.type });
       }
     });
 
     await settleAll(work);
   }
 
-  private async compareFolders(srcDir: string, targetDir: string) {
+  // The real path of a local source root and the identity of that folder, for
+  // a plan that reports; null otherwise.
+  private async sourceRootIdentity(): Promise<{ realpath: string; id: string } | null> {
+    const { source, option } = this.config;
+    if (!option.reportExtraneous || source.side !== 'local') {
+      return null;
+    }
+    const real = await this.read(() => realpath(source.root));
+    const stats = await this.read(() => source.fs.lstat(real), source.fs);
+    if (stats.type !== FileType.Directory || !stats.id) {
+      throw new SyncPlanError([`${source.root} is not a folder that can be checked`]);
+    }
+    return { realpath: real, id: stats.id };
+  }
+
+  // A plan that reports, from a local source, checks that each folder it
+  // listed is still the folder that its parent listed, and not a link put in
+  // its place: the listing follows links. Its identity is kept for the
+  // description of the plan, which checks it again before each read.
+  private async checkSourceFolder(end: SyncEndpoint, dir: string, listedId?: string) {
+    if (!this.config.option.reportExtraneous || end !== this.config.source || end.side !== 'local') {
+      return;
+    }
+    const stats = await this.read(() => end.fs.lstat(dir), end.fs);
+    if (!listedId || stats.type !== FileType.Directory || stats.id !== listedId) {
+      this.fail(`${dir} changed during the comparison: it is not the folder that was listed`);
+      return;
+    }
+    this.plan.sourceFolders.set(dir, listedId);
+  }
+
+  private async compareFolders(srcDir: string, targetDir: string, relDir: string, srcId?: string) {
     if (this.stopped) {
       return;
     }
@@ -581,7 +766,11 @@ class Planner {
     if (this.stopped) {
       return;
     }
-    await this.compare(srcDir, srcEntries, targetDir, targetEntries);
+    await this.checkSourceFolder(source, srcDir, srcId);
+    if (this.stopped) {
+      return;
+    }
+    await this.compare(srcDir, srcEntries, targetDir, targetEntries, relDir);
   }
 
   private async compareFiles(srcEntry: FileEntry, targetEntry: FileEntry) {
@@ -646,7 +835,13 @@ class Planner {
   }
 
   // A folder that only the source of its transfer has.
-  private async createFolder(srcDir: string, targetDir: string, direction: TransferDirection) {
+  private async createFolder(
+    srcDir: string,
+    targetDir: string,
+    direction: TransferDirection,
+    relDir: string,
+    srcId?: string
+  ) {
     if (this.stopped) {
       return;
     }
@@ -664,15 +859,34 @@ class Planner {
     });
 
     const entries = await this.list(from.fs, srcDir);
+    await this.checkSourceFolder(from, srcDir, srcId);
+    if (this.stopped) {
+      return;
+    }
     const work: Promise<void>[] = [];
     entries.forEach(entry => {
       fromIndex.occupy(entry.fspath, 'untouched');
       const fsPath = to.fs.pathResolver.join(targetDir, entry.name);
-      if (this.isIgnored(from, entry) || this.isConfigPair(from, entry.fspath, fsPath)) {
+      const relPath = childPath(relDir, entry.name);
+      const scope = this.scopeOf(relPath);
+      if (scope === 'outside') {
         return;
       }
+      if (this.isIgnored(from, entry) || this.isConfigPair(from, entry.fspath, fsPath)) {
+        this.markUnreached(relPath, 'excluded');
+        return;
+      }
+      if (scope === 'ancestor') {
+        if (isDirectory(entry)) {
+          work.push(this.createFolder(entry.fspath, fsPath, direction, relPath, entry.id));
+        } else {
+          this.markUnreached(relPath, 'not-folder');
+        }
+        return;
+      }
+      this.noteSourceEntry(entry, relPath);
       if (isDirectory(entry)) {
-        work.push(this.createFolder(entry.fspath, fsPath, direction));
+        work.push(this.createFolder(entry.fspath, fsPath, direction, relPath, entry.id));
       } else if (isFileLike(entry)) {
         // As an upload of a folder, a link is created as a link.
         this.addTransfer({
@@ -775,6 +989,8 @@ class Planner {
       safeWrite: isDownloadOfBothWays && fileType === FileType.File,
       replaces: targetEnd.side === 'local' ? replaces : undefined,
       saveBeforeUpload,
+      sourceEntry: from,
+      targetEntry: replaces,
     });
   }
 
