@@ -71,7 +71,7 @@ function write(output: Output) {
   const flushed = () => {
     pending -= 1;
     if (pending === 0) {
-      setTimeout(() => process.exit(output.exitCode), WATCHDOG_DELAY).unref();
+      setTimeout(() => process.exit(output.exitCode), WATCHDOG_DELAY).unref(); // DevSkim: ignore DS172411
     }
   };
   pending += 1;

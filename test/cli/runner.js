@@ -2,7 +2,7 @@
 // which waits for this process with spawnSync. The command runs here
 // asynchronously, so that this process can, meanwhile:
 //
-// - serve fake TCP servers on 127.0.0.1: `mute` accepts and never answers,
+// - serve fake TCP servers on the loopback address: `mute` accepts and never answers,
 //   `banner` sends an SSH banner and closes, `proxy` forwards to an SSH server
 //   and never closes the side of the command, even when the server ends;
 // - send a signal to the process group of the command, a delay after its
@@ -69,7 +69,7 @@ async function startServers() {
   if (wanted.mute) {
     await listen(wanted.mute, () => {
       if (spec.signal && spec.signal.after === 'connect' && signalTimer === null) {
-        signalTimer = setTimeout(sendSignal, spec.signal.delay || 0);
+        signalTimer = setTimeout(sendSignal, spec.signal.delay || 0); // DevSkim: ignore DS172411
       }
     });
   }
@@ -113,10 +113,10 @@ async function main() {
     lastOutputAt = elapsed();
   });
   if (spec.signal && spec.signal.after === 'start') {
-    signalTimer = setTimeout(sendSignal, spec.signal.delay || 0);
+    signalTimer = setTimeout(sendSignal, spec.signal.delay || 0); // DevSkim: ignore DS172411
   }
   let timedOut = false;
-  const timeout = setTimeout(() => {
+  const timeout = setTimeout(() => { // DevSkim: ignore DS172411
     timedOut = true;
     try {
       process.kill(-child.pid, 'SIGKILL');

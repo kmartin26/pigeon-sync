@@ -236,7 +236,8 @@ user, the agent or the checks of the connection are refused
 `localAddress`, `localPort`, `localHostname`, `localUsername`, `readyTimeout`,
 `sock`, `strictVendor`, `timeout` and `tryKeyboard`. `algorithms` may only give
 `serverHostKey`, a list of host key types. `connectTimeout` must be an integer
-from 1 to 600000 milliseconds.
+from 1 to 600000 milliseconds. It also bounds the opening of the SFTP channel
+and the read of the remote path (`CONNECTION_TIMEOUT`).
 
 Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the command: it closes its
 connections and exits with 130 (`CANCELLED`). The output is written at once.
@@ -370,7 +371,7 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `AUTH_INTERACTIVE_REQUIRED` | 3 | `doctor`: a connection would need something typed by the user. |
 | `CREDENTIALS_INVALID` | 3 | `doctor`: a private key cannot be read, is not a private key, or its passphrase is wrong. |
 | `CREDENTIALS_UNSUPPORTED` | 3 | `doctor`: the key of a hop would be read on the server before it. |
-| `CONNECTION_TIMEOUT` | 3 | `doctor`: the server did not complete the connection within `connectTimeout`. |
+| `CONNECTION_TIMEOUT` | 3 | `doctor`: the server did not complete the connection, open the SFTP channel or read the remote path in time. |
 | `AUTH_FAILED` | 3 | `doctor`: the server refused the authentication. |
 | `SFTP_UNAVAILABLE` | 3 | `doctor`: the server refused the SFTP subsystem. |
 | `CONNECTION_LOST` | 3 | `doctor`: the connection ended while the remote path was read. |

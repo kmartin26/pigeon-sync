@@ -515,6 +515,35 @@ describe('pigeon doctor', () => {
       expect(mockCreateConnection).not.toHaveBeenCalled();
     });
 
+    test('a signal received during a check before the connection that fails: cancelled (130) all the same', async () => {
+      const early = {
+        subscribe(next) {
+          setImmediate(() => next('signal'));
+          return interrupts.subscribe(next);
+        },
+      };
+      const { exitCode, doc } = await doctor({ ...direct, password: undefined }, { interrupts: early });
+      expect(exitCode).toBe(130);
+      expect(statuses(doc)).toContain('credentials failed CANCELLED');
+      expect(mockCreateConnection).not.toHaveBeenCalled();
+    });
+
+    test('a server that never opens the SFTP channel: CONNECTION_TIMEOUT (3), the connection is closed', async () => {
+      connection.open.mockImplementation(() => new Promise(() => undefined));
+      const { exitCode, doc } = await doctor({ ...direct, connectTimeout: 20 }, { interrupts });
+      expect(exitCode).toBe(3);
+      expect(statuses(doc)).toContain('connection failed CONNECTION_TIMEOUT');
+      expect(connection.close).toHaveBeenCalledTimes(1);
+    });
+
+    test('a server that never answers the lstat: CONNECTION_TIMEOUT (3), the connection is closed', async () => {
+      connection.open.mockResolvedValue(remoteFs(() => new Promise(() => undefined)));
+      const { exitCode, doc } = await doctor({ ...direct, connectTimeout: 20 }, { interrupts });
+      expect(exitCode).toBe(3);
+      expect(statuses(doc)).toContain('remotePath failed CONNECTION_TIMEOUT');
+      expect(connection.close).toHaveBeenCalledTimes(1);
+    });
+
     test('a listener of the end that throws: the output is written all the same', async () => {
       connection.open.mockResolvedValue(remoteFs(async () => ({ type: FileType.Directory })));
       connection.close.mockImplementation(() => {

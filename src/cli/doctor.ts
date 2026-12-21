@@ -5,8 +5,8 @@
 // connection.ts once the destination policy allows the destination.
 import * as fs from 'fs';
 import * as path from 'path';
-import { checkConnectOptions } from './connectOptions';
-import { CliError, EXIT_CANCELLED, EXIT_CONFIG, EXIT_INTERNAL, EXIT_OK, EXIT_POLICY } from './errors';
+import { checkConnectOptions, connectionEntries } from './connectOptions';
+import { CliError, EXIT_CANCELLED, EXIT_CONFIG, EXIT_INTERNAL, EXIT_NETWORK, EXIT_OK, EXIT_POLICY } from './errors';
 import { document, Output } from './output';
 import { CliPorts } from './policy';
 import { isInside } from './realPath';
@@ -75,6 +75,29 @@ function interruption(reason: Interrupt): CliError {
   return reason === 'signal'
     ? new CliError('CANCELLED', 'The command was cancelled.', EXIT_CANCELLED)
     : new CliError('INTERNAL_ERROR', 'Internal error.', EXIT_INTERNAL);
+}
+
+// The wait of ssh2 for a connection without connectTimeout (a hop).
+const SSH2_READY_TIMEOUT = 20000;
+
+// Fails with `error` when the promise is not settled within `delay`
+// milliseconds. The SSH timeouts end with the authentication: an open of the
+// SFTP channel or a request that the server never answers needs its own.
+function withDeadline<T>(promise: Promise<T>, delay: number, error: () => CliError): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((resolve, reject) => {
+    timer = setTimeout(() => reject(error()), delay); // DevSkim: ignore DS172411
+  });
+  return Promise.race([promise, expired]).then(
+    value => {
+      clearTimeout(timer);
+      return value;
+    },
+    reason => {
+      clearTimeout(timer);
+      throw reason;
+    }
+  );
 }
 
 // The real path that a folder would have: its first existing ancestor, real,
@@ -215,11 +238,29 @@ export async function runDoctor(context: DoctorContext): Promise<Output> {
       storePath,
       configPorts: context.cliPorts.ports,
     });
-    const remoteFs = await settled(connection.open());
+    // Each connection within its own timeout, then the SFTP channel within the
+    // timeout of the configuration.
+    const timeouts = connectionEntries(config).map(entry =>
+      entry.connectTimeout === undefined ? SSH2_READY_TIMEOUT : entry.connectTimeout
+    );
+    const openDelay = timeouts.reduce((sum, timeout) => sum + timeout, 0) + config.connectTimeout;
+    const remoteFs = await settled(
+      withDeadline(
+        connection.open(),
+        openDelay,
+        () => new CliError('CONNECTION_TIMEOUT', 'The server did not complete the connection in time.', EXIT_NETWORK)
+      )
+    );
     pass();
 
-    // 7. Remote path, by lstat only.
-    const state = await settled(connector.inspectRemotePath(remoteFs, config.remotePath));
+    // 7. Remote path, by lstat only, within the timeout of the configuration.
+    const state = await settled(
+      withDeadline(
+        connector.inspectRemotePath(remoteFs, config.remotePath),
+        config.connectTimeout,
+        () => new CliError('CONNECTION_TIMEOUT', 'The server did not answer the read of the remote path in time.', EXIT_NETWORK)
+      )
+    );
     throwIfInterrupted();
     if (state === 'not-folder') {
       throw new CliError('REMOTE_PATH_NOT_FOLDER', 'The remote path is not a folder: a file, a link or another type.', EXIT_CONFIG);
@@ -232,6 +273,11 @@ export async function runDoctor(context: DoctorContext): Promise<Output> {
       pass();
     }
   } catch (error) {
+    // A check before the connection runs without a pause: a signal received
+    // meanwhile comes first, even when the check fails.
+    if (connection === null && interrupted === null) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
     if (interrupted !== null) {
       failure = interruption(interrupted);
     } else if (error instanceof CliError) {
