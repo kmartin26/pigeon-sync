@@ -128,9 +128,13 @@ describe('the format of the policy', () => {
     ['repeated destinations', `{"version":1,"destinations":[{"id":"${ID}","allow":["read"]}],"destinations":[]}`],
     ['a repeated allow, the empty list hidden', `{"version":1,"destinations":[{"id":"${ID}","allow":[],"allow":["read"]}]}`],
     ['a repeated id in one entry', `{"version":1,"destinations":[{"id":"${OTHER_ID}","id":"${ID}","allow":["read"]}]}`],
-    ['a key repeated through an escape', `{"version":1,"destinations":[{"id":"${ID}","allow":[],"\u0061llow":["read"]}]}`],
+    ['a key repeated through an escape', `{"version":1,"destinations":[{"id":"${ID}","allow":[],"\\u0061llow":["read"]}]}`],
   ])('%s is refused, without quoting the file', (name, text) => {
     expect(() => JSON.parse(text)).not.toThrow();
+    if (name.includes('escape')) {
+      // The escape reaches the parser: the two names differ as written.
+      expect(text).toContain('"\\u0061llow"');
+    }
     let caught;
     try {
       parseDestinationPolicy(text);
