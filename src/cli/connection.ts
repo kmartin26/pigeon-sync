@@ -221,11 +221,13 @@ const PERMISSION_DENIED = 3;
 
 export type RemotePathState = 'folder' | 'missing' | 'not-folder';
 
-// The remote root, by lstat: a link is not followed.
+// The remote root, by lstat: a link is not followed. Without its final
+// separators: a server follows a link named with a final "/".
 export async function inspectRemotePath(fs: FileSystem, remotePath: string): Promise<RemotePathState> {
+  const target = remotePath.replace(/\/+$/, '') || '/';
   let stats;
   try {
-    stats = await fs.lstat(remotePath);
+    stats = await fs.lstat(target);
   } catch (error) {
     const code = error && typeof error.code === 'number' ? error.code : null;
     if (code === NO_SUCH_FILE) {

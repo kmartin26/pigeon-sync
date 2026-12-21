@@ -217,6 +217,14 @@ describe('remote path', () => {
     expect(await inspectRemotePath(remote(async () => ({ type: FileType.File })), '/r')).toBe('not-folder');
   });
 
+  test('without the final separators of the remote path: a link named with "/" is not followed', async () => {
+    const remoteFs = remote(async () => ({ type: FileType.SymbolicLink }));
+    expect(await inspectRemotePath(remoteFs, '/srv/link/')).toBe('not-folder');
+    expect(await inspectRemotePath(remoteFs, '/srv/link//')).toBe('not-folder');
+    expect(await inspectRemotePath(remoteFs, '///')).toBe('not-folder');
+    expect(remoteFs.lstat.mock.calls).toEqual([['/srv/link'], ['/srv/link'], ['/']]);
+  });
+
   test.each([
     [2, 'missing'],
     [3, 'REMOTE_PATH_UNREADABLE'],
@@ -260,10 +268,10 @@ describe('pigeon doctor', () => {
     fs.rmSync(base, { recursive: true, force: true });
   });
 
-  const execute = (argv, config, { env = {}, platform = 'linux', interrupts } = {}) => {
+  const execute = (argv, config, { env = {}, platform = 'linux', interrupts, home: homeFolder = home } = {}) => {
     fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
     fs.writeFileSync(path.join(workspace, '.vscode', 'sftp.json'), JSON.stringify(config));
-    return run({ argv: argv.concat('--workspace', workspace), cwd: base, home, env, nodeVersion: 'v22.18.0', platform, interrupts });
+    return run({ argv: argv.concat('--workspace', workspace), cwd: base, home: homeFolder, env, nodeVersion: 'v22.18.0', platform, interrupts });
   };
 
   const doctor = async (config, options) => {
@@ -326,6 +334,19 @@ describe('pigeon doctor', () => {
 
   test('a policy inside the workspace: refused (5) before it is read', async () => {
     const { exitCode, doc } = await doctor(direct, { env: { XDG_CONFIG_HOME: path.join(workspace, 'config') } });
+    expect(exitCode).toBe(5);
+    expect(doc.error.code).toBe('POLICY_INSIDE_WORKSPACE');
+  });
+
+  test('a policy inside the workspace named with another letter case: refused (5) where the disk ignores the case', async () => {
+    fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
+    const alias = path.join(base, 'WS');
+    if (!fs.existsSync(alias)) {
+      // A disk that respects the letter case: WS is another folder.
+      return;
+    }
+    os.homedir.mockReturnValue(alias);
+    const { exitCode, doc } = await doctor(direct, { platform: 'darwin', home: alias });
     expect(exitCode).toBe(5);
     expect(doc.error.code).toBe('POLICY_INSIDE_WORKSPACE');
   });
@@ -478,6 +499,20 @@ describe('pigeon doctor', () => {
       expect(statuses(doc)).toContain(failed);
       // Once by the handler; the second call of the end changes nothing.
       expect(connection.close.mock.calls.length).toBeGreaterThanOrEqual(1);
+    });
+
+    test('a signal received during the checks before the connection: cancelled (130) without any connection', async () => {
+      const early = {
+        subscribe(next) {
+          // Delivered as a signal is: on a later turn of the event loop.
+          setImmediate(() => next('signal'));
+          return interrupts.subscribe(next);
+        },
+      };
+      const { exitCode, doc } = await doctor(direct, { interrupts: early });
+      expect(exitCode).toBe(130);
+      expect(statuses(doc)).toContain('connection failed CANCELLED');
+      expect(mockCreateConnection).not.toHaveBeenCalled();
     });
 
     test('a listener of the end that throws: the output is written all the same', async () => {

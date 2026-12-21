@@ -78,13 +78,15 @@ function interruption(reason: Interrupt): CliError {
 }
 
 // The real path that a folder would have: its first existing ancestor, real,
-// and the missing names below it.
+// and the missing names below it. The real path of the system, as the
+// workspace has it: on a disk that ignores the letter case, the JavaScript
+// realpath keeps the case of its argument.
 function wouldBeRealPath(folder: string): string {
   const missing: string[] = [];
   let current = folder;
   for (;;) {
     try {
-      return path.join(fs.realpathSync(current), ...missing.reverse());
+      return path.join(fs.realpathSync.native(current), ...missing.reverse());
     } catch (error) {
       const parent = path.dirname(current);
       if (parent === current) {
@@ -201,7 +203,9 @@ export async function runDoctor(context: DoctorContext): Promise<Output> {
     const prepared = connector.prepareCredentials(config, context.cliPorts.readPrivateKey);
     pass();
 
-    // 6. Connection and authentication of each connection.
+    // 6. Connection and authentication of each connection. The checks above
+    // run without a pause: a signal received meanwhile is handled first.
+    await new Promise(resolve => setImmediate(resolve));
     throwIfInterrupted();
     connection = connector.createConnection({
       config,

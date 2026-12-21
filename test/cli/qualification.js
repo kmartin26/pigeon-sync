@@ -2072,7 +2072,7 @@ function doctorNetwork() {
       code: 'REMOTE_PATH_MISSING',
       message: 'The remote path does not exist yet: a first upload will create it.',
     });
-    ['/upload/file.txt', '/upload/link', '/upload/outside-link'].forEach(remotePath => {
+    ['/upload/file.txt', '/upload/link', '/upload/outside-link', '/upload/link/', '/upload/outside-link//'].forEach(remotePath => {
       const result = doctorOn(ready(direct({ remotePath }), [sftp.hostKey]));
       failedAt(result, 'remotePath', 'REMOTE_PATH_NOT_FOLDER', 2);
     });
@@ -2142,13 +2142,24 @@ function doctorNetwork() {
     });
   });
 
-  check('doctor (network): a server that never closes its side: the process ends by itself (0)', () => {
+  check('doctor (network): a server that never closes its side: the process ends by itself after a success (0), by the timer after a failure (3)', () => {
     resetStore();
     const result = doctorOn(ready(direct({ host: '127.0.0.1', port: PROXY_PORT }), [sftp.hostKey]), { // DevSkim: ignore DS162092
       runner: { servers: { proxy: { port: PROXY_PORT, target: { host: sftp.host, port: sftp.port } } } },
     });
     assert.strictEqual(result.status, 0, result.stdout);
     assert.ok(result.times.exitAt < 5000, `ended after ${result.times.exitAt} ms`);
+    // A connection that fails behind such a server is ended politely by the
+    // core, and the server keeps its side open: the timer that follows the
+    // output ends the process, with the exit code of the document.
+    const { result: failed } = withSshLogs(() =>
+      doctor(ready(direct({ host: '127.0.0.1', port: PROXY_PORT, password: SENTINELS.password }), [sftp.hostKey]), { // DevSkim: ignore DS162092
+        runner: { servers: { proxy: { port: PROXY_PORT, target: { host: sftp.host, port: sftp.port } } } },
+      })
+    );
+    failedAt(failed, 'connection', 'AUTH_FAILED', 3);
+    const after = failed.times.exitAt - failed.times.lastOutputAt;
+    assert.ok(after >= 4500 && after < 6000, `ended ${after} ms after its output`);
   });
 
   check('trust (network): SIGINT while it connects still stops it', () => {

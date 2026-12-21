@@ -242,7 +242,10 @@ Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the command: it closes its
 connections and exits with 130 (`CANCELLED`). The output is written at once.
 A name lookup that the system resolver does not answer cannot be interrupted:
 the process then ends when the resolver gives up (about 10 seconds with the
-default settings of Linux), with the same exit code.
+default settings of Linux), with the same exit code. After a failed
+connection, the connection is ended politely: a server that never closes its
+side keeps the process until 5 seconds after the output, again with the same
+exit code.
 
 With `--json`, the document has `workspace`, `configFile`, `target` (`entry`,
 `name`, `profile`, `context`), `destination` (as `pigeon targets` gives it),
