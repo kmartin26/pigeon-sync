@@ -72,7 +72,7 @@ import localFs from '../../core/localFs';
 import upath from '../../core/upath';
 import RemoteFs from '../../../test/helper/localRemoteFs';
 import { uploadFile, uploadFolder, downloadFolder, sync2Remote, sync2Local } from '../transfer';
-import { planSync } from '../transfer/syncPlan';
+import { planSync } from '../../core/sync/syncPlan';
 import { removeRemote } from '../remove';
 import { createRemoteFile, createRemoteFolder } from '../create';
 import { renameRemote } from '../rename';

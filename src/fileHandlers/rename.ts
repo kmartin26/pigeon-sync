@@ -4,7 +4,7 @@ import { RemoteFileSystem } from '../core/fs';
 import { hasControlCharacter } from '../core/fs/renameCheck';
 import { configFileError, isConfigTransfer, realLocalPath } from '../core/configFile';
 import { toRemotePath } from '../helper/paths';
-import { raceEnds } from './transfer/syncPlan';
+import { raceEnds } from '../core/sync/syncPlan';
 import createFileHandler, { FileHandlerContext } from './createFileHandler';
 
 // The remote path of a local file of the configuration. The folders are mapped

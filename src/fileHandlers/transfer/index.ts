@@ -6,9 +6,10 @@ import logger from '../../logger';
 import { TransferIncompleteError } from '../../helper';
 import { refreshRemoteExplorer } from '../shared';
 import createFileHandler, { FileHandlerContext, handleCtxFromUri } from '../createFileHandler';
-import { transfer, isFileModified, TransferOption, TransferDirection } from './transfer';
-import { planSync, SyncOption, SyncEndpoint } from './syncPlan';
-import { executeSync } from './syncExecutor';
+import { transfer, TransferOption, TransferDirection } from './transfer';
+import { isFileModified } from '../../core/sync/compare';
+import { planSync, SyncOption, SyncEndpoint } from '../../core/sync/syncPlan';
+import { executeSync } from '../../core/sync/syncExecutor';
 
 // The permissions of the folders are set beside the transfer. The command must
 // fail when they are given up because the service is disposed or the

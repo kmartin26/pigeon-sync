@@ -1,14 +1,14 @@
 import * as nodeFs from 'fs';
-import { FileSystem, FileStats, FileType, TransferTask, TransferDirection } from '../../core';
+import { FileSystem, FileStats, FileType, TransferTask, TransferDirection } from '..';
 import FileService, {
   CancellableOperation,
   CancelledError,
   InactiveServiceError,
   TransferIncompleteError,
-} from '../../core/fileService';
-import { RemoteFileSystem } from '../../core/fs';
-import { createTempName } from '../../core/tempFile';
-import logger from '../../logger';
+} from '../fileService';
+import { RemoteFileSystem } from '../fs';
+import { createTempName } from '../tempFile';
+import { Logger } from '../ports';
 import {
   SyncPlan,
   SyncEndpoint,
@@ -17,7 +17,7 @@ import {
   KeptReason,
   raceEnds,
 } from './syncPlan';
-import { realpath } from '../../core/configFile';
+import { realpath } from '../configFile';
 
 export type NotRunReason =
   | 'transfer-failed'
@@ -78,7 +78,13 @@ function reasonOf(error: Error, fallback: NotRunReason): NotRunReason {
 
 // A change of permissions that fails is only a warning, unless the command is
 // given up.
-async function chmodWithWarning(fs: FileSystem, fsPath: string, mode: number, isGivenUp: () => boolean) {
+async function chmodWithWarning(
+  fs: FileSystem,
+  fsPath: string,
+  mode: number,
+  isGivenUp: () => boolean,
+  logger: Logger
+) {
   try {
     await fs.chmod(fsPath, parseInt(String(mode), 8));
   } catch (error) {
@@ -102,8 +108,11 @@ async function runPool<T>(items: T[], concurrency: number, run: (item: T) => Pro
 class Executor {
   private readonly report: SyncReport;
   private readonly guarded = new Map<FileSystem, FileSystem>();
+  // The logger that the program gives to the file service.
+  private readonly logger: Logger;
 
   constructor(private readonly plan: SyncPlan, private readonly env: SyncExecution) {
+    this.logger = env.fileService.getLogger();
     this.report = {
       transfers: { planned: plan.transfers.length, succeeded: 0 },
       planned: plan.deletions.map(d => d.fsPath),
@@ -200,8 +209,8 @@ class Executor {
         this.check();
         await fs.ensureDir(folder.fsPath);
         if (folder.chmod) {
-          logger.info('chmod remote directory as configured by dirPerm, dirPerm is: ', folder.chmod);
-          await chmodWithWarning(fs, folder.fsPath, folder.chmod, this.isGivenUp);
+          this.logger.info('chmod remote directory as configured by dirPerm, dirPerm is: ', folder.chmod);
+          await chmodWithWarning(fs, folder.fsPath, folder.chmod, this.isGivenUp, this.logger);
         }
       }
 
@@ -233,7 +242,7 @@ class Executor {
     // Update mtime after file was saved
     const stat = await transfer.srcFs.lstat(transfer.srcFsPath);
     transfer.option.mtime = stat.mtime;
-    logger.info('save before upload.');
+    this.logger.info('save before upload.');
   }
 
   // Resolves with whether every transfer succeeded.
@@ -275,7 +284,7 @@ class Executor {
         transferOption: option,
         assertActive: this.canChange,
         onInactive: this.env.fileService.onInactive,
-        logger,
+        logger: this.logger,
       }
     );
   }
@@ -336,7 +345,7 @@ class Executor {
       } catch (error) {
         const reason = reasonOf(error, 'entry-changed');
         if (reason === 'entry-changed') {
-          logger.warn(`[sync] ${error.message}`);
+          this.logger.warn(`[sync] ${error.message}`);
         }
         this.report.notRun.push({ fsPath, reason });
         failedIn.add(parent);
@@ -347,10 +356,10 @@ class Executor {
       try {
         if (deletion.type === FileType.Directory) {
           await fs.rmdir(fsPath, false);
-          logger.info('folder removed.');
+          this.logger.info('folder removed.');
         } else {
           await fs.unlink(fsPath);
-          logger.info('file removed.');
+          this.logger.info('file removed.');
         }
         this.report.succeeded.push(fsPath);
       } catch (error) {
@@ -465,7 +474,7 @@ class Executor {
     }
     // The temporary file has a unique name and was created by this transfer.
     await nodeFsUnlink(tempFsPath).catch(error => {
-      logger.warn(`Can't remove the temporary file ${tempFsPath}: ${error.message}`);
+      this.logger.warn(`Can't remove the temporary file ${tempFsPath}: ${error.message}`);
     });
   }
 
@@ -535,10 +544,10 @@ class Executor {
   private log() {
     const { planned, succeeded, failed, kept, notRun, unsupported } = this.report;
     unsupported.forEach(fsPath =>
-      logger.warn(`${fsPath} is a symbolic link, which the target cannot create`)
+      this.logger.warn(`${fsPath} is a symbolic link, which the target cannot create`)
     );
     kept.forEach(({ fsPath, reason }) =>
-      logger.info(
+      this.logger.info(
         reason === 'ftp-hidden'
           ? `[sync] kept ${fsPath}: FTP may not list it on the source`
           : `[sync] kept ${fsPath}: excluded`
@@ -548,9 +557,9 @@ class Executor {
       return;
     }
 
-    failed.forEach(({ fsPath, error }) => logger.error(error, `[sync] delete ${fsPath}`));
-    notRun.forEach(({ fsPath, reason }) => logger.warn(`[sync] not deleted ${fsPath}: ${reason}`));
-    logger.info(
+    failed.forEach(({ fsPath, error }) => this.logger.error(error, `[sync] delete ${fsPath}`));
+    notRun.forEach(({ fsPath, reason }) => this.logger.warn(`[sync] not deleted ${fsPath}: ${reason}`));
+    this.logger.info(
       `[sync] deletions: ${planned.length} planned, ${succeeded.length} done, ` +
         `${failed.length} failed, ${notRun.length} not run, ${kept.length} kept`
     );
