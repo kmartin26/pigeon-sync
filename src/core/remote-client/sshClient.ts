@@ -22,8 +22,7 @@ export { hostKeyEndpointOf };
 
 // Tells the kind of a failure without its text: the `level` that ssh2 gives
 // its errors ('client-socket', 'client-timeout', 'client-authentication'...),
-// the `code` of a system error, or the step that failed. The message is not
-// changed.
+// or the step that failed. The message is not changed.
 function withLevel(error: any, level: string) {
   if (error !== null && typeof error === 'object') {
     error.level = level;
@@ -38,7 +37,10 @@ function closedByLibrary(): Error {
 }
 
 // The error of ssh2 for a connection, with the host in its message, and its
-// `level` and `code` kept.
+// `level`. Its `code` is kept as `sshCode`, never as `code`: the error also
+// ends the connection, and the listeners of the end read a numeric `code` as
+// the status of an SFTP request (2 is a missing file for SFTP, and the reason
+// PROTOCOL_ERROR of an SSH disconnection).
 function connectionError(host: string, cause: any): Error {
   const error: any = new Error(`[${host}]: ${cause && cause.message}`);
   if (cause !== null && typeof cause === 'object') {
@@ -46,7 +48,7 @@ function connectionError(host: string, cause: any): Error {
       error.level = cause.level;
     }
     if (typeof cause.code === 'string' || typeof cause.code === 'number') {
-      error.code = cause.code;
+      error.sshCode = cause.code;
     }
   }
   return error;
@@ -257,7 +259,7 @@ export default class SSHClient extends RemoteClient {
         // Without this hop, the next ones cannot be reached.
         client.onDisconnected(() => this.end(closedByLibrary()));
         if (client._isEnded) {
-          this.end();
+          this.end(closedByLibrary());
         }
       }
 

@@ -20,8 +20,8 @@ describe('SSHClient kind of a connection failure', () => {
       client.connect = jest.fn(options => {
         process.nextTick(() => {
           if (failures.closeAfterBanner && failures.closeAfterBanner(options.host)) {
-            client.emit('end');
-            client.emit('close');
+            // ssh2 emits end then close; each one alone must give the mark.
+            (failures.closeEvents || ['end', 'close']).forEach(event => client.emit(event));
             return;
           }
           const failure = failures.connect && failures.connect(options.host);
@@ -99,7 +99,8 @@ describe('SSHClient kind of a connection failure', () => {
 
     expect(error.message).toBe(`[server]: ${message}`);
     expect(error.level).toBe(level);
-    expect(error.code).toBe(code);
+    expect(error.sshCode).toBe(code);
+    expect(error).not.toHaveProperty('code');
   });
 
   test('an error without a level or a code gets none', async () => {
@@ -109,7 +110,7 @@ describe('SSHClient kind of a connection failure', () => {
 
     expect(error.message).toBe('[server]: something else');
     expect(error).not.toHaveProperty('level');
-    expect(error).not.toHaveProperty('code');
+    expect(error).not.toHaveProperty('sshCode');
   });
 
   test('a code that is not a string or a number is not kept', async () => {
@@ -118,7 +119,7 @@ describe('SSHClient kind of a connection failure', () => {
     const error = await connect(DIRECT).catch(failure => failure);
 
     expect(error.level).toBe('protocol');
-    expect(error).not.toHaveProperty('code');
+    expect(error).not.toHaveProperty('sshCode');
   });
 
   test('the failure of the connection to the server behind the bastion keeps its level', async () => {
@@ -154,14 +155,18 @@ describe('SSHClient kind of a connection failure', () => {
     expect(error.message).toBe('Unable to start subsystem: sftp');
     expect(error.level).toBe('sftp-subsystem');
   });
-  test('a server that closes the connection after its banner gives the level connection-closed', async () => {
-    failures.closeAfterBanner = () => true;
+  test.each([[['end']], [['close']], [['end', 'close']]])(
+    'a server that closes the connection after its banner (%j) gives the level connection-closed',
+    async events => {
+      failures.closeAfterBanner = () => true;
+      failures.closeEvents = events;
 
-    const error = await connect(DIRECT).catch(failure => failure);
+      const error = await connect(DIRECT).catch(failure => failure);
 
-    expect(error.message).toBe('The connection was closed');
-    expect(error.level).toBe('connection-closed');
-  });
+      expect(error.message).toBe('The connection was closed');
+      expect(error.level).toBe('connection-closed');
+    }
+  );
 
   test('the server behind the bastion that closes after its banner gives the level connection-closed', async () => {
     failures.closeAfterBanner = host => host === 'server';
@@ -187,7 +192,8 @@ describe('SSHClient kind of a connection failure', () => {
     const error = await connect(DIRECT).catch(failure => failure);
 
     expect(error.message).toBe('[server]: No more authentication methods available');
-    expect(error.code).toBe(14);
+    expect(error.sshCode).toBe(14);
+    expect(error).not.toHaveProperty('code');
     expect(error).not.toHaveProperty('level');
   });
 
@@ -198,5 +204,20 @@ describe('SSHClient kind of a connection failure', () => {
 
     expect(error.message).toBe("[server]: Error while looking up IPv4 address for 'server': Error: getaddrinfo ENOTFOUND server");
     expect(error.level).toBe('client-dns');
+  });
+  test('an SSH disconnection after the connection gives the listeners of the end no numeric code', async () => {
+    // 2 is the reason PROTOCOL_ERROR of SSH, and the status of SFTP for a
+    // missing file: a request in progress must not read it as a missing file.
+    const client = new SSHClient(DIRECT);
+    const ended = [];
+    client.onEnd(error => ended.push(error));
+    await client.connect(DIRECT, { askForPasswd: jest.fn().mockResolvedValue(undefined), logger });
+
+    clients[0].emit('error', ssh2Error('Protocol error', { code: 2 }));
+
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).not.toHaveProperty('code');
+    expect(ended[0].sshCode).toBe(2);
+    expect(ended[0].message).toBe('[server]: Protocol error');
   });
 });
