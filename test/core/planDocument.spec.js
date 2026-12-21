@@ -342,8 +342,10 @@ describe('the links', () => {
   test('a link replaced after the plan: LOCAL_CHANGED', async () => {
     build(local, { l: { link: 't' }, t: 'x' }, LOCAL_TIME);
     const made = await plan();
-    fs.unlinkSync(path.join(local, 'l'));
-    fs.symlinkSync('/etc/hosts', path.join(local, 'l'));
+    // Made beside the old link, then moved over it: a file system that reuses a
+    // freed inode at once (ext4) cannot give the new link the identity of the old.
+    fs.symlinkSync('/etc/hosts', path.join(local, 'l.new'));
+    fs.renameSync(path.join(local, 'l.new'), path.join(local, 'l'));
     expect(await problemsOf(describeUploadPlan(made, { destination: DESTINATION }))).toEqual([{ code: 'LOCAL_CHANGED', path: 'l' }]);
   });
 });
