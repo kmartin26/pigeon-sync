@@ -501,6 +501,10 @@ describe('the problems', () => {
     const ignore = fsPath => fsPath === local;
     expect(await problemsOf(describe_({ option: { ignore } }))).toEqual([{ code: 'PATH_EXCLUDED', path: '.' }]);
     expect(await problemsOf(describe_({ option: { ignore }, select: ['f.txt'] }))).toEqual([{ code: 'PATH_EXCLUDED', path: 'f.txt' }]);
+    // An end that came already comes first.
+    const end = new EndEvent();
+    end.emit(new Error('cancelled before'));
+    await expect(describeUploadPlan(await plan({ option: { ignore } }), { destination: DESTINATION }, { ends: [end.on] })).rejects.toThrow('cancelled before');
   });
 });
 

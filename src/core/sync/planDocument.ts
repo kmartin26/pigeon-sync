@@ -474,15 +474,15 @@ export async function describeUploadPlan(
     problems.push({ code: 'PATH_EXCLUDED', path: '.' });
   }
   plan.unmatched.forEach(item => problems.push({ code: UNMATCHED_CODES[item.reason], path: item.path }));
-  if (plan.excludedRoot) {
-    // Nothing was listed.
-    throw new PlanProblemsError(problems);
-  }
 
   const cancellation = new Cancellation(ends);
   const ancestry = ancestryOf(plan);
   try {
     cancellation.check();
+    if (plan.excludedRoot) {
+      // Nothing was listed.
+      throw new PlanProblemsError(problems);
+    }
     if (!plan.sourceRoot) {
       throw new Error('An upload plan knows the identity of its local root');
     }
