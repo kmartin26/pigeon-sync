@@ -358,9 +358,9 @@ describe('the folders of the local root', () => {
     return view;
   }
 
-  function planWith(view) {
+  function planWith(view, root = local) {
     return planSync({
-      source: { fs: view, root: local, side: 'local' },
+      source: { fs: view, root, side: 'local' },
       target: { fs: remoteFs(), root: remote, side: 'remote' },
       direction: TransferDirection.LOCAL_TO_REMOTE,
       option: { reportExtraneous: true },
@@ -409,6 +409,68 @@ describe('the folders of the local root', () => {
     });
     const made = await planWith(view);
     expect(await problemsOf(describeUploadPlan(made, { destination: DESTINATION }))).toEqual([{ code: 'LOCAL_CHANGED', path: 'a/x.txt' }]);
+  });
+
+  describe('a root that is a link', () => {
+    let alias;
+    beforeEach(() => {
+      alias = path.join(base, 'alias');
+      fs.symlinkSync(local, alias);
+    });
+    const repoint = target => {
+      fs.unlinkSync(alias);
+      fs.symlinkSync(target, alias);
+    };
+
+    test('pointed elsewhere while it is listed: the plan fails', async () => {
+      const view = listing(async (dir, list) => {
+        if (dir === alias) {
+          repoint(path.join(base, 'outside'));
+        }
+        return list();
+      });
+      await expect(planWith(view, alias)).rejects.toThrow(/changed during the comparison/);
+    });
+
+    test('pointed elsewhere only while it is listed: the folders listed there are refused', async () => {
+      build(path.join(base, 'outside'), { a: { 'x.txt': 'secret' } }, LOCAL_TIME);
+      const view = listing(async (dir, list) => {
+        if (dir !== alias) {
+          return list();
+        }
+        repoint(path.join(base, 'outside'));
+        try {
+          return await list();
+        } finally {
+          repoint(local);
+        }
+      });
+      // The folder listed there is not the one that the root leads to again.
+      await expect(planWith(view, alias)).rejects.toThrow(/alias.a changed during the comparison/);
+    });
+
+    test('pointed elsewhere after the plan, even without any transfer: LOCAL_CHANGED at the root', async () => {
+      build(remote, { a: { 'x.txt': 'inside' } }, LOCAL_TIME);
+      const made = await planWith(localFs, alias);
+      expect(made.transfers).toEqual([]);
+      fs.mkdirSync(path.join(base, 'empty'));
+      repoint(path.join(base, 'empty'));
+      expect(await problemsOf(describeUploadPlan(made, { destination: DESTINATION }))).toEqual([{ code: 'LOCAL_CHANGED', path: '.' }]);
+    });
+
+    test('unchanged: the document gives the real path of the root', async () => {
+      const document = await describeUploadPlan(await planWith(localFs, alias), { destination: DESTINATION });
+      expect(document.localRoot).toBe(local);
+    });
+  });
+
+  test('a root folder replaced by another one after the plan: LOCAL_CHANGED at the root', async () => {
+    build(remote, { a: { 'x.txt': 'inside' } }, LOCAL_TIME);
+    const made = await plan();
+    expect(made.transfers).toEqual([]);
+    fs.renameSync(local, path.join(base, 'old-local'));
+    fs.mkdirSync(local);
+    expect(await problemsOf(describeUploadPlan(made, { destination: DESTINATION }))).toEqual([{ code: 'LOCAL_CHANGED', path: '.' }]);
   });
 
   test('a folder moved and replaced by a link to it after the plan: LOCAL_CHANGED', async () => {

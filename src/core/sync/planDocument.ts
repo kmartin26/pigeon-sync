@@ -208,10 +208,29 @@ function sameState(before: fs.Stats, after: fs.Stats): boolean {
 // them leads to the listed entry.
 type Ancestry = (fsPath: string) => Promise<PlanProblemCode | null>;
 
+// The root still leads to the folder that the comparison listed.
+async function rootProblem(plan: SyncPlan): Promise<PlanProblemCode | null> {
+  const listed = plan.sourceRoot;
+  if (!listed) {
+    return 'LOCAL_UNSUPPORTED';
+  }
+  try {
+    const real = await realpath(plan.config.source.root);
+    const stats = await fs.promises.lstat(real);
+    return real === listed.realpath && stats.isDirectory() && identityOf(stats) === listed.id ? null : 'LOCAL_CHANGED';
+  } catch (error) {
+    return CHANGED_CODES.includes(error.code) ? 'LOCAL_CHANGED' : 'LOCAL_UNREADABLE';
+  }
+}
+
 function ancestryOf(plan: SyncPlan): Ancestry {
   const { root, fs: localSide } = plan.config.source;
   const resolver = localSide.pathResolver;
   return async fsPath => {
+    const changedRoot = await rootProblem(plan);
+    if (changedRoot) {
+      return changedRoot;
+    }
     const parts = resolver.relative(root, fsPath).split(resolver.sep);
     let current = root;
     for (const part of parts.slice(0, -1)) {
@@ -455,13 +474,24 @@ export async function describeUploadPlan(
     problems.push({ code: 'PATH_EXCLUDED', path: '.' });
   }
   plan.unmatched.forEach(item => problems.push({ code: UNMATCHED_CODES[item.reason], path: item.path }));
+  if (plan.excludedRoot) {
+    // Nothing was listed.
+    throw new PlanProblemsError(problems);
+  }
 
   const cancellation = new Cancellation(ends);
   const ancestry = ancestryOf(plan);
   try {
     cancellation.check();
-    const localRoot = plan.sourceRootRealpath || (await realpath(source.root));
+    if (!plan.sourceRoot) {
+      throw new Error('An upload plan knows the identity of its local root');
+    }
+    const localRoot = plan.sourceRoot.realpath;
+    const rootBefore = await rootProblem(plan);
     cancellation.check();
+    if (rootBefore) {
+      problems.push({ code: rootBefore, path: '.' });
+    }
 
     const operations: PlanOperation[] = plan.folders.map(folder => ({
       action: 'mkdir' as const,
@@ -511,6 +541,12 @@ export async function describeUploadPlan(
       operations.push(operation);
     }
 
+    // The root, checked again after the last read, also for a plan without
+    // any transfer.
+    const rootAfter = rootBefore ? null : await rootProblem(plan);
+    if (rootAfter) {
+      problems.push({ code: rootAfter, path: '.' });
+    }
     // An end during the last close comes before any result.
     cancellation.check();
     if (problems.length > 0) {

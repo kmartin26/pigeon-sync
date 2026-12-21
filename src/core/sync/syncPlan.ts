@@ -15,6 +15,9 @@ import { DocumentHost } from '../ports';
 import { isTempName } from '../tempFile';
 import { isConfigTransfer, realpath } from '../configFile';
 import { isSafeName, isWindowsName, unsafeNameError } from '../fileName';
+import { normalizeSelection, SelectionError } from './selection';
+
+export { normalizeSelection, SelectionError };
 import { isFileModified } from './compare';
 
 /*
@@ -152,6 +155,9 @@ export interface SyncPlan {
   // inode) of each folder of the source that the comparison listed, below
   // the root, as its parent listed it.
   sourceFolders: Map<string, string>;
+  // With `reportExtraneous` and a local source: the real path of the root and
+  // the identity of that folder, the same before and after its listing.
+  sourceRoot?: { realpath: string; id: string };
 }
 
 export class SyncPlanError extends Error {
@@ -162,54 +168,6 @@ export class SyncPlanError extends Error {
         : `Nothing was synced, because of ${problems.length} problems:\n- ${problems.join('\n- ')}`
     );
   }
-}
-
-export class SelectionError extends Error {
-  readonly code = 'PATH_INVALID';
-
-  // The message never quotes the path.
-  constructor(readonly index: number, reason: string) {
-    super(index < 0 ? reason : `Path ${index + 1} of the selection ${reason}.`);
-  }
-}
-
-// More would make the scope of each entry slow to compute.
-const MAX_SELECTED_PATHS = 1000;
-
-/**
- * The selection of a plan: relative paths with `/` separators, each one a
- * name of a file or of a folder of the source. A single final `/` is removed.
- * The result is sorted by code units, without duplicates nor paths that
- * another one contains (`a` contains `a/b`, not `ab`).
- */
-export function normalizeSelection(paths: unknown): string[] {
-  if (!Array.isArray(paths) || paths.length === 0) {
-    throw new SelectionError(-1, 'The selection must give at least one path.');
-  }
-  if (paths.length > MAX_SELECTED_PATHS) {
-    throw new SelectionError(-1, `The selection must give at most ${MAX_SELECTED_PATHS} paths.`);
-  }
-  const normalized = paths.map((value, index) => {
-    if (typeof value !== 'string') {
-      throw new SelectionError(index, 'is not a string');
-    }
-    const relative = value.endsWith('/') ? value.slice(0, -1) : value;
-    if (relative === '' || relative.startsWith('/')) {
-      throw new SelectionError(index, 'is not a relative path');
-    }
-    if (!relative.split('/').every(isSafeName)) {
-      throw new SelectionError(index, 'is not a path inside the folder: it has an empty part, ".", "..", a backslash or a null character');
-    }
-    return relative;
-  });
-  const sorted = Array.from(new Set(normalized)).sort();
-  const kept: string[] = [];
-  sorted.forEach(item => {
-    if (!kept.some(other => item.startsWith(`${other}/`))) {
-      kept.push(item);
-    }
-  });
-  return kept;
 }
 
 type Scope = 'inside' | 'ancestor' | 'outside';
@@ -420,7 +378,16 @@ class Planner {
       }
     }
 
+    const rootBefore = await this.sourceRootIdentity();
     const sourceEntries = await this.list(source.fs, source.root);
+    if (rootBefore) {
+      // The root, a link for instance, still leads to the folder it led to.
+      const rootAfter = await this.sourceRootIdentity();
+      if (!rootAfter || rootAfter.realpath !== rootBefore.realpath || rootAfter.id !== rootBefore.id) {
+        throw new SyncPlanError([`${source.root} changed during the comparison: it is not the folder that was listed`]);
+      }
+      this.plan.sourceRoot = rootBefore;
+    }
     if (targetRoot.exists) {
       targetEntries = await this.list(target.fs, target.root);
     }
@@ -754,6 +721,21 @@ class Planner {
     });
 
     await settleAll(work);
+  }
+
+  // The real path of a local source root and the identity of that folder, for
+  // a plan that reports; null otherwise.
+  private async sourceRootIdentity(): Promise<{ realpath: string; id: string } | null> {
+    const { source, option } = this.config;
+    if (!option.reportExtraneous || source.side !== 'local') {
+      return null;
+    }
+    const real = await this.read(() => realpath(source.root));
+    const stats = await this.read(() => source.fs.lstat(real), source.fs);
+    if (stats.type !== FileType.Directory || !stats.id) {
+      throw new SyncPlanError([`${source.root} is not a folder that can be checked`]);
+    }
+    return { realpath: real, id: stats.id };
   }
 
   // A plan that reports, from a local source, checks that each folder it
