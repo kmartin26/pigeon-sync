@@ -159,9 +159,11 @@ The second server of a hop is named by the host and port that the first server
 forwards to. The name is not resolved: the address that it resolves to is not
 compared, as OpenSSH does by default without `CheckHostIP`. A key trusted for
 a name is not trusted for its address, and a name that resolves to another
-server must present a trusted key. Names with other characters than letters,
-digits, `.`, `_` and `-`, or IPv6 addresses written otherwise than in hex
-digits, are refused (`TRUST_ENDPOINT_UNSUPPORTED`).
+server must present a trusted key. Names with other characters than ASCII
+letters, digits, `.`, `_` and `-`, or IPv6 addresses written otherwise than in
+hex digits, are refused (`TRUST_ENDPOINT_UNSUPPORTED`), before any conversion
+to lower case: the Kelvin sign `K` (U+212A) is not the letter `k`. A line of
+the store with such a name makes the store invalid.
 
 ### Command line errors
 

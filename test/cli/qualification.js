@@ -1365,6 +1365,8 @@ function trustOffline() {
       [workspace(server({ remote: 'x' })), 'REMOTE_UNSUPPORTED', 2],
       [workspace(server({ hop: [{ host: 'a.example.test', username: 'u' }, { host: 'b.example.test', username: 'u' }] })), 'HOP_CHAIN_UNSUPPORTED', 2],
       [workspace(server({ profiles: { a: {}, b: {} } })), 'TARGET_AMBIGUOUS', 2],
+      // The Kelvin sign (U+212A) is not ASCII, although its lower case is 'k'.
+      [workspace(server({ host: '\u212A.example.test' })), 'TRUST_ENDPOINT_UNSUPPORTED', 2],
     ];
     for (const [folder, code, status] of cases) {
       const result = trust(['--fingerprint', keyA.fingerprint], folder);
@@ -1375,12 +1377,25 @@ function trustOffline() {
     assert.strictEqual(fs.existsSync(STORE_FOLDER), false);
   });
 
+  check('trust --hop 2 --key: a second server named with the Kelvin sign is refused, nothing written', () => {
+    resetStore();
+    const kelvinChain = workspace(server({ hop: { host: '\u212A.example.test', username: 'u' } }));
+    const result = trust(['--hop', '2', '--fingerprint', keyA.fingerprint, '--key', keyA.line], kelvinChain);
+    assert.strictEqual(result.status, 2);
+    assert.strictEqual(result.doc.error.code, 'TRUST_ENDPOINT_UNSUPPORTED');
+    assert.deepStrictEqual(result.connections, []);
+    assert.strictEqual(storeContent(), null);
+  });
+
   check('trust: a trust store that cannot be used is refused (3) before any connection', () => {
     const valid = `[web.example.test]:2222 ${keyA.line}\n`;
     const cases = [
       () => makeStore('not a known_hosts line\n'),
       () => makeStore(`|1|abc=|def= ${keyA.line}\n`),
       () => makeStore(`@revoked web.example.test ${keyA.line}\n`),
+      // A name with the Kelvin sign (U+212A) is not the one of web.example.test
+      // in lower case: the line is invalid, so is the store.
+      () => makeStore(`[web.example.test]:2222 ${keyA.line}\n[\u212A.example.test]:2222 ${keyB.line}\n`),
       () => makeStore(valid, { fileMode: 0o644 }),
       () => makeStore(valid, { folderMode: 0o755 }),
       () => {

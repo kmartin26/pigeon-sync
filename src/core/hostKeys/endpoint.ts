@@ -1,8 +1,10 @@
 // The name of a server in the trust store: `host` for port 22, `[host]:port`
 // otherwise, as OpenSSH writes known_hosts. The host is compared in lower case.
 
-const NAME = /^[a-z0-9._-]+$/;
-const IPV6 = /^[0-9a-f.:]+$/;
+// The characters are checked on the host as written, before the conversion to
+// lower case: toLowerCase() maps the Kelvin sign (U+212A) to an ASCII 'k'.
+const NAME = /^[A-Za-z0-9._-]+$/;
+const IPV6 = /^[0-9A-Fa-f.:]+$/;
 
 function isHost(host: string): boolean {
   return NAME.test(host) || (host.includes(':') && IPV6.test(host));
@@ -18,10 +20,10 @@ export function hostKeyEndpoint(host: unknown, port: unknown): string | null {
   if (typeof host !== 'string' || typeof port !== 'number' || !isPort(port)) {
     return null;
   }
-  const name = host.toLowerCase();
-  if (!isHost(name)) {
+  if (!isHost(host)) {
     return null;
   }
+  const name = host.toLowerCase();
   return port === 22 ? name : `[${name}]:${port}`;
 }
 
