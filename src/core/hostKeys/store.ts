@@ -14,9 +14,10 @@ const MAX_SIZE = 1024 * 1024;
 
 export type TrustStoreErrorCode = 'TRUST_STORE_INVALID' | 'TRUST_STORE_LOCKED';
 
-// The message names the store, never the content of a line.
+// The message names the store, never the content of a line. `reason` is the
+// end of the message, for a caller that names the file otherwise.
 export class TrustStoreError extends Error {
-  constructor(readonly code: TrustStoreErrorCode, message: string) {
+  constructor(readonly code: TrustStoreErrorCode, message: string, readonly reason?: string) {
     super(message);
   }
 }
@@ -50,7 +51,7 @@ const NO_FOLLOW = fs.constants.O_NOFOLLOW || 0;
 const NON_BLOCK = fs.constants.O_NONBLOCK || 0;
 
 function invalid(file: string, reason: string): TrustStoreError {
-  return new TrustStoreError('TRUST_STORE_INVALID', `The trust store ${file} cannot be used: ${reason}.`);
+  return new TrustStoreError('TRUST_STORE_INVALID', `The trust store ${file} cannot be used: ${reason}.`, reason);
 }
 
 function lstatOrNull(file: string): fs.Stats | null {
@@ -240,13 +241,28 @@ function readContent(file: string, expected: fs.Stats): string {
 // that lets other users in, another owner, an error of the file system, or a
 // line that is not a plain server name with a supported key.
 export function readTrustStore(file: string): KnownHosts {
-  // A folder that is missing above the store means an empty store: the
+  return readProtected(file, text => parseKnownHosts(text === null ? '' : text));
+}
+
+// Reads another file of the folder of the trust store (`<folder>/pigeon-sync/
+// <name>`) with the same checks: null when it or a folder above it is
+// missing. Throws a TrustStoreError whose `reason` explains the refusal.
+export function readProtectedText(file: string): string | null {
+  return readProtected(file, text => text);
+}
+
+function readProtected<T>(file: string, parse: (text: string | null) => T): T {
+  // A folder that is missing above the file means a missing file: the
   // resolution stops there, and nothing below it is examined, even if it
   // appears meanwhile.
-  return readStoreAt(file, () => {
-    const resolved = resolveStore(file);
-    return resolved.missing.length > 0 ? null : resolved.real;
-  });
+  return readStoreAt(
+    file,
+    () => {
+      const resolved = resolveStore(file);
+      return resolved.missing.length > 0 ? null : resolved.real;
+    },
+    parse
+  );
 }
 
 // Signals that the store was replaced between its lstat and its open, as the
@@ -257,16 +273,16 @@ class StoreReplaced extends Error {}
 // it gives null; the messages name the store as the caller named it. A store
 // replaced while it is read (the rename of a change) is read again once, with
 // the same checks.
-function readStoreAt(file: string, locate: () => string | null): KnownHosts {
+function readStoreAt<T>(file: string, locate: () => string | null, parse: (text: string | null) => T): T {
   try {
-    return readStoreOnce(file, locate);
+    return readStoreOnce(file, locate, parse);
   } catch (error) {
     if (!(error instanceof StoreReplaced)) {
       throw error;
     }
   }
   try {
-    return readStoreOnce(file, locate);
+    return readStoreOnce(file, locate, parse);
   } catch (error) {
     if (error instanceof StoreReplaced) {
       throw invalid(file, 'it changed while it was read');
@@ -275,23 +291,23 @@ function readStoreAt(file: string, locate: () => string | null): KnownHosts {
   }
 }
 
-function readStoreOnce(file: string, locate: () => string | null): KnownHosts {
+function readStoreOnce<T>(file: string, locate: () => string | null, parse: (text: string | null) => T): T {
   try {
     const real = locate();
     if (real === null) {
-      return parseKnownHosts('');
+      return parse(null);
     }
     const folderStats = lstatOrNull(path.dirname(real));
     if (folderStats === null) {
-      return parseKnownHosts('');
+      return parse(null);
     }
     checkFolder(file, path.dirname(real), folderStats);
     const stats = lstatOrNull(real);
     if (stats === null) {
-      return parseKnownHosts('');
+      return parse(null);
     }
     checkFile(file, real, stats);
-    return parseKnownHosts(readContent(real, stats));
+    return parse(readContent(real, stats));
   } catch (error) {
     if (error instanceof TrustStoreError || error instanceof StoreReplaced) {
       throw error;
@@ -412,7 +428,7 @@ export function updateTrustStore<T>(file: string, decide: (store: KnownHosts) =>
   }
   let temporary: string | undefined;
   try {
-    const change = decide(readStoreAt(file, () => real));
+    const change = decide(readStoreAt(file, () => real, text => parseKnownHosts(text === null ? '' : text)));
     if (change.store !== null) {
       // A store that a reader would refuse is never written.
       const content = Buffer.from(formatKnownHosts(change.store), 'utf8');
