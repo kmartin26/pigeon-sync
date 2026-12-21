@@ -63,7 +63,9 @@ export class ConnectionSession {
   // - SFTP (and its hops): the sockets are destroyed, also while they connect,
   //   with the streams to the SSH agent; a host still looked up is not
   //   connected to. The operations, requests and streams in progress or
-  //   waiting fail. Nothing of the connection remains.
+  //   waiting fail. Nothing of the connection remains, with one limit: on
+  //   Windows, ssh2 gets the stream to a Cygwin agent once their negotiation
+  //   ends, so a Cygwin agent that never answers it keeps its socket open.
   // - FTP: the connection ends as on its last release, through the ftp
   //   library. The commands waiting in its queue are still sent, and the
   //   connection closes once the server answers them; a server that never

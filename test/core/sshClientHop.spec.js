@@ -493,3 +493,46 @@ describe('SSHClient forced end while it connects', () => {
     expect(answers).toEqual(['The connection was closed', streams[1]]);
   });
 });
+
+describe('SSHClient dropped while ssh2 starts the connection', () => {
+  const net = require('net');
+
+  test('leaves no socket nor timer when the debug logger ends it', async () => {
+    const accepted = [];
+    const server = net.createServer(socket => {
+      accepted.push(socket);
+      socket.on('error', () => undefined);
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); // DevSkim: ignore DS162092
+    try {
+      let client;
+      const option = {
+        host: '127.0.0.1', // DevSkim: ignore DS162092
+        port: server.address().port,
+        username: 'user',
+        password: 'p',
+        connectTimeout: 60000,
+        // ssh2 logs before it starts the TCP connection.
+        debug: message => {
+          if (/Trying/.test(message)) {
+            client.end(undefined, true);
+          }
+        },
+      };
+      client = new SSHClient(option);
+      const result = client
+        .connect(option, { askForPasswd: jest.fn().mockResolvedValue(undefined), logger })
+        .then(() => 'open', error => error.message);
+
+      expect(await result).toBe('The connection was closed');
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(accepted.length).toBe(0);
+      expect(client._client._sock.destroyed).toBe(true);
+      const timer = client._client._readyTimeout;
+      expect(timer === undefined || timer._destroyed).toBe(true);
+    } finally {
+      accepted.forEach(socket => socket.destroy());
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+});

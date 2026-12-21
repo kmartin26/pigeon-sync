@@ -495,6 +495,11 @@ export default class SSHClient extends RemoteClient {
           ...verifiedOption,
           tryKeyboard: !!interactiveAuth,
         });
+      // A listener called while ssh2 starts the connection, such as its debug
+      // logger, can drop it: ssh2 then connects the destroyed socket again.
+      if (this.isDropped) {
+        client.destroy();
+      }
     });
   }
 
