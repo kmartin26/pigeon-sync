@@ -129,6 +129,7 @@ describe('canonicalJson', () => {
     ['undefined', undefined],
     ['a date', new Date(0)],
     ['a function', () => 1],
+    ['a hole in a list', [1, , 2]], // eslint-disable-line no-sparse-arrays
   ])('refuses %s', (name, value) => {
     expect(() => canonicalJson({ value })).toThrow();
   });
@@ -323,6 +324,9 @@ describe('the links', () => {
     ['through a link', { l: { link: 'lnk/hosts' }, lnk: { link: '/etc' } }, 'l', 'LINK_OUTSIDE_ROOT'],
     ['to another link', { l: { link: 'l2' }, l2: { link: '/etc/hosts' } }, 'l', 'LINK_OUTSIDE_ROOT'],
     ['through a file', { l: { link: 'f/x' }, f: 'x' }, 'l', 'LINK_OUTSIDE_ROOT'],
+    ['to a file named as a folder with "/."', { l: { link: 'f/.' }, f: 'x' }, 'l', 'LINK_OUTSIDE_ROOT'],
+    ['to a file named as a folder with "/"', { l: { link: 'f/' }, f: 'x' }, 'l', 'LINK_OUTSIDE_ROOT'],
+    ['to a folder named with "/"', { l: { link: 'd/' }, d: {} }, 'l', null],
     ['with a backslash', { l: { link: '..\\..\\x' } }, 'l', 'LINK_OUTSIDE_ROOT'],
   ])('a link %s', async (name, tree, linkPath, code) => {
     build(local, tree, LOCAL_TIME);
@@ -341,6 +345,81 @@ describe('the links', () => {
     fs.unlinkSync(path.join(local, 'l'));
     fs.symlinkSync('/etc/hosts', path.join(local, 'l'));
     expect(await problemsOf(describeUploadPlan(made, { destination: DESTINATION }))).toEqual([{ code: 'LOCAL_CHANGED', path: 'l' }]);
+  });
+});
+
+describe('the folders of the local root', () => {
+  // A view of the local file system whose listing of a folder runs `around`.
+  function listing(around) {
+    const view = Object.create(localFs);
+    Object.defineProperty(view, 'list', {
+      value: async dir => around(dir, () => localFs.list(dir)),
+    });
+    return view;
+  }
+
+  function planWith(view) {
+    return planSync({
+      source: { fs: view, root: local, side: 'local' },
+      target: { fs: remoteFs(), root: remote, side: 'remote' },
+      direction: TransferDirection.LOCAL_TO_REMOTE,
+      option: { reportExtraneous: true },
+      transferSettings: {},
+      reverseTransferSettings: {},
+      ends: [],
+      documents: { openDocuments: () => [] },
+    });
+  }
+
+  beforeEach(() => {
+    build(local, { a: { 'x.txt': 'inside' } }, LOCAL_TIME);
+    build(base, { outside: { 'x.txt': 'secret' } }, LOCAL_TIME);
+  });
+
+  const swap = () => {
+    fs.renameSync(path.join(local, 'a'), path.join(base, 'a-real'));
+    fs.symlinkSync(path.join(base, 'outside'), path.join(local, 'a'));
+  };
+  const restore = () => {
+    fs.unlinkSync(path.join(local, 'a'));
+    fs.renameSync(path.join(base, 'a-real'), path.join(local, 'a'));
+  };
+
+  test('a folder replaced by a link before it is listed: the plan fails', async () => {
+    const view = listing(async (dir, list) => {
+      if (dir === path.join(local, 'a')) {
+        swap();
+      }
+      return list();
+    });
+    await expect(planWith(view)).rejects.toThrow(/changed during the comparison/);
+  });
+
+  test('a folder replaced by a link only while it is listed: LOCAL_CHANGED', async () => {
+    const view = listing(async (dir, list) => {
+      if (dir !== path.join(local, 'a')) {
+        return list();
+      }
+      swap();
+      try {
+        return await list();
+      } finally {
+        restore();
+      }
+    });
+    const made = await planWith(view);
+    expect(await problemsOf(describeUploadPlan(made, { destination: DESTINATION }))).toEqual([{ code: 'LOCAL_CHANGED', path: 'a/x.txt' }]);
+  });
+
+  test('a folder moved and replaced by a link to it after the plan: LOCAL_CHANGED', async () => {
+    fs.symlinkSync('x.txt', path.join(local, 'a', 'l'));
+    const made = await plan();
+    fs.renameSync(path.join(local, 'a'), path.join(local, 'moved'));
+    fs.symlinkSync('moved', path.join(local, 'a'));
+    expect(await problemsOf(describeUploadPlan(made, { destination: DESTINATION }))).toEqual([
+      { code: 'LOCAL_CHANGED', path: 'a/l' },
+      { code: 'LOCAL_CHANGED', path: 'a/x.txt' },
+    ]);
   });
 });
 
@@ -483,6 +562,24 @@ describe('reads only, and closes each file', () => {
     expect(events).toEqual(['close', 'cancelled during read']);
     expect(opened).toHaveLength(1);
     expect(end.size).toBe(0);
+  });
+
+  test('an end during the last close: the description fails all the same', async () => {
+    const made = await plan({ select: ['b.txt'] });
+    const end = new EndEvent();
+    fs.promises.open.mockImplementation(async (file, flags, ...rest) => {
+      opened.push(flags);
+      const handle = await realOpen(file, flags, ...rest);
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        end.emit(new Error('cancelled during close'));
+        await close();
+        closed += 1;
+      };
+      return handle;
+    });
+    await expect(describeUploadPlan(made, { destination: DESTINATION }, { ends: [end.on] })).rejects.toThrow('cancelled during close');
+    expect(closed).toBe(1);
   });
 
   test('an end during an open: the file is closed when it opens, then the description fails', async () => {

@@ -116,7 +116,14 @@ export function canonicalJson(value: unknown): string {
       return JSON.stringify(value);
     case 'object': {
       if (Array.isArray(value)) {
-        return `[${value.map(item => canonicalJson(item)).join(',')}]`;
+        const items: string[] = [];
+        for (let index = 0; index < value.length; index += 1) {
+          if (!(index in value)) {
+            throw new Error('A canonical document has no hole in its lists');
+          }
+          items.push(canonicalJson(value[index]));
+        }
+        return `[${items.join(',')}]`;
       }
       const prototype = Object.getPrototypeOf(value);
       if (prototype !== Object.prototype && prototype !== null) {
@@ -196,18 +203,55 @@ function sameState(before: fs.Stats, after: fs.Stats): boolean {
   );
 }
 
+// The folders between the root and a local entry are still the folders that
+// the comparison listed, and not links put in their place: a path through
+// them leads to the listed entry.
+type Ancestry = (fsPath: string) => Promise<PlanProblemCode | null>;
+
+function ancestryOf(plan: SyncPlan): Ancestry {
+  const { root, fs: localSide } = plan.config.source;
+  const resolver = localSide.pathResolver;
+  return async fsPath => {
+    const parts = resolver.relative(root, fsPath).split(resolver.sep);
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      current = resolver.join(current, part);
+      const listed = plan.sourceFolders.get(current);
+      if (!listed) {
+        return 'LOCAL_UNSUPPORTED';
+      }
+      let stats: fs.Stats;
+      try {
+        stats = await fs.promises.lstat(current);
+      } catch (error) {
+        return CHANGED_CODES.includes(error.code) ? 'LOCAL_CHANGED' : 'LOCAL_UNREADABLE';
+      }
+      if (!stats.isDirectory() || identityOf(stats) !== listed) {
+        return 'LOCAL_CHANGED';
+      }
+    }
+    return null;
+  };
+}
+
 // The SHA-256 of a local file, read without following a link, as the
 // comparison listed it; or the problem that keeps it from being read. The
 // file is closed before the result, an error or the cancellation.
 async function digestFile(
   fsPath: string,
   listed: FileStats,
+  ancestry: Ancestry,
   cancellation: Cancellation
 ): Promise<{ sha256: string } | { problem: PlanProblemCode }> {
   if (!listed.id) {
     return { problem: 'LOCAL_UNSUPPORTED' };
   }
   cancellation.check();
+  const before = await ancestry(fsPath);
+  cancellation.check();
+  if (before) {
+    return { problem: before };
+  }
   const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
   let handle: fs.promises.FileHandle;
   try {
@@ -249,6 +293,11 @@ async function digestFile(
     if (total !== first.size || !sameState(first, last)) {
       return { problem: 'LOCAL_CHANGED' };
     }
+    const after = await ancestry(fsPath);
+    cancellation.check();
+    if (after) {
+      return { problem: after };
+    }
     return { sha256: hash.digest('hex') };
   } catch (error) {
     cancellation.check();
@@ -268,10 +317,16 @@ async function linkTargetOf(
   relPath: string,
   root: string,
   listed: FileStats,
+  ancestry: Ancestry,
   cancellation: Cancellation
 ): Promise<{ linkTarget: string } | { problem: PlanProblemCode }> {
   if (!listed.id) {
     return { problem: 'LOCAL_UNSUPPORTED' };
+  }
+  const before = await ancestry(fsPath);
+  cancellation.check();
+  if (before) {
+    return { problem: before };
   }
   const sameLink = async () => {
     const stats = await fs.promises.lstat(fsPath);
@@ -288,6 +343,10 @@ async function linkTargetOf(
     if (!(await sameLink())) {
       return { problem: 'LOCAL_CHANGED' };
     }
+    const after = await ancestry(fsPath);
+    if (after) {
+      return { problem: after };
+    }
   } catch (error) {
     cancellation.check();
     return { problem: CHANGED_CODES.includes(error.code) || error.code === 'EINVAL' ? 'LOCAL_CHANGED' : 'LOCAL_UNREADABLE' };
@@ -297,6 +356,8 @@ async function linkTargetOf(
   if (target === '' || target.startsWith('/') || /[\\\0]/.test(target)) {
     return { problem: 'LINK_OUTSIDE_ROOT' };
   }
+  // A final `/` or `/.` asks for a folder.
+  const wantsFolder = /\/\.?$/.test(target);
   const parts = target.split('/').filter(part => part !== '' && part !== '.');
   let climbs = 0;
   while (climbs < parts.length && parts[climbs] === '..') {
@@ -325,7 +386,7 @@ async function linkTargetOf(
     }
     cancellation.check();
     const isLast = index === rest.length - 1;
-    if (stats.isSymbolicLink() || (!isLast && !stats.isDirectory())) {
+    if (stats.isSymbolicLink() || ((!isLast || wantsFolder) && !stats.isDirectory())) {
       return { problem: 'LINK_OUTSIDE_ROOT' };
     }
   }
@@ -396,6 +457,7 @@ export async function describeUploadPlan(
   plan.unmatched.forEach(item => problems.push({ code: UNMATCHED_CODES[item.reason], path: item.path }));
 
   const cancellation = new Cancellation(ends);
+  const ancestry = ancestryOf(plan);
   try {
     cancellation.check();
     const localRoot = plan.sourceRootRealpath || (await realpath(source.root));
@@ -417,7 +479,7 @@ export async function describeUploadPlan(
         if (replaced) {
           throw new Error('An upload of a link replaces nothing');
         }
-        const result = await linkTargetOf(transfer.srcFsPath, relPath, source.root, listed, cancellation);
+        const result = await linkTargetOf(transfer.srcFsPath, relPath, source.root, listed, ancestry, cancellation);
         if ('problem' in result) {
           problems.push({ code: result.problem, path: relPath });
         } else {
@@ -428,7 +490,7 @@ export async function describeUploadPlan(
       if (transfer.fileType !== FileType.File || (replaced && replaced.type !== FileType.File)) {
         throw new Error('An upload of a file replaces a file or nothing');
       }
-      const result = await digestFile(transfer.srcFsPath, listed, cancellation);
+      const result = await digestFile(transfer.srcFsPath, listed, ancestry, cancellation);
       if ('problem' in result) {
         problems.push({ code: result.problem, path: relPath });
         continue;
@@ -449,6 +511,8 @@ export async function describeUploadPlan(
       operations.push(operation);
     }
 
+    // An end during the last close comes before any result.
+    cancellation.check();
     if (problems.length > 0) {
       problems.sort((a, b) => byPath(a, b) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
       throw new PlanProblemsError(problems);

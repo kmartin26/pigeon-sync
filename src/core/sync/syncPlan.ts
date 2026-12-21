@@ -148,6 +148,10 @@ export interface SyncPlan {
   // With `reportExtraneous`: the entries of the source that are neither a
   // folder, nor a file, nor a link, which no sync transfers.
   skippedSource: { fsPath: string }[];
+  // With `reportExtraneous` and a local source: the identity (device and
+  // inode) of each folder of the source that the comparison listed, below
+  // the root, as its parent listed it.
+  sourceFolders: Map<string, string>;
 }
 
 export class SyncPlanError extends Error {
@@ -314,6 +318,7 @@ class Planner {
       unmatched: [],
       extraneous: [],
       skippedSource: [],
+      sourceFolders: new Map(),
     };
     if (this.selection) {
       this.plan.selection = this.selection;
@@ -657,9 +662,9 @@ class Planner {
         if (!isDirectory(srcEntry)) {
           this.markUnreached(relPath, 'not-folder');
         } else if (!targetEntry) {
-          work.push(this.createFolder(srcEntry.fspath, target.fs.pathResolver.join(targetDir, srcEntry.name), direction, relPath));
+          work.push(this.createFolder(srcEntry.fspath, target.fs.pathResolver.join(targetDir, srcEntry.name), direction, relPath, srcEntry.id));
         } else if (isDirectory(targetEntry)) {
-          work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath, relPath));
+          work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath, relPath, srcEntry.id));
         } else {
           this.fail(`${srcEntry.fspath} and ${targetEntry.fspath} are not both folders`);
         }
@@ -675,7 +680,7 @@ class Planner {
 
         if (isDirectory(srcEntry) || isDirectory(targetEntry)) {
           if (isDirectory(srcEntry) && isDirectory(targetEntry)) {
-            work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath, relPath));
+            work.push(this.compareFolders(srcEntry.fspath, targetEntry.fspath, relPath, srcEntry.id));
           } else {
             this.fail(
               `${srcEntry.fspath} and ${targetEntry.fspath} are not both folders`
@@ -686,6 +691,9 @@ class Planner {
 
         if (isFileLike(srcEntry) && isFileLike(targetEntry)) {
           work.push(this.compareFiles(srcEntry, targetEntry));
+        } else if (option.reportExtraneous && isFileLike(srcEntry)) {
+          // A plan that reports does not hide a file behind a target of another type.
+          this.fail(`${srcEntry.fspath} and ${targetEntry.fspath} are not both files or both links`);
         }
         continue;
       }
@@ -696,7 +704,7 @@ class Planner {
       }
       const fsPath = target.fs.pathResolver.join(targetDir, srcEntry.name);
       if (isDirectory(srcEntry)) {
-        work.push(this.createFolder(srcEntry.fspath, fsPath, direction, relPath));
+        work.push(this.createFolder(srcEntry.fspath, fsPath, direction, relPath, srcEntry.id));
       } else if (isFileLike(srcEntry)) {
         this.addTransfer({
           direction,
@@ -748,7 +756,23 @@ class Planner {
     await settleAll(work);
   }
 
-  private async compareFolders(srcDir: string, targetDir: string, relDir: string) {
+  // A plan that reports, from a local source, checks that each folder it
+  // listed is still the folder that its parent listed, and not a link put in
+  // its place: the listing follows links. Its identity is kept for the
+  // description of the plan, which checks it again before each read.
+  private async checkSourceFolder(end: SyncEndpoint, dir: string, listedId?: string) {
+    if (!this.config.option.reportExtraneous || end !== this.config.source || end.side !== 'local') {
+      return;
+    }
+    const stats = await this.read(() => end.fs.lstat(dir), end.fs);
+    if (!listedId || stats.type !== FileType.Directory || stats.id !== listedId) {
+      this.fail(`${dir} changed during the comparison: it is not the folder that was listed`);
+      return;
+    }
+    this.plan.sourceFolders.set(dir, listedId);
+  }
+
+  private async compareFolders(srcDir: string, targetDir: string, relDir: string, srcId?: string) {
     if (this.stopped) {
       return;
     }
@@ -757,6 +781,10 @@ class Planner {
       this.list(source.fs, srcDir),
       this.list(target.fs, targetDir),
     ]);
+    if (this.stopped) {
+      return;
+    }
+    await this.checkSourceFolder(source, srcDir, srcId);
     if (this.stopped) {
       return;
     }
@@ -825,7 +853,13 @@ class Planner {
   }
 
   // A folder that only the source of its transfer has.
-  private async createFolder(srcDir: string, targetDir: string, direction: TransferDirection, relDir: string) {
+  private async createFolder(
+    srcDir: string,
+    targetDir: string,
+    direction: TransferDirection,
+    relDir: string,
+    srcId?: string
+  ) {
     if (this.stopped) {
       return;
     }
@@ -843,6 +877,10 @@ class Planner {
     });
 
     const entries = await this.list(from.fs, srcDir);
+    await this.checkSourceFolder(from, srcDir, srcId);
+    if (this.stopped) {
+      return;
+    }
     const work: Promise<void>[] = [];
     entries.forEach(entry => {
       fromIndex.occupy(entry.fspath, 'untouched');
@@ -858,7 +896,7 @@ class Planner {
       }
       if (scope === 'ancestor') {
         if (isDirectory(entry)) {
-          work.push(this.createFolder(entry.fspath, fsPath, direction, relPath));
+          work.push(this.createFolder(entry.fspath, fsPath, direction, relPath, entry.id));
         } else {
           this.markUnreached(relPath, 'not-folder');
         }
@@ -866,7 +904,7 @@ class Planner {
       }
       this.noteSourceEntry(entry, relPath);
       if (isDirectory(entry)) {
-        work.push(this.createFolder(entry.fspath, fsPath, direction, relPath));
+        work.push(this.createFolder(entry.fspath, fsPath, direction, relPath, entry.id));
       } else if (isFileLike(entry)) {
         // As an upload of a folder, a link is created as a link.
         this.addTransfer({

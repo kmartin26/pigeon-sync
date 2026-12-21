@@ -234,6 +234,13 @@ describe('extraneous entries', () => {
     expect((await plan({})).extraneous).toEqual([]);
   });
 
+  test('a local file against a remote entry of another type: a conflict when the plan reports, skipped as before otherwise', async () => {
+    build(local, { f: 'x' }, LOCAL_TIME);
+    childProcess.execFileSync('mkfifo', [path.join(remote, 'f')]);
+    await expect(plan({ reportExtraneous: true })).rejects.toThrow(/not both files or both links/);
+    expect((await plan({})).transfers).toEqual([]);
+  });
+
   test('a source entry of another type is skipped and reported, not transferred', async () => {
     build(local, { pipe: { fifo: true }, f: 'x' }, LOCAL_TIME);
     const result = await plan({ reportExtraneous: true });
