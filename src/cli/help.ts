@@ -2,14 +2,18 @@ import { Command } from './args';
 
 const GENERAL = `Usage: pigeon <command> [options]
 
-Reads the .vscode/sftp.json of a workspace. No password prompt, no private
-key read; only pigeon trust connects to a server, for its host key alone.
+Reads the .vscode/sftp.json of a workspace. Never asks for a password or a
+passphrase. pigeon trust connects to a server for its host key alone;
+pigeon doctor connects to the SFTP destinations that your destination policy
+allows, and writes nothing.
 
 Commands:
   config check   Check every target of the configuration (offline).
   targets        List the destinations of the configuration (offline).
   trust          Trust the host key of an SSH server whose fingerprint you
                  verified (pigeon trust --help).
+  doctor         Check one target up to its remote folder: policy, host
+                 keys, credentials, connection (pigeon doctor --help).
 
 Options of the commands:
   --workspace <folder>  The workspace folder. Without it, the nearest folder
@@ -25,7 +29,8 @@ Other options:
   --version             Show the version (with --json: as a JSON document).
 
 Exit codes: 0 success, 1 internal error, 2 configuration error,
-3 network, host key or trust store error, 64 command line error.
+3 network, authentication, host key or trust store error, 5 refused by the
+destination policy, 64 command line error, 130 cancelled.
 `;
 
 const COMMANDS: { [command: string]: string } = {
@@ -82,6 +87,30 @@ $XDG_CONFIG_HOME or ~/.config; Windows: %APPDATA%).
 Exits with 0 on success, 2 for a configuration or selection error, 3 when the
 fingerprint differs, the server has another trusted key, the connection fails
 or the trust store cannot be used, 64 for a command line error.
+`,
+  doctor: `Usage: pigeon doctor [--workspace <folder>] [--context <folder>]
+                     [--profile <name>] [--json]
+
+Checks one SFTP target, in this order, each step stopping the next ones:
+configuration, protocol and options, destination policy, trust store,
+credentials, connection and authentication (each server of the chain), and
+the remote path (lstat only: a missing folder is a warning, a file or a link
+an error). The selection must give exactly one target.
+
+Nothing is written, locally or on the server, and nothing is asked: a
+password, a passphrase or an answer that would have to be typed makes the
+check fail before any connection.
+
+The destination policy is the file destinations.json beside the trust store
+(pigeon trust --help). Without it, every destination is refused. Allow a
+destination by its id, which pigeon targets shows:
+
+  {"version": 1, "destinations": [{"id": "sha256:...", "allow": ["read"]}]}
+
+Exits with 0 when the target is ready (with or without a warning), 2 for a
+configuration error, 3 for a host key, trust store, credential, network or
+authentication error, 5 when the destination policy refuses the destination
+or cannot be used, 130 when a signal stops it, 64 for a command line error.
 `,
 };
 

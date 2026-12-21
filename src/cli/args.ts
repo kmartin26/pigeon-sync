@@ -1,7 +1,7 @@
 import { parseArgs } from 'util';
 import { usageError } from './errors';
 
-export type Command = 'config check' | 'targets' | 'trust';
+export type Command = 'config check' | 'targets' | 'trust' | 'doctor';
 
 export interface CommandLine {
   // `help`: the general help, or the help of `topic`.
@@ -103,6 +103,9 @@ function commandOf(positionals: string[]): Command | null {
   if (first === 'trust' && positionals.length === 1) {
     return 'trust';
   }
+  if (first === 'doctor' && positionals.length === 1) {
+    return 'doctor';
+  }
   if (first === 'config') {
     if (positionals.length === 1) {
       throw usageError('The config command needs a subcommand: pigeon config check.');
@@ -111,7 +114,7 @@ function commandOf(positionals: string[]): Command | null {
       return 'config check';
     }
   }
-  if (first === 'targets' || first === 'trust' || (first === 'config' && second === 'check')) {
+  if (first === 'targets' || first === 'trust' || first === 'doctor' || (first === 'config' && second === 'check')) {
     throw usageError('Too many arguments.');
   }
   const words = positionals.slice(0, 2).join(' ');

@@ -1,4 +1,5 @@
 import { parseCommandLine, wantsJson } from './args';
+import type { Interrupts } from './doctor';
 import { CliError, EXIT_INTERNAL, EXIT_OK, EXIT_USAGE } from './errors';
 import { helpText } from './help';
 import { errorOutput, Output, reportOutput, versionOutput } from './output';
@@ -25,6 +26,8 @@ export interface RunEnvironment {
   nodeVersion: string;
   // process.platform: it decides where the trust store is.
   platform?: string;
+  // The signals and the unexpected errors, for a command that connects.
+  interrupts?: Interrupts;
 }
 
 export function isSupportedNode(version: string): boolean {
@@ -58,9 +61,15 @@ async function execute(run: RunEnvironment, json: boolean, named: (command: stri
   }
   const command = line.command!;
   named(command);
-  // Only `trust` loads its module, and ssh2 with it: the offline commands
-  // never load them.
+  // Only `trust` and `doctor` load their module (and `trust` ssh2 with it;
+  // `doctor` loads ssh2 once the destination policy allows the destination):
+  // the offline commands never load them.
   const trust: typeof import('./trust') | undefined = command === 'trust' ? require('./trust') : undefined;
+  const doctor: typeof import('./doctor') | undefined = command === 'doctor' ? require('./doctor') : undefined;
+  if (doctor) {
+    // Before anything is read.
+    doctor.checkPlatform(run.platform || 'linux');
+  }
   const trustRequest = trust ? trust.checkTrustOptions(line.trust!) : undefined;
   const workspace = findWorkspace(run.cwd, line.workspace, run.env.PWD);
   const text = readConfigFile(workspace);
@@ -77,6 +86,19 @@ async function execute(run: RunEnvironment, json: boolean, named: (command: stri
     { context: line.context, profile: line.profile },
     cliPorts
   );
+  if (doctor) {
+    return doctor.runDoctor({
+      json,
+      workspace: workspace.folder,
+      configFile: workspace.configFile,
+      evaluation,
+      cliPorts,
+      platform: run.platform || 'linux',
+      env: run.env,
+      home: run.home,
+      interrupts: run.interrupts,
+    });
+  }
   if (trust) {
     return trust.runTrust(trustRequest!, {
       json,

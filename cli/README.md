@@ -4,10 +4,12 @@ The command line interface of [Pigeon Sync](https://github.com/kmartin26/pigeon-
 It reads the `.vscode/sftp.json` of a workspace, as the extension uses it, and
 works without VS Code.
 
-It checks a configuration, lists its destinations, and keeps the host keys of
-the SSH servers that you trust. Only `pigeon trust` opens a connection, for the
-key exchange only, and only when you give no key. No command asks for a
-password, reads a private key or transfers files.
+It checks a configuration, lists its destinations, keeps the host keys of the
+SSH servers that you trust, and checks that a target can connect. Only
+`pigeon trust` (for the key exchange only, when you give no key) and
+`pigeon doctor` (for the destinations that your destination policy allows)
+open a connection. No command asks for anything, writes on a server or
+transfers files.
 
 ## Requirements
 
@@ -33,6 +35,7 @@ pigeon trust        [--workspace <folder>] [--context <folder>] [--profile <name
                     [--replace] [--json]
 pigeon trust        [--workspace <folder>] [--context <folder>] [--profile <name>] [--hop 1|2]
                     --remove [--json]
+pigeon doctor       [--workspace <folder>] [--context <folder>] [--profile <name>] [--json]
 pigeon --help | -h  [command]
 pigeon --version    [--json]
 ```
@@ -43,6 +46,8 @@ pigeon --version    [--json]
   raw configuration are never shown.
 - `trust` adds the host key of a server to the trust store, once its
   fingerprint matches the one you give (see [Trusting a server](#trusting-a-server)).
+- `doctor` checks one SFTP target from its configuration to its remote folder,
+  without writing anything (see [Checking a target](#checking-a-target)).
 
 A *target* is an entry without profiles, or one profile of an entry with
 profiles. An entry with profiles is only used through its profiles.
@@ -165,6 +170,138 @@ hex digits, are refused (`TRUST_ENDPOINT_UNSUPPORTED`), before any conversion
 to lower case: the Kelvin sign `K` (U+212A) is not the letter `k`. A line of
 the store with such a name makes the store invalid.
 
+## Checking a target
+
+`pigeon doctor` checks one SFTP target, in this order. Each step that fails
+stops the next ones, which are `skipped`:
+
+1. `configuration`: the selection gives exactly one valid target
+   (`TARGET_AMBIGUOUS` otherwise: use `--context` and `--profile`).
+2. `protocol`: the target uses SFTP, with one hop at most, and only the
+   connection options that the command supports (see below).
+3. `policy`: the [destination policy](#the-destination-policy) allows reading
+   the destination.
+4. `hostKeys`: the trust store has a key for each server of the chain. No key:
+   `HOST_KEY_UNKNOWN`, before any connection (run `pigeon trust` first).
+5. `credentials`: each connection gives a password, an agent or a private key
+   that can be used without any prompt. The private keys are read and checked
+   here, before any connection.
+6. `connection`: each server presents a trusted host key, then accepts the
+   authentication; the SFTP subsystem opens. The host keys are verified
+   strictly for every connection, including the server behind a bastion.
+7. `remotePath`: the remote path, by `lstat` only. A folder is `ok`; a missing
+   path is a `warning` (`REMOTE_PATH_MISSING`, exit code 0: a first upload
+   creates it); a file or a symbolic link is refused (`REMOTE_PATH_NOT_FOLDER`).
+
+```text
+$ pigeon doctor --profile prod
+Workspace: /work/site
+Configuration: /work/site/.vscode/sftp.json
+Target: . | profile prod
+Destination: sftp deploy@web.example.com:22 /var/www/site
+  id sha256:…
+Destination policy: /srv/me/.config/pigeon-sync/destinations.json
+
+[ok] configuration
+[ok] protocol
+[ok] policy
+[ok] hostKeys
+[ok] credentials
+[ok] connection
+[ok] remotePath
+
+pigeon doctor passed.
+```
+
+Nothing is written, locally or on a server: no file is created or changed, and
+the only remote request after the authentication is one `lstat`. Nothing is
+asked either: the command fails with `AUTH_INTERACTIVE_REQUIRED`, before any
+connection, when a connection gives no password, agent or key path (a
+`privateKey` written in the configuration does not count, as in the
+extension), sets `passphrase: true` or `interactiveAuth`, or names an
+encrypted key without its `passphrase`. The command never offers the
+keyboard-interactive method: a server that accepts no other method refuses the
+authentication (`AUTH_FAILED`).
+
+Private keys: `localPrivateKeyPath`, then `privateKeyPath`, as the extension
+chooses them. The command reads them itself, in `~/.ssh` only (see the
+[security policy](#security-policy)). The `privateKeyPath` of a hop, which the
+extension reads on the server before it, is refused
+(`CREDENTIALS_UNSUPPORTED`): use `localPrivateKeyPath`, an agent or a
+password.
+
+Connection options: the options that ssh2 reads and that could change the
+user, the agent or the checks of the connection are refused
+(`CONFIG_UNSUPPORTED`): `authHandler`, `user`, `agentForward`, `debug`,
+`hostHash`, `hostVerifier`, `ident`, `keepaliveInterval`, `keepaliveCountMax`,
+`localAddress`, `localPort`, `localHostname`, `localUsername`, `readyTimeout`,
+`sock`, `strictVendor`, `timeout` and `tryKeyboard`. `algorithms` may only give
+`serverHostKey`, a list of host key types. `connectTimeout` must be an integer
+from 1 to 600000 milliseconds. The connection step, from the first connection
+to the opening of the SFTP channel, must end within the sum of the timeouts of
+the connections (`connectTimeout` of each one, or 20000 milliseconds for a hop
+without it) plus the `connectTimeout` of the configuration; the read of the
+remote path within the `connectTimeout` of the configuration
+(`CONNECTION_TIMEOUT` otherwise). The credential check refuses credentials
+that are not strings, and an empty `agent`, `privateKeyPath` or
+`localPrivateKeyPath` (`CREDENTIALS_INVALID`), in a hop for instance. At the
+root of the configuration, its validation refuses such values first
+(`CONFIG_INVALID`, exit 2). An `agent` other than the one of `SSH_AUTH_SOCK`,
+`true` included, is refused with the configuration (`ACCESS_REFUSED`, exit 2).
+
+Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the command: it closes its
+connections and exits with 130 (`CANCELLED`). The output is written at once.
+A name lookup that the system resolver does not answer cannot be interrupted:
+the process then ends when the resolver gives up (about 10 seconds with the
+default settings of Linux), with the same exit code. After a failed
+connection, the connection is ended politely: a server that never closes its
+side keeps the process until 5 seconds after the output, again with the same
+exit code.
+
+With `--json`, the document has `workspace`, `configFile`, `target` (`entry`,
+`name`, `profile`, `context`), `destination` (as `pigeon targets` gives it),
+`policy` (`file`, and `allowed`: `true`, `false`, or `null` when the policy was
+not read), `checks` (`check`, `status`: `ok`, `warning`, `failed` or
+`skipped`, with `code` and `message` when the status is `warning` or
+`failed`) and, when it fails, `error` (`code`, `message`, and for a host key
+error `details.server`, the name of the server in the trust store).
+
+### The destination policy
+
+`pigeon doctor` connects only to the destinations that you allow, in the file
+`destinations.json` beside the trust store (same folder, same protections:
+folder 700, file 600, owned by you, not a symbolic link, 1 MiB at most, UTF-8).
+No command writes it: edit it by hand. Without it, every destination is
+refused (`DESTINATION_NOT_ALLOWED`, exit code 5), before the trust store, the
+keys or the network are used.
+
+```json
+{"version": 1, "destinations": [
+  {"id": "sha256:…", "allow": ["read"], "comment": "site, production"}
+]}
+```
+
+- `id` is the `destination.id` that `pigeon targets` shows. It covers the
+  protocol, each connection (host as configured, port and user) and the
+  remote path, not the credentials: a change of any of them needs a new entry.
+- `allow` lists what the command may do. `read` (connections that change
+  nothing on the server) is the only value in this version.
+- `comment` is optional free text (1000 characters at most).
+- Any other key, a repeated key or id, an unknown value of `allow`, or a file
+  that cannot be read safely makes the whole policy invalid
+  (`POLICY_INVALID`, exit code 5): every destination is then refused. The
+  messages never quote a value of the file.
+- The policy must be outside the workspace: if the folder of the policy is
+  in the workspace (real paths), it is not read (`POLICY_INSIDE_WORKSPACE`,
+  exit code 5).
+
+The policy protects against what a workspace holds: an `sftp.json`, or files
+that a tool wrote in the workspace, cannot make the command connect to a
+destination that you did not allow. It does not protect against a process
+that chooses the environment of the command (`HOME`, `XDG_CONFIG_HOME`) or
+that can write in your configuration folder: such a process could already run
+`ssh` with your keys.
+
 ### Command line errors
 
 Unknown options, unknown commands, missing or empty values, repeated options,
@@ -225,15 +362,32 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `ACCESS_REFUSED` | 2 | In a target or an entry problem: the security policy refuses an access. |
 | `REMOTE_UNSUPPORTED` | 2 | In a target: the `remote` key is used. |
 | `HOP_CHAIN_UNSUPPORTED` | 2 | In a target: more than one hop. |
-| `TARGET_AMBIGUOUS` | 2 | `trust`: the selection does not give exactly one target. |
+| `TARGET_AMBIGUOUS` | 2 | `trust`, `doctor`: the selection does not give exactly one target. |
 | `TRUST_NOT_SSH` | 2 | `trust`: the target does not use SFTP. |
 | `HOP_NOT_FOUND` | 2 | `trust`: the target has no connection of `--hop`. |
 | `TRUST_ENDPOINT_UNSUPPORTED` | 2 | `trust`: the store cannot name the server. |
 | `FINGERPRINT_MISMATCH` | 3 | `trust`: the key has another fingerprint than the one given. Nothing is written. |
-| `HOST_KEY_CHANGED` | 3 | `trust`: the store has another key of the same type for the server. |
-| `NETWORK_ERROR` | 3 | `trust`: the connection or the key exchange failed. |
-| `TRUST_STORE_INVALID` | 3 | `trust`: the trust store cannot be read or used. |
+| `HOST_KEY_CHANGED` | 3 | `trust`: the store has another key of the same type for the server. `doctor`: the server presented a key that the store does not trust. |
+| `NETWORK_ERROR` | 3 | `trust`, `doctor`: the connection or the key exchange failed, a bastion did not forward, or the server closed the connection. |
+| `TRUST_STORE_INVALID` | 3 | `trust`, `doctor`: the trust store cannot be read or used. |
 | `TRUST_STORE_LOCKED` | 3 | `trust`: another change of the trust store is running. |
+| `PLATFORM_UNSUPPORTED` | 2 | `doctor`: Windows, where the trust store and the policy cannot be checked. |
+| `PROTOCOL_UNSUPPORTED` | 2 | `doctor`: the target does not use SFTP. |
+| `CONFIG_UNSUPPORTED` | 2 | `doctor`: a connection option that the command does not support, or a wrong `connectTimeout`. |
+| `DESTINATION_NOT_ALLOWED` | 5 | `doctor`: the destination policy does not allow the destination. |
+| `POLICY_INVALID` | 5 | `doctor`: the destination policy cannot be read or is invalid. |
+| `POLICY_INSIDE_WORKSPACE` | 5 | `doctor`: the destination policy is in the workspace. |
+| `HOST_KEY_UNKNOWN` | 3 | `doctor`: the trust store has no key for a server of the chain. |
+| `AUTH_INTERACTIVE_REQUIRED` | 3 | `doctor`: a connection would need something typed by the user. |
+| `CREDENTIALS_INVALID` | 3 | `doctor`: a private key cannot be read, is not a private key, or its passphrase is wrong. |
+| `CREDENTIALS_UNSUPPORTED` | 3 | `doctor`: the key of a hop would be read on the server before it. |
+| `CONNECTION_TIMEOUT` | 3 | `doctor`: the server did not complete the connection, open the SFTP channel or read the remote path in time. |
+| `AUTH_FAILED` | 3 | `doctor`: the server refused the authentication. |
+| `SFTP_UNAVAILABLE` | 3 | `doctor`: the server refused the SFTP subsystem. |
+| `CONNECTION_LOST` | 3 | `doctor`: the connection ended while the remote path was read. |
+| `REMOTE_PATH_UNREADABLE` | 3 | `doctor`: the server refused or failed to read the remote path. |
+| `REMOTE_PATH_NOT_FOLDER` | 2 | `doctor`: the remote path is a file, a symbolic link or another type. |
+| `CANCELLED` | 130 | `doctor`: stopped by SIGINT, SIGTERM or SIGHUP. |
 
 Warnings of a target (they do not change the exit code):
 
@@ -243,6 +397,9 @@ Warnings of a target (they do not change the exit code):
 | `CONFIG_CONFLICT` | Two options of the entry conflict; the resolution keeps one of them. |
 | `RESOLUTION_WARNING` | The resolution reported another warning (its text is not shown). |
 
+Warning of `pigeon doctor` (exit code 0): `REMOTE_PATH_MISSING`, the remote
+path does not exist yet.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -250,15 +407,18 @@ Warnings of a target (they do not change the exit code):
 | 0 | Success. |
 | 1 | Internal error, or Node.js older than 22. |
 | 2 | Configuration error: no configuration, invalid configuration, a target or an entry with an error, a refused access. |
-| 3 | Network, authentication or host key error, or a trust store that cannot be used. |
+| 3 | Network, authentication, credential or host key error, or a trust store that cannot be used. |
+| 5 | The destination policy refuses the destination, or cannot be used. |
 | 64 | Command line error. |
+| 130 | Stopped by a signal (`pigeon doctor`). |
 
-Codes 4 to 6 and 130 are reserved for later versions.
+Codes 4 and 6 are reserved for later versions.
 
 ## Security policy
 
 The command reads only the `.vscode/sftp.json` of the workspace, the trust
-store, and the files that the policy below allows. The configuration cannot extend this policy.
+store, the destination policy (`pigeon doctor`), and the files that the policy
+below allows. The configuration cannot extend this policy.
 There is no user setting for it in this version.
 
 | Configuration | Allowed | Otherwise |
@@ -267,7 +427,7 @@ There is no user setting for it in this version.
 | `context` | A folder in the workspace (real path) | `ACCESS_REFUSED` |
 | `ignore` file | An existing regular file in the workspace, 1 MiB at most, without a private key | `ACCESS_REFUSED` |
 | `sshConfigPath` | `~/.ssh/config`, or a file in the workspace, by an absolute path or `~/`, 1 MiB at most, without a private key. A missing `~/.ssh/config` is an empty one; another missing file gives `SSH_CONFIG_MISSING`. | `ACCESS_REFUSED` |
-| `privateKeyPath`, `localPrivateKeyPath` of a hop, `IdentityFile` of the SSH config | A path in `~/.ssh`. The file is never opened. The `privateKeyPath` of a hop, read on the preceding server, is not checked. | `ACCESS_REFUSED` |
+| `privateKeyPath`, `localPrivateKeyPath` of a hop, `IdentityFile` of the SSH config | A path in `~/.ssh`. Only `pigeon doctor` opens the file, as a regular file of 1 MiB at most, without following a final link, once the destination policy allows the destination. The `privateKeyPath` of a hop, read on the preceding server, is not checked, and `pigeon doctor` refuses it. | `ACCESS_REFUSED` |
 | `agent` | The value of `SSH_AUTH_SOCK` | `ACCESS_REFUSED` |
 | Environment variables | `SSH_AUTH_SOCK` only | `ACCESS_REFUSED` |
 | `remote` | Not supported | `REMOTE_UNSUPPORTED` |
@@ -290,13 +450,22 @@ There is no user setting for it in this version.
 
 ## Limitations
 
-- No transfer. `pigeon trust` is the only command that connects, to the first
-  server of one target, for the key exchange only. A target refused by the
-  policy (for example with `remote` or more than one hop) gets no connection.
+- No transfer and no remote change. `pigeon trust` connects to the first
+  server of one target, for the key exchange only; `pigeon doctor` connects to
+  the destinations that the destination policy allows. A target refused by the
+  security policy (for example with `remote` or more than one hop) gets no
+  connection.
+- No FTP for `pigeon doctor`.
+- `pigeon doctor` refuses a remote path that is a symbolic link, even to a
+  folder.
+- An SSH agent that asks for its own confirmation (`ssh-add -c`, a fingerprint
+  reader) is outside the control of the command: the agent may still show its
+  prompt.
 - Chains of more than one hop, and the `remote` key, are not supported.
 - No user permissions: the policy is fixed.
 - Windows is not qualified. There, the trust store is checked as on other
-  systems except for its owner and modes, which Windows does not report.
+  systems except for its owner and modes, which Windows does not report, and
+  `pigeon doctor` is refused (`PLATFORM_UNSUPPORTED`).
 - The check of the Node.js version runs only if the bundle loads.
 - The checks of a path and the opening of a file are separate steps. The
   opened file is compared with the checked one, and the real path of each

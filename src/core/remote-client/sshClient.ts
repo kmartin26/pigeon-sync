@@ -153,6 +153,17 @@ export default class SSHClient extends RemoteClient {
   // The open streams to the SSH agent.
   private readonly agentStreams: Set<any> = new Set();
 
+  constructor(option: ConnectOption) {
+    super(option);
+    // An end of the library ends the client with its mark. Listening here,
+    // before the owner of the client subscribes to its disconnection, gives
+    // this error to a connection that is still opening, rather than the end
+    // that the owner asks in turn.
+    this._client
+      .on('close', () => this._endFromLibrary(closedByLibrary()))
+      .on('end', () => this._endFromLibrary(closedByLibrary()));
+  }
+
   _initClient() {
     return new Client();
   }
@@ -522,8 +533,6 @@ export default class SSHClient extends RemoteClient {
           this._endFromLibrary(error);
           reject(error);
         })
-        .on('close', () => this._endFromLibrary(closedByLibrary()))
-        .on('end', () => this._endFromLibrary(closedByLibrary()))
         .connect({
           keepaliveInterval: 1000 * 30, // 30 secs, original
           // keepaliveInterval: 1000 * 600, // 10 mins

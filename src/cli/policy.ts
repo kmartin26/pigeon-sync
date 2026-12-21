@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { ConfigAccess, ConfigPorts, Logger } from '../core/ports';
-import { CliError, accessRefused } from './errors';
+import { CliError, EXIT_NETWORK, accessRefused } from './errors';
 import { Allowed, isInside, RealPath, RealPathError, realPathOf, walkOf } from './realPath';
 import { readRegularFile, ReadRefused } from './safeRead';
 
@@ -28,6 +28,10 @@ export interface CliPorts {
   workspaceAllowed: Allowed;
   // The warnings recorded since the last call.
   takeWarnings(): CliWarning[];
+  // Reads a private key that the configuration names, for a command that
+  // connects: its real path, computed again now, must be in ~/.ssh. Throws a
+  // CliError CREDENTIALS_INVALID, whose message names no path.
+  readPrivateKey(target: string): string;
 }
 
 // The only environment variable that a configuration may name.
@@ -205,8 +209,40 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
     }
   }
 
+  function readPrivateKey(target: string): string {
+    const refused = (reason: string) =>
+      new CliError('CREDENTIALS_INVALID', `A private key of the configuration cannot be used: ${reason}.`, EXIT_NETWORK);
+    if (!path.isAbsolute(target)) {
+      throw refused('it is named by a relative path');
+    }
+    let real: RealPath;
+    try {
+      real = realPathOf(target, {
+        folders: sshFolder ? [sshFolder] : [],
+        paths: sshFolderWalk ? sshFolderWalk.paths : [],
+      });
+    } catch (error) {
+      if (error instanceof RealPathError) {
+        throw refused(error.message);
+      }
+      throw error;
+    }
+    if (!sshFolder || real.outside || !isInside(real.path, sshFolder)) {
+      throw refused('it is outside ~/.ssh');
+    }
+    try {
+      return readRegularFile(real, false);
+    } catch (error) {
+      if (error instanceof ReadRefused) {
+        throw refused(error.message);
+      }
+      throw error;
+    }
+  }
+
   return {
     workspaceAllowed,
+    readPrivateKey,
     ports: {
       logger,
       // Never reached: the policy refuses `remote` first.
