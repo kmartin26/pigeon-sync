@@ -2,7 +2,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { utils } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 const {
   fingerprintOf,
   keyTypeOf,
@@ -27,7 +27,7 @@ const childProcess = require('child_process');
 
 // Keys are generated at test time, so no key is committed.
 function publicKey(type, bits) {
-  const pair = utils.generateKeyPairSync(type, bits ? { bits } : undefined);
+  const pair = generateKeyPair(type, bits ? { bits } : undefined);
   const [keyType, base64] = pair.public.split(' ');
   return { type: keyType, base64, blob: Buffer.from(base64, 'base64'), line: `${keyType} ${base64}` };
 }
@@ -233,7 +233,7 @@ describe('the format of the store', () => {
   test('a public key given by the user', () => {
     expect(parseHostKeyText(`${ed25519.line} user@host`).type).toBe('ssh-ed25519');
     expect(parseHostKeyText(`  ${rsa.line}  `).type).toBe('ssh-rsa');
-    const privateKey = utils.generateKeyPairSync('ed25519').private;
+    const privateKey = generateKeyPair('ed25519').private;
     for (const text of ['', ed25519.base64, `ssh-rsa ${ed25519.base64}`, privateKey, `ssh-dss ${ed25519.base64}`]) {
       expect(parseHostKeyText(text)).toBeNull();
     }

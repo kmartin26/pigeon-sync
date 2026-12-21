@@ -2,7 +2,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { utils } = require('ssh2');
+const { generateKeyPair } = require('../helper/sshKeys');
 const host = require('../../src/host');
 const { default: logger } = require('../../src/logger');
 const {
@@ -73,7 +73,7 @@ describe('strict', () => {
 
   test('verifies against the trust store of the user', () => {
     setting({ globalValue: 'strict' });
-    const key = utils.generateKeyPairSync('ed25519').public;
+    const key = generateKeyPair('ed25519').public;
     const blob = Buffer.from(key.split(' ')[1], 'base64');
     const verifier = createHostKeyPolicy().verifier();
     expect(verifier.verify({ host: 'ssh.example.com', port: 22 }, blob)).toMatchObject({ trusted: false, code: 'HOST_KEY_UNKNOWN' });

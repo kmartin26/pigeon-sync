@@ -12,7 +12,6 @@ import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { utils as sshUtils } from 'ssh2';
 import SSHClient from '../../src/core/remote-client/sshClient';
 import { ErrorCode } from '../../src/core/remote-client/remoteClient';
 import {
@@ -25,6 +24,7 @@ import {
 } from '../../src/core/hostKeys';
 
 const { PASSWORD, SERVERS, BASTION, SFTP_ADDRESS, greets } = require('./servers');
+const { generateKeyPair } = require('../helper/sshKeys');
 
 const SFTP = { container: SERVERS.sftp.container, port: SERVERS.sftp.port };
 // The address of the bastion on the network of the servers.
@@ -187,7 +187,7 @@ function store(name: string, entries: Array<[string, string]>): string {
   return file;
 }
 
-const anotherKey = () => sshUtils.generateKeyPairSync('ed25519').public;
+const anotherKey = () => generateKeyPair('ed25519').public;
 
 async function connect(option: any, file: string) {
   const client = new SSHClient(option);
