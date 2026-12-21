@@ -7,8 +7,7 @@ import RemoteClient, { ErrorCode, ConnectOption, Config } from './remoteClient';
 import localFs from '../localFs';
 import { FileSystem, RemoteFileSystem, SFTPFileSystem } from '../fs';
 import { HostKeyEndpoint, HostKeyVerifier, Logger } from '../ports';
-import { normalizedPort } from '../config/identity';
-import { hostKeyEndpoint } from '../hostKeys/endpoint';
+import { hostKeyEndpointOf } from './endpointOf';
 import CustomError from '../customError';
 import { limitOpenHandles, normalizeLimit } from './openHandleLimit';
 
@@ -19,19 +18,40 @@ export function isEncryptedKeyWithoutPassphrase(privateKey: string): boolean {
   return parsed instanceof Error && /no passphrase given/.test(parsed.message);
 }
 
-// The server that ssh2 reaches with these options (ssh2/lib/client.js,
-// `connect`), named as destinationIdentity names it: through a forwarded
-// socket, the host and the port given to `forwardOut`; otherwise `hostname`,
-// `host` or localhost, on `port` or 22. Null when the trust store cannot name
-// it.
-export function hostKeyEndpointOf(option: any): HostKeyEndpoint | null {
-  const forwarded = option.sock !== undefined && option.sock !== null;
-  const host = forwarded ? option.host : option.hostname || option.host || 'localhost'; // DevSkim: ignore DS162092
-  const port = forwarded ? normalizedPort(option.port) : normalizedPort(option.port, 22);
-  if (typeof host !== 'string' || port === null || hostKeyEndpoint(host, port) === null) {
-    return null;
+export { hostKeyEndpointOf };
+
+// Tells the kind of a failure without its text: the `level` that ssh2 gives
+// its errors ('client-socket', 'client-timeout', 'client-authentication'...),
+// or the step that failed. The message is not changed.
+function withLevel(error: any, level: string) {
+  if (error !== null && typeof error === 'object') {
+    error.level = level;
   }
-  return { host, port };
+  return error;
+}
+
+// The end of a connection that comes from the library (the server or a hop
+// closed it), with the message of any other end.
+function closedByLibrary(): Error {
+  return withLevel(new Error('The connection was closed'), 'connection-closed');
+}
+
+// The error of ssh2 for a connection, with the host in its message, and its
+// `level`. Its `code` is kept as `sshCode`, never as `code`: the error also
+// ends the connection, and the listeners of the end read a numeric `code` as
+// the status of an SFTP request (2 is a missing file for SFTP, and the reason
+// PROTOCOL_ERROR of an SSH disconnection).
+function connectionError(host: string, cause: any): Error {
+  const error: any = new Error(`[${host}]: ${cause && cause.message}`);
+  if (cause !== null && typeof cause === 'object') {
+    if (typeof cause.level === 'string') {
+      error.level = cause.level;
+    }
+    if (typeof cause.code === 'string' || typeof cause.code === 'number') {
+      error.sshCode = cause.code;
+    }
+  }
+  return error;
 }
 
 // The `hostVerifier` of one ssh2 connection. It answers at once (ssh2 then
@@ -237,9 +257,9 @@ export default class SSHClient extends RemoteClient {
           throw error;
         }
         // Without this hop, the next ones cannot be reached.
-        client.onDisconnected(() => this.end());
+        client.onDisconnected(() => this.end(closedByLibrary()));
         if (client._isEnded) {
-          this.end();
+          this.end(closedByLibrary());
         }
       }
 
@@ -431,8 +451,9 @@ export default class SSHClient extends RemoteClient {
       try {
         ({ address } = await dns.lookup(host, family));
       } catch (err) {
-        const error = new Error(
-          `[${option.host}]: Error while looking up IPv${family} address for '${host}': ${err}`
+        const error = withLevel(
+          new Error(`[${option.host}]: Error while looking up IPv${family} address for '${host}': ${err}`),
+          'client-dns'
         );
         this.end(error);
         throw error;
@@ -497,12 +518,12 @@ export default class SSHClient extends RemoteClient {
           const error =
             refusal !== undefined
               ? new CustomError(ErrorCode.HOST_KEY_REFUSED, refusal)
-              : new Error(`[${option.host}]: ${err.message}`);
+              : connectionError(option.host, err);
           this._endFromLibrary(error);
           reject(error);
         })
-        .on('close', () => this._endFromLibrary())
-        .on('end', () => this._endFromLibrary())
+        .on('close', () => this._endFromLibrary(closedByLibrary()))
+        .on('end', () => this._endFromLibrary(closedByLibrary()))
         .connect({
           keepaliveInterval: 1000 * 30, // 30 secs, original
           // keepaliveInterval: 1000 * 600, // 10 mins
@@ -530,7 +551,7 @@ export default class SSHClient extends RemoteClient {
     return new Promise((resolve, reject) => {
       client.sftp((err, sftp) => {
         if (err) {
-          reject(err);
+          reject(withLevel(err, 'sftp-subsystem'));
         }
 
         resolve(sftp);
@@ -584,7 +605,7 @@ export default class SSHClient extends RemoteClient {
         dstPort,
         (error, stream) => {
           if (error) {
-            return reject(error);
+            return reject(withLevel(error, 'hop-forward'));
           }
 
           resolve(stream);
