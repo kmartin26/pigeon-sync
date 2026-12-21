@@ -5,7 +5,7 @@ import { FileEntry, FileType } from './fileSystem';
 // has no entries.
 
 // Two names that a file system can take for the same file. The sync uses the
-// same rules (`fileHandlers/transfer/syncPlan.ts`).
+// same rules (`core/sync/syncPlan.ts`).
 function collisionKey(name: string): string {
   return name.normalize('NFC').toLowerCase();
 }

@@ -36,6 +36,9 @@ const REQUIRED = [
   'src/core/remote-client/remoteClient.ts',
   'src/core/remote-client/sshClient.ts',
   'src/core/remote-client/ftpClient.ts',
+  'src/core/sync/compare.ts',
+  'src/core/sync/syncPlan.ts',
+  'src/core/sync/syncExecutor.ts',
 ];
 
 function independentFiles() {

@@ -8,14 +8,14 @@ import {
   RemoteFileSystem,
   TransferDirection,
   TransferOption,
-} from '../../core';
-import { IgnoreFn, IgnoreSide } from '../../core/fileService';
-import { OnEnd } from '../../core/endEvent';
-import { DocumentHost } from '../../core/ports';
-import { isTempName } from '../../core/tempFile';
-import { isConfigTransfer, realpath } from '../../core/configFile';
-import { isSafeName, isWindowsName, unsafeNameError } from '../../core/fileName';
-import { isFileModified } from './transfer';
+} from '..';
+import { IgnoreFn, IgnoreSide } from '../fileService';
+import { OnEnd } from '../endEvent';
+import { DocumentHost } from '../ports';
+import { isTempName } from '../tempFile';
+import { isConfigTransfer, realpath } from '../configFile';
+import { isSafeName, isWindowsName, unsafeNameError } from '../fileName';
+import { isFileModified } from './compare';
 
 /*
  * A sync is planned before anything is changed. The plan reads the two file
