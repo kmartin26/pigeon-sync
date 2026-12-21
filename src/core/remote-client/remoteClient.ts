@@ -138,16 +138,40 @@ export default abstract class RemoteClient {
     return this._doConnect({ ...connectOption, password }, config);
   }
 
+  // The callback runs in an event of the library: see `_fromLibrary`.
   onDisconnected(cb) {
     this._client
       .on('end', () => {
-        cb('end');
+        this._fromLibrary(() => cb('end'));
       })
       .on('close', () => {
-        cb('close');
+        this._fromLibrary(() => cb('close'));
       })
       .on('error', err => {
-        cb('error');
+        this._fromLibrary(() => cb('error'));
       });
+  }
+
+  // Ends the client from an event of the library.
+  protected _endFromLibrary(error?: Error) {
+    this._fromLibrary(() => this.end(error));
+  }
+
+  // Runs an action in an event of the library, which goes on after its
+  // listeners: ssh2, for example, fails its requests and cleans its channels
+  // after `close`. An exception of the action, such as the one of a listener of
+  // the end, is thrown once the library returns.
+  protected _fromLibrary(action: () => void) {
+    try {
+      action();
+    } catch (failure) {
+      this._throwLater(failure);
+    }
+  }
+
+  protected _throwLater(failure: unknown) {
+    process.nextTick(() => {
+      throw failure;
+    });
   }
 }

@@ -295,6 +295,23 @@ describe('SSHClient end of a connection with hops', () => {
     expect(dropped.isDropped).toBe(true);
   });
 
+  test('a listener that throws on the close of a hop lets ssh2 go on, and its exception is thrown after it', async () => {
+    const throwLater = jest.spyOn(SSHClient.prototype, '_throwLater').mockImplementation(() => undefined);
+    const client = await connect();
+    const [hop] = client.hoppingClients;
+    hop.onEnd(() => {
+      throw new Error('listener');
+    });
+    // The client of the hop is created after the one of the target.
+    const after = jest.fn();
+    clients[1].on('close', after);
+
+    expect(() => clients[1].emit('close')).not.toThrow();
+    expect(after).toHaveBeenCalled();
+    expect(throwLater).toHaveBeenCalledWith(new Error('listener'));
+    expect(client.isClosed).toBe(true);
+  });
+
   test('fails the SFTP requests sent after a forced end, also by the streams already open', async () => {
     const client = await connect();
     // A stream keeps the channel itself.

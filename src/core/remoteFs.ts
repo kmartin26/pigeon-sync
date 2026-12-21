@@ -91,14 +91,18 @@ export class RemoteConnection {
     const connectOption = Object.assign({}, option);
     let FsConstructor: typeof SFTPFileSystem | typeof FTPFileSystem;
     if (option.protocol === 'sftp') {
+      // ssh2 logs in the middle of its work, for example before it calls the
+      // callback of an answer: the logger gets the line once ssh2 returns, so
+      // that a logger that closes the session does not interrupt it.
+      const debugLater = (message: string) => process.nextTick(() => logger.debug(message));
       connectOption.debug = function debug(str) {
         const log = str.match(/^DEBUG(?:\[SFTP\])?: (.*?): (.*?)$/);
 
         if (log) {
           if (log[1] === 'Parser') return;
-          logger.debug(`${log[1]}: ${log[2]}`);
+          debugLater(`${log[1]}: ${log[2]}`);
         } else {
-          logger.debug(str);
+          debugLater(str);
         }
       };
       FsConstructor = SFTPFileSystem;

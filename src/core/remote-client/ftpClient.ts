@@ -180,7 +180,7 @@ export default class FTPClient extends RemoteClient {
           resolve();
         })
         .on('error', err => {
-          this.end(err);
+          this._endFromLibrary(err);
           reject(err);
         })
         .connect({

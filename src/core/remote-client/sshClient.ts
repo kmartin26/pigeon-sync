@@ -498,11 +498,11 @@ export default class SSHClient extends RemoteClient {
             refusal !== undefined
               ? new CustomError(ErrorCode.HOST_KEY_REFUSED, refusal)
               : new Error(`[${option.host}]: ${err.message}`);
-          this.end(error);
+          this._endFromLibrary(error);
           reject(error);
         })
-        .on('close', () => this.end())
-        .on('end', () => this.end())
+        .on('close', () => this._endFromLibrary())
+        .on('end', () => this._endFromLibrary())
         .connect({
           keepaliveInterval: 1000 * 30, // 30 secs, original
           // keepaliveInterval: 1000 * 600, // 10 mins

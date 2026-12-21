@@ -8,6 +8,7 @@ const { TransferTask, TransferDirection, FileType } = require('../../src/core');
 const { default: FileService } = require('../../src/core/fileService');
 const { default: SSHClient } = require('../../src/core/remote-client/sshClient');
 const { default: FTPClient } = require('../../src/core/remote-client/ftpClient');
+const { default: RemoteClient } = require('../../src/core/remote-client/remoteClient');
 const { default: localFs } = require('../../src/core/localFs');
 const { default: app } = require('../../src/app');
 const host = require('../../src/host');
@@ -1231,6 +1232,57 @@ describe('sessions', () => {
     ]);
     expect(ftp.getClient().isClosed).toBe(true);
     expect(ftp.getClient().isDropped).toBe(false);
+  });
+
+  test.each(['sftp', 'ftp'])(
+    'a listener that throws on a %s disconnection lets the library go on, and its exception is thrown after it',
+    async protocol => {
+      const throwLater = jest.spyOn(RemoteClient.prototype, '_throwLater').mockImplementation(() => undefined);
+      const session = new ConnectionSession();
+      const service = createService({ protocol }, portsOf(session));
+      let fs;
+      if (protocol === 'sftp') {
+        fs = await open(service);
+      } else {
+        const { promise } = start(service);
+        await flush();
+        clients[0].emit('ready');
+        fs = await promise;
+      }
+      fs.getClient().onEnd(() => {
+        throw new Error('listener');
+      });
+      const waiting = jest.fn();
+      fs.getClient().onEnd(waiting);
+      // The work of the library after its event (ssh2 fails its requests).
+      const after = jest.fn();
+      clients[0].on('close', after);
+
+      expect(() => clients[0].emit('close')).not.toThrow();
+      expect(after).toHaveBeenCalled();
+      expect(waiting).toHaveBeenCalled();
+      expect(throwLater).toHaveBeenCalledWith(new Error('listener'));
+      expect(fs.getClient().isClosed).toBe(true);
+    }
+  );
+
+  test('a logger that closes the session gets the lines of ssh2 once ssh2 returns', async () => {
+    const session = new ConnectionSession();
+    const debug = jest.fn(message => {
+      if (/Received STATUS/.test(message)) {
+        session.close();
+      }
+    });
+    const ports = { ...createCorePorts(), session, logger: { ...logger, debug } };
+    const fs = await open(createService({}, ports));
+    const option = clients[0].connect.mock.calls[0][0];
+
+    // ssh2 logs an answer, then calls its callback in the same call.
+    option.debug('DEBUG[SFTP]: Inbound: Received STATUS (id:1, 0, "OK")');
+    expect(fs.getClient().isClosed).toBe(false);
+    await flush();
+    expect(debug).toHaveBeenCalledWith('Inbound: Received STATUS (id:1, 0, "OK")');
+    expect(fs.getClient().isDropped).toBe(true);
   });
 
   // An SFTP channel with the streams of ssh2. It answers at once, except the

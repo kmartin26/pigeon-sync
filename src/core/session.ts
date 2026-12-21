@@ -65,7 +65,9 @@ export class ConnectionSession {
   //   connected to. The operations, requests and streams in progress or
   //   waiting fail. Nothing of the connection remains, with one limit: on
   //   Windows, ssh2 gets the stream to a Cygwin agent once their negotiation
-  //   ends, so a Cygwin agent that never answers it keeps its socket open.
+  //   ends, so a Cygwin agent that never answers it keeps its socket open, and
+  //   a request already sent to the agent can still open a socket of this
+  //   negotiation after the close.
   // - FTP: the connection ends as on its last release, through the ftp
   //   library. The commands waiting in its queue are still sent, and the
   //   connection closes once the server answers them; a server that never
@@ -79,7 +81,8 @@ export class ConnectionSession {
   // ends as usual. A prompt that a port has shown is not withdrawn: its answer
   // is no longer used. An exception of a listener of the end does not keep the
   // other listeners or connections from ending: the first one is thrown once
-  // every connection is ended.
+  // every connection is ended. When the library reports the end itself, the
+  // exception is thrown once the library returns.
   close() {
     if (this.closed) {
       return;
