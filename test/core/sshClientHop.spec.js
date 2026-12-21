@@ -329,3 +329,167 @@ describe('SSHClient end of a connection with hops', () => {
     expect(sftp.readdir).toBe(readdir);
   });
 });
+
+describe('SSHClient forced end while it connects', () => {
+  const dns = require('dns');
+  const net = require('net');
+  const os = require('os');
+  const path = require('path');
+  const fs = require('fs');
+  const { PassThrough } = require('stream');
+  const ssh2 = require('ssh2');
+  let clients;
+
+  beforeEach(() => {
+    clients = [];
+    jest.spyOn(SSHClient.prototype, '_initClient').mockImplementation(() => {
+      // Never ready: the connection stays in progress.
+      const client = new EventEmitter();
+      client.connect = jest.fn();
+      client.end = jest.fn();
+      client.destroy = jest.fn();
+      clients.push(client);
+      return client;
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+
+  function start(extra, config = {}) {
+    const option = { host: 'name.example', port: 22, username: 'user', password: 'p', ...extra };
+    const client = new SSHClient(option);
+    let result = 'pending';
+    client.connect(option, { askForPasswd: jest.fn().mockResolvedValue(undefined), logger, ...config }).then(
+      () => {
+        result = 'open';
+      },
+      error => {
+        result = error.message;
+      }
+    );
+    return { client, state: () => result };
+  }
+
+  function holdLookup() {
+    const answers = [];
+    const lookup = jest.spyOn(dns.promises, 'lookup').mockImplementation(
+      () => new Promise((resolve, reject) => answers.push({ resolve, reject }))
+    );
+    return { lookup, answers };
+  }
+
+  test.each([
+    ['forceIPv4', 4],
+    ['forceIPv6', 6],
+  ])('with %s, does not connect when the host is found after a forced end', async (key, family) => {
+    const { lookup, answers } = holdLookup();
+    const { client, state } = start({ [key]: true });
+    await flush();
+    expect(lookup).toHaveBeenCalledWith('name.example', family);
+    expect(clients[0].connect).not.toHaveBeenCalled();
+
+    client.end(undefined, true);
+    await flush();
+    expect(state()).toBe('The connection was closed');
+    answers[0].resolve({ address: '192.0.2.1', family });
+    await flush();
+    expect(clients[0].connect).not.toHaveBeenCalled();
+  });
+
+  test('with one address family forced, connects to the address found, and verifies the key of the name', async () => {
+    const { answers } = holdLookup();
+    const verify = jest.fn(() => ({ trusted: true }));
+    start({ forceIPv4: true }, { hostKeyVerifier: { verify } });
+    await flush();
+    answers[0].resolve({ address: '192.0.2.1', family: 4 });
+    await flush();
+
+    const [option] = clients[0].connect.mock.calls[0];
+    expect(option).toMatchObject({ host: '192.0.2.1', hostname: '192.0.2.1', forceIPv4: false, forceIPv6: false });
+    expect(option.hostVerifier(Buffer.from('key'))).toBe(true);
+    expect(verify).toHaveBeenCalledWith({ host: 'name.example', port: 22 }, Buffer.from('key'));
+  });
+
+  test('with one address family forced, reports a host that is not found', async () => {
+    const { answers } = holdLookup();
+    const { client, state } = start({ forceIPv6: true });
+    await flush();
+    answers[0].reject(new Error('getaddrinfo ENOTFOUND name.example'));
+    await flush();
+
+    expect(state()).toBe(
+      "[name.example]: Error while looking up IPv6 address for 'name.example': Error: getaddrinfo ENOTFOUND name.example"
+    );
+    expect(clients[0].connect).not.toHaveBeenCalled();
+    expect(client.isClosed).toBe(true);
+  });
+
+  test.each([
+    ['both address families', { forceIPv4: true, forceIPv6: true }],
+    ['no address family', {}],
+  ])('with %s forced, lets ssh2 connect to the name', async (name, extra) => {
+    const lookup = jest.spyOn(dns.promises, 'lookup');
+    start(extra);
+    await flush();
+
+    expect(lookup).not.toHaveBeenCalled();
+    expect(clients[0].connect.mock.calls[0][0]).toMatchObject({ host: 'name.example', ...extra });
+  });
+
+  test('destroys the streams to an agent that does not answer on a forced end', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-'));
+    const socketPath = path.join(dir, 'agent.sock');
+    const accepted = [];
+    // An agent that reads the requests and never answers.
+    const agentServer = net.createServer(socket => {
+      accepted.push(socket);
+      socket.on('error', () => undefined);
+      socket.resume();
+    });
+    await new Promise(resolve => agentServer.listen(socketPath, resolve));
+    try {
+      const { client } = start({ password: undefined, agent: socketPath });
+      await flush();
+      const [option] = clients[0].connect.mock.calls[0];
+      let answer;
+      option.agent.getIdentities(error => {
+        answer = error ? error.message : 'answered';
+      });
+      while (accepted.length === 0) {
+        await flush();
+      }
+      const closed = new Promise(resolve => accepted[0].once('close', resolve));
+
+      client.end(undefined, true);
+      await closed;
+      await flush();
+      expect(answer).toBe('Failed to retrieve identities from agent');
+    } finally {
+      accepted.forEach(socket => socket.destroy());
+      await new Promise(resolve => agentServer.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('destroys a stream to the agent that comes after a forced end, and keeps the streams after an end that is not forced', async () => {
+    const pending = [];
+    jest.spyOn(ssh2, 'createAgent').mockImplementation(() => ({ getStream: cb => pending.push(cb) }));
+    const dropped = start({ agent: '/agent.sock' });
+    const ended = start({ agent: '/agent.sock' });
+    await flush();
+    const answers = [];
+    clients.forEach(fake => fake.connect.mock.calls[0][0].agent.getStream((error, stream) => answers.push(error ? error.message : stream)));
+
+    dropped.client.end(undefined, true);
+    ended.client.end();
+    const streams = [new PassThrough(), new PassThrough()];
+    pending.forEach((cb, index) => cb(null, streams[index]));
+
+    expect(streams.map(stream => stream.destroyed)).toEqual([true, false]);
+    expect(answers).toEqual(['The connection was closed', streams[1]]);
+  });
+});

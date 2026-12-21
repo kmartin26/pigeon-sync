@@ -61,8 +61,9 @@ export class ConnectionSession {
   // a request that waits for a connection fails.
   //
   // - SFTP (and its hops): the sockets are destroyed, also while they connect,
-  //   and the operations, requests and streams in progress or waiting fail.
-  //   Nothing of the connection remains.
+  //   with the streams to the SSH agent; a host still looked up is not
+  //   connected to. The operations, requests and streams in progress or
+  //   waiting fail. Nothing of the connection remains.
   // - FTP: the connection ends as on its last release, through the ftp
   //   library. The commands waiting in its queue are still sent, and the
   //   connection closes once the server answers them; a server that never

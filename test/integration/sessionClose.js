@@ -4,23 +4,27 @@
 //
 //   node test/integration/sessionClose.js <folder with an empty ssh_config> <port of a silent listener>
 //     <port of a stalled FTP server> <port of the connections to keep opening> <port of a silent SFTP server>
+//     <socket of a silent SSH agent>
 //
 // In one session, it opens an SFTP and an FTP connection to the disposable
-// servers, then starts an SSH and an FTP connection to the listener, which
-// never answers, and an SSH connection whose TCP connection never completes
-// (its `connect` is held by this process). It lists a folder on the SFTP
-// server that never answers the requests, and starts there an upload that
-// appends, which waits for the size of its file. On the SFTP server, it
-// uploads and downloads a file as a transfer does, with the file kept open,
-// then opens a download without reading it, and an upload whose source sends
-// nothing. On the stalled FTP server, which answers MKD once the parent tells
-// it, it creates folders on two connections: through the library, one MKD in
-// progress and one in the queue of the library (user `stall-queue`); through
-// the file system, one MKD in progress (user `stall-fs`). It prints `opening`
-// and waits for a line on stdin, then closes the session three times, sends a
-// request on the closed SFTP connection, and prints `ftp waiting` with the
-// state of the FTP commands. Each event is a JSON line on stdout. Nothing ends
-// the process but the end of its connections and timers.
+// servers, then starts connections that are still opening when the session
+// closes: an SSH and an FTP connection to the listener, which never answers;
+// an SSH connection whose TCP connection never completes (its `connect` is
+// held by this process); an SSH connection to a host whose lookup is held
+// until the session is closed; an SSH connection to the SFTP server that never
+// answers the requests, which waits for the silent agent. It lists a folder on
+// that server, and starts there an upload that appends, which waits for the
+// size of its file. On the SFTP server, it uploads and downloads a file as a
+// transfer does, with the file kept open, then opens a download without
+// reading it, and an upload whose source sends nothing. On the stalled FTP
+// server, which answers MKD once the parent tells it, it creates folders on
+// two connections: through the library, one MKD in progress and one in the
+// queue of the library (user `stall-queue`); through the file system, one MKD
+// in progress (user `stall-fs`). It prints `opening` and waits for a line on
+// stdin, then closes the session three times, sends a request on the closed
+// SFTP connection, and prints `ftp waiting` with the state of the FTP
+// commands. Each event is a JSON line on stdout. Nothing ends the process but
+// the end of its connections and timers.
 
 'use strict';
 
@@ -30,13 +34,34 @@ const { PassThrough, Readable } = require('stream');
 const { installEditorGuard, ROOT } = require('../core/editorGuard');
 const { PASSWORD, SERVERS } = require('./servers');
 
+// The lookups of this host wait until the session is closed, then find the
+// listener. Set before ssh2 is loaded: it keeps its own `lookup`.
+const HELD_HOST = 'held.invalid';
+const dns = require('dns');
+const heldLookups = [];
+const promisesLookup = dns.promises.lookup;
+dns.promises.lookup = function (host, ...rest) {
+  if (host !== HELD_HOST) {
+    return promisesLookup.call(this, host, ...rest);
+  }
+  return new Promise(resolve => heldLookups.push(() => resolve(promisesLookup.call(dns.promises, '127.0.0.1', ...rest)))); // DevSkim: ignore DS162092
+};
+const callbackLookup = dns.lookup;
+dns.lookup = function (host, ...rest) {
+  if (host !== HELD_HOST) {
+    return callbackLookup.call(this, host, ...rest);
+  }
+  heldLookups.push(() => callbackLookup.call(dns, '127.0.0.1', ...rest)); // DevSkim: ignore DS162092
+  return undefined;
+};
+
 installEditorGuard();
 
 // `src/core` must be loaded first: the modules import each other.
 const { FileService } = require(path.join(ROOT, 'src/core'));
 const { ConnectionSession } = require(path.join(ROOT, 'src/core/session'));
 
-const [dir, listenerPort, stalledPort, heldPort, mutePort] = process.argv.slice(2);
+const [dir, listenerPort, stalledPort, heldPort, mutePort, agentPath] = process.argv.slice(2);
 
 // The connections to the held port never connect, nor fail: they stay in the
 // state of a TCP connection in progress, which defers an `end`. ssh2 gives the
@@ -138,9 +163,11 @@ process.once('beforeExit', () => {
     ['sftp', listenerPort],
     ['ftp', listenerPort],
     ['sftp', heldPort],
+    ['sftp', listenerPort, { host: HELD_HOST, forceIPv4: true }],
+    ['sftp', mutePort, { username: 'agent', password: undefined, agent: agentPath }],
   ];
-  const pending = opening.map(([protocol, port]) => {
-    const service = createService({ protocol, port: Number(port), remotePath: '/' });
+  const pending = opening.map(([protocol, port, config]) => {
+    const service = createService({ protocol, port: Number(port), remotePath: '/', ...config });
     return service.getRemoteFileSystem(service.getConfig()).then(
       () => 'open',
       error => error.message
@@ -204,8 +231,8 @@ process.once('beforeExit', () => {
   const singleFs = await single.getRemoteFileSystem(single.getConfig());
   command('file system', singleFs.mkdir('/created'));
 
-  await until(() => held === 1);
-  print({ event: 'opening', held });
+  await until(() => held === 1 && heldLookups.length === 1);
+  print({ event: 'opening', held, lookups: heldLookups.length });
 
   await new Promise(resolve => process.stdin.once('data', resolve));
   print({ event: 'close', resources: resources() });
@@ -213,6 +240,7 @@ process.once('beforeExit', () => {
   print({ event: 'closed', resources: resources() });
   session.close();
   session.close();
+  heldLookups.splice(0).forEach(answer => answer());
   print({ event: 'pending', results: await Promise.all(pending) });
   print({ event: 'mute', result: await muteList });
   const results = {};

@@ -152,7 +152,10 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
   const mute = new Server({ hostKeys: [privateKey] }, client => {
     client.on('error', () => undefined);
     client.on('close', () => ended.push(Date.now()));
-    client.on('authentication', context => context.accept());
+    // The user `agent` signs in only with a key of the agent.
+    client.on('authentication', context =>
+      context.username === 'agent' && context.method !== 'publickey' ? context.reject(['publickey']) : context.accept()
+    );
     client.on('ready', () => {
       client.on('session', accept => {
         accept().on('sftp', acceptSftp => {
@@ -219,9 +222,19 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
   });
   const port = await listen(listener);
   const stalledPort = await listen(stalled);
+  // An SSH agent that reads the requests and never answers.
+  const agentPath = path.join(root, 'agent.sock');
+  const agentClosed: number[] = [];
+  let agentRequests = 0;
+  const agent = net.createServer(socket => {
+    socket.on('error', () => undefined);
+    socket.on('data', () => agentRequests++);
+    socket.on('close', () => agentClosed.push(Date.now()));
+  });
+  await new Promise(resolve => agent.listen(agentPath, resolve));
 
   const ports = [port, stalledPort, heldPort, mutePort].map(String);
-  const child = spawn(process.execPath, [path.join(__dirname, 'sessionClose.js'), root, ...ports], {
+  const child = spawn(process.execPath, [path.join(__dirname, 'sessionClose.js'), root, ...ports, agentPath], {
     env: { ...process.env, HOME: root, USERPROFILE: root },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -241,7 +254,8 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     child.on('exit', code => resolve({ code, at: Date.now() }))
   );
   const find = (event: string) => events.find(entry => entry.event === event);
-  const report = () => JSON.stringify({ events, accepted, ended, stalledCommands, sftpRequests, errors });
+  const report = () =>
+    JSON.stringify({ events, accepted, ended, stalledCommands, sftpRequests, agentRequests, agentClosed, errors });
 
   try {
     const deadline = Date.now() + 60000;
@@ -250,6 +264,7 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
       accepted.length === 2 &&
       sftpRequests.includes('OPENDIR') &&
       sftpRequests.includes('FSTAT') &&
+      agentRequests > 0 &&
       ['stall-queue MKD', 'stall-fs MKD'].every(command => stalledCommands.includes(command));
     while (!ready() && !find('error') && Date.now() < deadline) {
       await delay(50);
@@ -259,6 +274,9 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     expect(sftpRequests).toContain('OPENDIR');
     // The upload that appends waits for the size of its file.
     expect(sftpRequests).toContain('FSTAT');
+    // The connection of the user `agent` waits for the agent.
+    expect(agentRequests).toBeGreaterThan(0);
+    expect(agentClosed).toHaveLength(0);
     // The second MKD of the library waits in its queue.
     expect(stalledCommands.filter(command => command.endsWith('MKD'))).toEqual(['stall-queue MKD', 'stall-fs MKD']);
     expect(reached).toHaveLength(0);
@@ -292,8 +310,12 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     // Transfers that keep their file open leave no listener on the connection.
     expect(find('kept').listeners).toEqual([0, 0]);
     expect(find('ftp open').entries).toContain('listed.txt');
-    // SFTP, FTP and SSH without TCP connection, still opening.
-    expect(find('pending').results).toEqual(Array(3).fill('The connection was closed'));
+    // SFTP, FTP and SSH without TCP connection, still opening; SSH whose host
+    // is still looked up, and SSH that waits for the agent.
+    expect(find('pending').results).toEqual(Array(5).fill('The connection was closed'));
+    // The lookup ends after the close, and opens nothing.
+    expect(accepted).toHaveLength(2);
+    expect([agentClosed.length, agentClosed[0] <= answeredAt]).toEqual([1, true]);
     // ssh2 fails the requests of the destroyed connection, and the close of the
     // files of its streams.
     expect(find('mute').result).toBe('No response from server');
@@ -331,5 +353,6 @@ test('a closed session leaves no SFTP connection nor timer, and ends its FTP con
     await new Promise(resolve => stalled.close(resolve));
     await new Promise(resolve => held.close(resolve));
     await new Promise(resolve => mute.close(resolve));
+    await new Promise(resolve => agent.close(resolve));
   }
 });
