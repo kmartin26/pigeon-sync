@@ -236,8 +236,13 @@ user, the agent or the checks of the connection are refused
 `localAddress`, `localPort`, `localHostname`, `localUsername`, `readyTimeout`,
 `sock`, `strictVendor`, `timeout` and `tryKeyboard`. `algorithms` may only give
 `serverHostKey`, a list of host key types. `connectTimeout` must be an integer
-from 1 to 600000 milliseconds. It also bounds the opening of the SFTP channel
-and the read of the remote path (`CONNECTION_TIMEOUT`).
+from 1 to 600000 milliseconds. The connection step, from the first connection
+to the opening of the SFTP channel, must end within the sum of the timeouts of
+the connections (`connectTimeout` of each one, or 20000 milliseconds for a hop
+without it) plus the `connectTimeout` of the configuration; the read of the
+remote path within the `connectTimeout` of the configuration
+(`CONNECTION_TIMEOUT` otherwise). Credentials that are not strings are refused
+(`CREDENTIALS_INVALID`).
 
 Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the command: it closes its
 connections and exits with 130 (`CANCELLED`). The output is written at once.

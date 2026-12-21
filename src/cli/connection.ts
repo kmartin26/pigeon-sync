@@ -89,6 +89,9 @@ function checkKey(content: string, passphrase: any, connection: number) {
   }
 }
 
+// The credentials of an entry, each one a string when it is given.
+const CREDENTIAL_KEYS = ['password', 'agent', 'privateKeyPath', 'localPrivateKeyPath', 'privateKey', 'passphrase'];
+
 // Whether the core counts the entry as giving its credentials (sshClient.ts,
 // `_hasProvideAuth`): otherwise it asks for a password. An inline key alone
 // does not count.
@@ -109,6 +112,15 @@ export function prepareCredentials(config: any, readPrivateKey: (target: string)
     }
     if (entry.passphrase === true) {
       throw interactiveRequired(connection, 'a passphrase typed by the user');
+    }
+    // ssh2 ignores a credential that is not a string: the check would pass
+    // and the connection would go on without it.
+    const wrongType = CREDENTIAL_KEYS.find(key => entry[key] != undefined && typeof entry[key] !== 'string');
+    if (wrongType !== undefined) {
+      throw networkError(
+        'CREDENTIALS_INVALID',
+        `Connection ${connection} of the configuration gives "${wrongType}" as another value than a string.`
+      );
     }
     if (!givesCredentials(entry)) {
       throw interactiveRequired(connection, 'a password');

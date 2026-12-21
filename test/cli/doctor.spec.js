@@ -147,6 +147,9 @@ describe('credentials', () => {
     ['a public key', { ...direct, privateKeyPath: '/home/u/.ssh/public' }, 'CREDENTIALS_INVALID'],
     ['a key path of the hop read on the bastion', { ...direct, hop: { host: 'h', privateKeyPath: '/home/u/.ssh/plain' } }, 'CREDENTIALS_UNSUPPORTED'],
     ['a hop without credentials', { ...direct, hop: { host: 'h', username: 'u' } }, 'AUTH_INTERACTIVE_REQUIRED'],
+    ['a password of the hop that is not a string', { ...direct, hop: { host: 'h', username: 'u', password: 123 } }, 'CREDENTIALS_INVALID'],
+    ['an agent that is not a string', { ...direct, password: undefined, agent: true }, 'CREDENTIALS_INVALID'],
+    ['a passphrase that is not a string', { ...direct, privateKeyPath: '/home/u/.ssh/plain', passphrase: 7 }, 'CREDENTIALS_INVALID'],
   ])('refuses %s, without any secret in the message', (name, config, code) => {
     const error = failure(config);
     expect(error).toMatchObject({ code, exitCode: 3 });
@@ -534,6 +537,26 @@ describe('pigeon doctor', () => {
       expect(exitCode).toBe(3);
       expect(statuses(doc)).toContain('connection failed CONNECTION_TIMEOUT');
       expect(connection.close).toHaveBeenCalledTimes(1);
+    });
+
+    test('the connection step waits for each connection, a hop without timeout as ssh2 does, then the SFTP channel', async () => {
+      const chain = { ...direct, connectTimeout: 20, hop: { host: '10.0.0.5', username: 'u', password: SECRET } };
+      await allow(chain);
+      await trust(chain);
+      const hop = await execute(['trust', '--json', '--hop', '2', '--fingerprint', fingerprint(hostKey), '--key', hostKey], chain);
+      expect(hop.exitCode).toBe(0);
+      const delays = [];
+      const realSetTimeout = global.setTimeout;
+      jest.spyOn(global, 'setTimeout').mockImplementation((callback, delay, ...rest) => {
+        delays.push(delay);
+        return realSetTimeout(callback, delay, ...rest);
+      });
+      connection.open.mockResolvedValue(remoteFs(async () => ({ type: FileType.Directory })));
+      const { exitCode } = await doctor(chain, { interrupts });
+      expect(exitCode).toBe(0);
+      // 20 for the first connection, 20000 for the hop, 20 for the channel;
+      // then 20 for the remote path.
+      expect(delays).toEqual(expect.arrayContaining([20040, 20]));
     });
 
     test('a server that never answers the lstat: CONNECTION_TIMEOUT (3), the connection is closed', async () => {
