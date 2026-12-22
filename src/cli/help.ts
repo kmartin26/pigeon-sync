@@ -16,6 +16,8 @@ Commands:
                  keys, credentials, connection (pigeon doctor --help).
   plan           Plan an upload to one target, without running it
                  (pigeon plan --help).
+  mcp            Serve list_targets, check_connection and plan_sync to an MCP
+                 client, on stdin and stdout (pigeon mcp --help).
 
 Options of the commands:
   --workspace <folder>  The workspace folder. Without it, the nearest folder
@@ -146,6 +148,32 @@ authentication or remote read error, 4 when the plan cannot be made (a path,
 a link, a conflict between the local and remote trees, or a local change
 during the plan), 5 when the destination policy refuses the destination or
 cannot be used, 130 when a signal stops it, 64 for a command line error.
+`,
+  mcp: `Usage: pigeon mcp --root <folder> [--root <folder>]...
+
+Serves the Model Context Protocol on stdin and stdout, until its client closes
+stdin. An MCP client starts it: it is not meant for a terminal. Three tools,
+which only read:
+
+  list_targets      The targets of each workspace, as pigeon targets (offline).
+  check_connection  The checks of pigeon doctor for one target.
+  plan_sync         The plan of pigeon plan for one target (upload only).
+
+  --root <folder>   Required, 32 at most: the absolute path of a workspace,
+                    the folder that holds .vscode/sftp.json. The server serves
+                    these folders and no other one: a client names them by an
+                    identifier, never by a path.
+
+A folder is refused when it holds the home folder, ~/.ssh or the folder of the
+destination policy, or is inside one of the last two. The destination policy
+and the trust store of pigeon doctor apply. Declare the server in your own
+configuration of the client, not in a file of a repository: whoever changes
+its command line chooses its folders.
+
+Exits with 0 when the client closes stdin, 1 for an internal error, 2 when a
+folder is refused, 64 for a command line error, 130 when a signal stops it. The
+end can wait for about 20 seconds when the system still looks up the address
+of a server.
 `,
 };
 

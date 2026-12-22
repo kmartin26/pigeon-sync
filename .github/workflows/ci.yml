@@ -68,11 +68,20 @@ jobs:
       - name: Qualify the built command
         run: node test/cli/qualification.js --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
 
+      - name: Qualify the MCP server
+        run: node test/cli/mcp-qualification.js --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
+
+      - name: Qualify the MCP server with a name server that does not answer
+        run: docker run --rm --dns 127.0.0.1 -v "$PWD":/repo:ro -w /repo node:22 node test/cli/mcp-dns.js
+
       - name: Install strace
         run: sudo apt-get update && sudo apt-get install -y strace
 
       - name: Qualify the built command under strace
         run: node test/cli/qualification.js --strace --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
+
+      - name: Qualify the MCP server under strace
+        run: node test/cli/mcp-qualification.js --strace --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
 
       - name: Pack, install and qualify the package
         run: node scripts/pack-cli.js --install-check --ssh-servers "$RUNNER_TEMP/ssh-servers.json"

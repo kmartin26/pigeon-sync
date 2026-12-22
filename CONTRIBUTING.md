@@ -221,6 +221,7 @@ not depend on `vscode`. Its webpack build bundles it, with its dependencies, in
 npx webpack --mode production --config webpack.cli.config.js
 node test/cli/ssh-servers.js up /tmp/ssh-servers.json
 node test/cli/qualification.js --ssh-servers /tmp/ssh-servers.json
+node test/cli/mcp-qualification.js --ssh-servers /tmp/ssh-servers.json
 node scripts/pack-cli.js --install-check --ssh-servers /tmp/ssh-servers.json
 node test/cli/ssh-servers.js down
 ```
@@ -238,9 +239,21 @@ containers); only the addresses of that file may be reached. The cases of
 remote trees before and after each run. Without these servers, the cases are
 skipped and any connection fails the qualification.
 
+`test/cli/mcp-qualification.js` does the same for `pigeon mcp`, as a client that
+writes JSON-RPC lines, mostly against fake peers that it starts itself. The
+description of the tools is compared with `test/cli/mcp-tools.json`: after an
+intended change, write it again with `--write-reference` and review the
+difference. `test/cli/mcp-dns.js` checks the address lookups that cannot be
+stopped, in a container whose name server does not answer (its header gives the
+command).
+
+The build writes the licenses of the bundled packages to
+`dist/THIRD_PARTY_LICENSES`. It fails when a package has no license file: add
+its text to `scripts/licenses/`, from the source of that version.
+
 `scripts/pack-cli.js` packs the command with `npm pack` from a staging folder,
 checks the files of the archive, and with `--install-check` installs it offline
-in a temporary folder and runs the qualification on the installed binary. Add
+in a temporary folder and runs both qualifications on the installed binary. Add
 `--out <folder>` to keep the archive. It never publishes the package. The unit
 tests of the command, in `test/cli/`, run with `npm test`.
 

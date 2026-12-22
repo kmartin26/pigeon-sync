@@ -2,7 +2,7 @@ import { parseArgs } from 'util';
 import { CliError, EXIT_USAGE, usageError } from './errors';
 import { normalizeSelection, SelectionError } from '../core/sync/selection';
 
-export type Command = 'config check' | 'targets' | 'trust' | 'doctor' | 'plan';
+export type Command = 'config check' | 'targets' | 'trust' | 'doctor' | 'plan' | 'mcp';
 
 export interface CommandLine {
   // `help`: the general help, or the help of `topic`.
@@ -16,6 +16,8 @@ export interface CommandLine {
   trust?: TrustOptions;
   // The options of `plan`, checked here.
   plan?: PlanOptions;
+  // The folders given to `mcp` with --root.
+  roots?: string[];
 }
 
 export interface PlanOptions {
@@ -48,24 +50,44 @@ const OPTIONS = {
   remove: { type: 'boolean' },
   direction: { type: 'string' },
   path: { type: 'string', multiple: true },
+  root: { type: 'string', multiple: true },
 } as const;
 
 const SELECTION_OPTIONS = ['workspace', 'context', 'profile'];
 // The options that only `trust` takes.
 const TRUST_OPTIONS = ['hop', 'fingerprint', 'key', 'key-type', 'replace', 'remove'];
-// The options that only `plan` takes. --path is the only option that may be
-// given more than once.
+// The options that only `plan` takes.
 const PLAN_OPTIONS = ['direction', 'path'];
-const REPEATABLE = ['path'];
+// The options that `mcp` takes: it takes no other one.
+const MCP_OPTIONS = ['root'];
+const REPEATABLE = ['path', 'root'];
+const MAX_ROOTS = 32;
 
 // A name is quoted in a message only when it cannot hold a value.
 const SAFE_OPTION = /^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$/;
 const SAFE_COMMAND = /^[a-z][a-z-]{0,31}$/;
 
+// Whether the command line is one of `pigeon mcp`, even when it is not valid:
+// its first word that is not an option nor the value of one.
+function isServer(argv: string[]): boolean {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (!arg.startsWith('-')) {
+      return arg === 'mcp';
+    }
+    const option = OPTIONS[arg.slice(2)];
+    if (arg.startsWith('--') && option && option.type === 'string') {
+      index += 1;
+    }
+  }
+  return false;
+}
+
 // Whether the output is JSON: the exact `--json` argument, even when the
-// command line is not valid, so that its errors are JSON too.
+// command line is not valid, so that its errors are JSON too. Never for
+// `pigeon mcp`, whose stdout is for its protocol alone.
 export function wantsJson(argv: string[]): boolean {
-  return argv.indexOf('--json') !== -1;
+  return argv.indexOf('--json') !== -1 && !isServer(argv);
 }
 
 function optionName(arg: string): string {
@@ -124,6 +146,9 @@ function commandOf(positionals: string[]): Command | null {
   if (first === 'plan' && positionals.length === 1) {
     return 'plan';
   }
+  if (first === 'mcp' && positionals.length === 1) {
+    return 'mcp';
+  }
   if (first === 'config') {
     if (positionals.length === 1) {
       throw usageError('The config command needs a subcommand: pigeon config check.');
@@ -137,6 +162,7 @@ function commandOf(positionals: string[]): Command | null {
     first === 'trust' ||
     first === 'doctor' ||
     first === 'plan' ||
+    first === 'mcp' ||
     (first === 'config' && second === 'check')
   ) {
     throw usageError('Too many arguments.');
@@ -176,7 +202,7 @@ export function parseCommandLine(argv: string[]): CommandLine {
 
   const command = commandOf(positionals);
   const json = values.json === true;
-  const selection = SELECTION_OPTIONS.concat(TRUST_OPTIONS, PLAN_OPTIONS).filter(name => values[name] !== undefined);
+  const selection = SELECTION_OPTIONS.concat(TRUST_OPTIONS, PLAN_OPTIONS, MCP_OPTIONS).filter(name => values[name] !== undefined);
   const trustOptions = TRUST_OPTIONS.filter(name => values[name] !== undefined);
   const planOptions = PLAN_OPTIONS.filter(name => values[name] !== undefined);
 
@@ -201,6 +227,12 @@ export function parseCommandLine(argv: string[]): CommandLine {
   if (command !== 'plan' && planOptions.length > 0) {
     throw usageError(`The option --${planOptions[0]} is an option of pigeon plan only.`);
   }
+  if (command === 'mcp') {
+    return { action: 'run', command, json: false, roots: rootsOf(values.root, json ? ['json'] : selection) };
+  }
+  if (values.root !== undefined) {
+    throw usageError('The option --root is an option of pigeon mcp only.');
+  }
   return {
     action: 'run',
     command,
@@ -222,6 +254,21 @@ export function parseCommandLine(argv: string[]): CommandLine {
       : {}),
     ...(command === 'plan' ? { plan: planOptionsOf(values.direction, values.path) } : {}),
   };
+}
+
+// The folders of `mcp`, which takes no other option.
+function rootsOf(roots: string[] | undefined, given: string[]): string[] {
+  const other = given.find(name => !MCP_OPTIONS.includes(name));
+  if (other !== undefined) {
+    throw usageError(`pigeon mcp does not take the option --${other}.`);
+  }
+  if (roots === undefined) {
+    throw usageError('pigeon mcp needs at least one --root <folder>: the workspaces that it serves.');
+  }
+  if (roots.length > MAX_ROOTS) {
+    throw usageError(`pigeon mcp takes at most ${MAX_ROOTS} --root options.`);
+  }
+  return roots;
 }
 
 // Checked before anything is read: the direction, and each path with the

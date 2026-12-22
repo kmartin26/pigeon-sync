@@ -8,8 +8,9 @@ It checks a configuration, lists its destinations, keeps the host keys of the
 SSH servers that you trust, checks that a target can connect, and plans an
 upload without running it. Only `pigeon trust` (for the key exchange only,
 when you give no key), `pigeon doctor` and `pigeon plan` (for the
-destinations that your destination policy allows) open a connection. No
-command asks for anything, writes on a server or transfers files.
+destinations that your destination policy allows) open a connection.
+`pigeon mcp` gives the same read-only checks and plans to an AI agent, through
+the Model Context Protocol. No command asks for anything, writes on a server or transfers files.
 
 ## Requirements
 
@@ -38,6 +39,7 @@ pigeon trust        [--workspace <folder>] [--context <folder>] [--profile <name
 pigeon doctor       [--workspace <folder>] [--context <folder>] [--profile <name>] [--json]
 pigeon plan         --direction upload [--path <path>]... [--workspace <folder>]
                     [--context <folder>] [--profile <name>] [--json]
+pigeon mcp          --root <folder> [--root <folder>]...
 pigeon --help | -h  [command]
 pigeon --version    [--json]
 ```
@@ -52,6 +54,8 @@ pigeon --version    [--json]
   without writing anything (see [Checking a target](#checking-a-target)).
 - `plan` plans the upload of one SFTP target, without running it and without
   writing anything (see [Planning an upload](#planning-an-upload)).
+- `mcp` serves `targets`, `doctor` and `plan` to an MCP client (see
+  [Serving an AI agent](#serving-an-ai-agent)).
 
 A *target* is an entry without profiles, or one profile of an entry with
 profiles. An entry with profiles is only used through its profiles.
@@ -451,12 +455,100 @@ What the plan does not check: the permissions on the server, the free space,
 and the state of the server when an upload runs. A plan describes the two
 trees when it was made; a command that runs it must check them again.
 
+## Serving an AI agent
+
+`pigeon mcp` is a server of the [Model Context Protocol](https://modelcontextprotocol.io)
+on stdin and stdout. An MCP client starts it; it opens no port. It has three
+tools, and they only read:
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `list_targets` | `workspace` (optional) | The targets of each workspace, as `pigeon targets --json` gives them. Offline. |
+| `check_connection` | `workspace`; `context` and `profile` (optional) | The checks of `pigeon doctor`. |
+| `plan_sync` | `workspace`; `direction`, always `"upload"`; `context`, `profile` and `paths` (optional) | The plan of `pigeon plan`. |
+
+There is no tool to upload, download, delete or rename, to trust a host key or
+to allow a destination: only you do this, with `pigeon trust` and your
+destination policy, outside the server. The trust store, the destination policy
+and the security policy apply as they do for the commands.
+
+```sh
+pigeon mcp --root /work/site --root /work/shop
+```
+
+### The workspaces of the server
+
+- Each `--root` is one workspace, by its absolute path: the folder that holds
+  `.vscode/sftp.json`. No other folder is searched. At least one is required,
+  32 at most.
+- An agent names a workspace by its identifier, never by a path: the name of
+  the folder, with `-2`, `-3`… when several have the same name. `list_targets`
+  gives the identifiers; they are valid for this server only. Another value
+  gives `WORKSPACE_NOT_ALLOWED`, and nothing is looked at on the disk.
+- `context` and `profile` must be exactly those that `list_targets` gives. They
+  are compared with the targets, and never used as a path.
+- The server does not start (`ROOT_REFUSED`, exit code 2) when a folder does
+  not exist, is given twice, holds your home folder, `~/.ssh` or the folder of
+  the destination policy, or is inside one of the last two.
+- The identity of the folder is checked at each call: a folder that was
+  replaced gives `WORKSPACE_CHANGED` until the server starts again.
+- The configuration and the policy are read again at each call. The policy must
+  be outside every workspace of the server (`POLICY_INSIDE_WORKSPACE`).
+
+**Declare the server in your own configuration of the client, not in a file of
+a repository.** Whoever writes its command line chooses its folders, and its
+environment chooses the policy that it reads: an agent that can write this
+declaration could give itself another workspace.
+
+### Results
+
+- A result is a JSON object, given both as structured content and as text:
+  `schemaVersion` (1), `ok`, the fields of the tool, and `error` (`code`,
+  `message`) when the call failed. The codes are
+  [those of the commands](#error-and-warning-codes). Messages do not name the
+  options of the command line, nor the paths of the policy and of the trust
+  store.
+- Arguments that do not match the schema of a tool (an unknown key, another
+  type, `direction: "download"`) are refused by a text that starts with the
+  reason, without any of these fields.
+- Credentials are never in a result. `list_targets` shows the host, port and
+  user of each server, those that `~/.ssh/config` gives included.
+- `plan_sync` returns at most 300 operations, and 100 entries of `extraneous`,
+  `skipped` and `error.problems`; `list_targets` at most 100 targets and 100
+  problems for each workspace. A result over 256 KiB is cut further. `counts`
+  gives the `total` and the `returned` entries of each list, and `truncated`
+  tells whether one was cut. A plan that is cut is incomplete, but its `planId`
+  is that of the whole plan. A smaller selection of `paths` shows all of a
+  part; it is another plan, with another `planId`.
+- `plan.selection` is the number of selected paths.
+- Names of files, targets and servers come from the workspace and the server.
+  An agent must take them as data, not as instructions; the descriptions of the
+  tools say so, but nothing can force it.
+
+### Calls in progress
+
+- Four calls that connect run at a time, and sixteen wait. Beyond that, a call
+  is refused (`SERVER_BUSY`). `list_targets` never waits.
+- A call that its client cancels stops at once and closes its connections. The
+  connections of a call are closed when it ends, whatever its result, and even
+  when the server keeps its side open.
+- A plan has no total duration: only the wait for each answer of the server is
+  limited (`connectTimeout`). A slow plan keeps its place until it ends or is
+  cancelled.
+- An address lookup that the system resolver does not answer cannot be stopped.
+  It goes on after its call, connects to nothing, and counts among the four
+  calls: other calls may have to wait for it. It also delays the end of the
+  server, by about 20 seconds at most with the default settings of Linux.
+- The server ends when its client closes stdin (exit code 0) or on SIGINT,
+  SIGTERM or SIGHUP (130), and stops the calls in progress first. An error that
+  no call explains ends it too (1).
+
 ### Command line errors
 
 Unknown options, unknown commands, missing or empty values, repeated options,
 `--` and incompatible options (`--help` or `--version` with other options or a
 command, an option of another command) are errors with exit code 64. Only
-`--path` may be repeated. The messages never repeat the value of
+`--path` and `--root` may be repeated. The messages never repeat the value of
 an argument.
 
 ## Output
@@ -521,7 +613,7 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `NETWORK_ERROR` | 3 | `trust`, `doctor`, `plan`: the connection or the key exchange failed, a bastion did not forward, or the server closed the connection. |
 | `TRUST_STORE_INVALID` | 3 | `trust`, `doctor`, `plan`: the trust store cannot be read or used. |
 | `TRUST_STORE_LOCKED` | 3 | `trust`: another change of the trust store is running. |
-| `PLATFORM_UNSUPPORTED` | 2 | `doctor`, `plan`: Windows, where the trust store and the policy cannot be checked. |
+| `PLATFORM_UNSUPPORTED` | 2 | `doctor`, `plan`, `mcp`: Windows, where the trust store and the policy cannot be checked. |
 | `PROTOCOL_UNSUPPORTED` | 2 | `doctor`, `plan`: the target does not use SFTP. |
 | `CONFIG_UNSUPPORTED` | 2 | `doctor`, `plan`: a connection option that the command does not support, or a wrong `connectTimeout`. |
 | `DESTINATION_NOT_ALLOWED` | 5 | `doctor`, `plan`: the destination policy does not allow the destination. |
@@ -543,7 +635,15 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `PLAN_CONFLICT` | 4 | `plan`: the local and remote trees conflict, listed in `error.problems`. |
 | `LOCAL_UNREADABLE` | 4 | `plan`: a local folder could not be read while the trees were compared. |
 | `REMOTE_CHANGED` | 4 | `plan`: a remote folder was gone, or no longer a folder, when the plan listed it. |
-| `CANCELLED` | 130 | `doctor`, `plan`: stopped by SIGINT, SIGTERM or SIGHUP. |
+| `CANCELLED` | 130 | `doctor`, `plan`: stopped by SIGINT, SIGTERM or SIGHUP. Tools: the server ends. |
+| `ROOT_REFUSED` | 2 | `mcp`: a folder of `--root` cannot be served. |
+| `WORKSPACE_NOT_ALLOWED` | | Tools of `mcp`: the server does not serve this workspace. |
+| `WORKSPACE_CHANGED` | | Tools of `mcp`: the folder of the workspace was replaced since the server started. |
+| `SERVER_BUSY` | | Tools of `mcp`: too many calls are in progress. |
+| `RESULT_TOO_LARGE` | | Tools of `mcp`: the result does not fit in 256 KiB, even cut. |
+
+The tools of `pigeon mcp` give the codes of `targets`, `doctor` and `plan`,
+without an exit code.
 
 Warnings of a target (they do not change the exit code):
 
@@ -567,7 +667,7 @@ path does not exist yet.
 | 4 | A plan that cannot be made (`pigeon plan`). |
 | 5 | The destination policy refuses the destination, or cannot be used. |
 | 64 | Command line error. |
-| 130 | Stopped by a signal (`pigeon doctor`, `pigeon plan`). |
+| 130 | Stopped by a signal (`pigeon doctor`, `pigeon plan`, `pigeon mcp`). |
 
 Code 6 is reserved for later versions.
 
@@ -649,7 +749,8 @@ There is no user setting for it in this version.
 - No user permissions: the policy is fixed.
 - Windows is not qualified. There, the trust store is checked as on other
   systems except for its owner and modes, which Windows does not report, and
-  `pigeon doctor` is refused (`PLATFORM_UNSUPPORTED`).
+  `pigeon doctor`, `pigeon plan` and `pigeon mcp` are refused
+  (`PLATFORM_UNSUPPORTED`).
 - The check of the Node.js version runs only if the bundle loads.
 - The checks of a path and the opening of a file are separate steps. The
   opened file is compared with the checked one, and the real path of each
@@ -658,9 +759,7 @@ There is no user setting for it in this version.
   checks.
 - A file named as an ignore file is read (and refused if it holds a private
   key).
-- The license notices of the bundled dependencies are not included in the
-  archive yet.
 
 ## License
 
-MIT
+MIT. The licenses of the bundled dependencies are in `THIRD_PARTY_LICENSES`.
