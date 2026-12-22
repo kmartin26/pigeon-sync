@@ -4,8 +4,8 @@ const GENERAL = `Usage: pigeon <command> [options]
 
 Reads the .vscode/sftp.json of a workspace. Never asks for a password or a
 passphrase. pigeon trust connects to a server for its host key alone;
-pigeon doctor connects to the SFTP destinations that your destination policy
-allows, and writes nothing.
+pigeon doctor and pigeon plan connect to the SFTP destinations that your
+destination policy allows, and write nothing.
 
 Commands:
   config check   Check every target of the configuration (offline).
@@ -14,6 +14,8 @@ Commands:
                  verified (pigeon trust --help).
   doctor         Check one target up to its remote folder: policy, host
                  keys, credentials, connection (pigeon doctor --help).
+  plan           Plan an upload to one target, without running it
+                 (pigeon plan --help).
 
 Options of the commands:
   --workspace <folder>  The workspace folder. Without it, the nearest folder
@@ -29,8 +31,9 @@ Other options:
   --version             Show the version (with --json: as a JSON document).
 
 Exit codes: 0 success, 1 internal error, 2 configuration error,
-3 network, authentication, host key or trust store error, 5 refused by the
-destination policy, 64 command line error, 130 cancelled.
+3 network, authentication, host key or trust store error, 4 plan that cannot
+be made, 5 refused by the destination policy, 64 command line error,
+130 cancelled.
 `;
 
 const COMMANDS: { [command: string]: string } = {
@@ -111,6 +114,38 @@ Exits with 0 when the target is ready (with or without a warning), 2 for a
 configuration error, 3 for a host key, trust store, credential, network or
 authentication error, 5 when the destination policy refuses the destination
 or cannot be used, 130 when a signal stops it, 64 for a command line error.
+`,
+  plan: `Usage: pigeon plan --direction upload [--path <path>]...
+                   [--workspace <folder>] [--context <folder>]
+                   [--profile <name>] [--json]
+
+Plans the upload of one SFTP target, and does not run it: the checks of
+pigeon doctor up to the connection, then a comparison of the local folder of
+the target with its remote path, then the plan document. The selection must
+give exactly one target.
+
+  --direction upload  Required: the only direction that is planned.
+  --path <path>       A file or a folder to plan, relative to the local
+                      folder of the target (and, on the server, to its remote
+                      path). Repeat it for several paths. Without it, the
+                      whole folder is planned.
+
+The plan lists each folder to create and each file or link to upload, with
+the size, the modification time and the SHA-256 of each file, and what each
+upload replaces. Files found on the server only are listed as extraneous:
+they are never removed. A link is uploaded as a link, and refused when it
+points outside the local folder. The planId is the SHA-256 of the plan: two
+plans of the same files have the same planId.
+
+Nothing is written, locally or on the server. The connection is closed once
+the remote folder is read; the local files are read after it.
+
+Exits with 0 when the plan is ready (even with nothing to upload), 2 for a
+configuration error, 3 for a host key, trust store, credential, network,
+authentication or remote read error, 4 when the plan cannot be made (a path,
+a link, a conflict between the local and remote trees, or a local change
+during the plan), 5 when the destination policy refuses the destination or
+cannot be used, 130 when a signal stops it, 64 for a command line error.
 `,
 };
 

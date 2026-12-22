@@ -3,7 +3,7 @@
 import * as os from 'os';
 import { wantsJson } from './args';
 import { Output } from './output';
-import type { Interrupt, Interrupts } from './doctor';
+import type { Interrupt, Interrupts } from './connected';
 import { internalErrorOutput, run } from './run';
 
 // Nothing but the output of the command goes to stderr: no deprecation or

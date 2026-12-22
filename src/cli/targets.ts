@@ -45,6 +45,15 @@ export function resolvedConfigOf(target: TargetResult): any {
   return resolvedConfigs.get(target);
 }
 
+// The local folder of each valid target as the core computes it (its
+// context, before any link is resolved): the configuration, its ignore
+// setting included, is resolved from it. Never written in an output.
+const baseDirs = new WeakMap<TargetResult, string>();
+
+export function baseDirOf(target: TargetResult): string | undefined {
+  return baseDirs.get(target);
+}
+
 export interface EntryProblem {
   entry: number;
   code: string;
@@ -275,6 +284,7 @@ function evaluateTarget(entry: Entry, profile: string | null, workspace: string,
     );
     result.destination = destinationOf(config);
     resolvedConfigs.set(result, config);
+    baseDirs.set(result, entry.baseDir);
   } catch (error) {
     result.status = 'error';
     result.error = resolutionError(error);

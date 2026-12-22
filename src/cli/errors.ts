@@ -1,10 +1,12 @@
-// The exit codes of the command line interface. The codes 4 and 6 are
-// reserved for the commands that plan or transfer files.
+// The exit codes of the command line interface. The code 6 is reserved for
+// the commands that transfer files.
 export const EXIT_OK = 0;
 export const EXIT_INTERNAL = 1;
 export const EXIT_CONFIG = 2;
 // The network, the authentication, a host key or the trust store.
 export const EXIT_NETWORK = 3;
+// A plan that cannot be made: a path, a link or a local change.
+export const EXIT_PLAN = 4;
 // The destination policy refuses the destination, or cannot be used.
 export const EXIT_POLICY = 5;
 export const EXIT_USAGE = 64;
@@ -37,4 +39,15 @@ export function usageError(message: string): CliError {
 // command line interface refuses.
 export function accessRefused(message: string): CliError {
   return new CliError('ACCESS_REFUSED', message);
+}
+
+// An error that comes with a list of problems, which the JSON error document
+// gives as `problems`. They name paths, never a secret or a file content.
+export class ProblemsError extends CliError {
+  readonly problems: object[];
+
+  constructor(code: string, message: string, exitCode: number, problems: object[]) {
+    super(code, message, exitCode);
+    this.problems = problems;
+  }
 }

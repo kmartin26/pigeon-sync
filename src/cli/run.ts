@@ -1,5 +1,5 @@
 import { parseCommandLine, wantsJson } from './args';
-import type { Interrupts } from './doctor';
+import type { Interrupts } from './connected';
 import { CliError, EXIT_INTERNAL, EXIT_OK, EXIT_USAGE } from './errors';
 import { helpText } from './help';
 import { errorOutput, Output, reportOutput, versionOutput } from './output';
@@ -61,14 +61,16 @@ async function execute(run: RunEnvironment, json: boolean, named: (command: stri
   }
   const command = line.command!;
   named(command);
-  // Only `trust` and `doctor` load their module (and `trust` ssh2 with it;
-  // `doctor` loads ssh2 once the destination policy allows the destination):
-  // the offline commands never load them.
+  // Only `trust`, `doctor` and `plan` load their module (and `trust` ssh2
+  // with it; `doctor` and `plan` load ssh2 once the destination policy allows
+  // the destination): the offline commands never load them.
   const trust: typeof import('./trust') | undefined = command === 'trust' ? require('./trust') : undefined;
   const doctor: typeof import('./doctor') | undefined = command === 'doctor' ? require('./doctor') : undefined;
-  if (doctor) {
+  const plan: typeof import('./plan') | undefined = command === 'plan' ? require('./plan') : undefined;
+  if (doctor || plan) {
     // Before anything is read.
-    doctor.checkPlatform(run.platform || 'linux');
+    const connected: typeof import('./connected') = require('./connected');
+    connected.checkPlatform(run.platform || 'linux', command as 'doctor' | 'plan');
   }
   const trustRequest = trust ? trust.checkTrustOptions(line.trust!) : undefined;
   const workspace = findWorkspace(run.cwd, line.workspace, run.env.PWD);
@@ -86,8 +88,8 @@ async function execute(run: RunEnvironment, json: boolean, named: (command: stri
     { context: line.context, profile: line.profile },
     cliPorts
   );
-  if (doctor) {
-    return doctor.runDoctor({
+  if (doctor || plan) {
+    const context = {
       json,
       workspace: workspace.folder,
       configFile: workspace.configFile,
@@ -97,7 +99,8 @@ async function execute(run: RunEnvironment, json: boolean, named: (command: stri
       env: run.env,
       home: run.home,
       interrupts: run.interrupts,
-    });
+    };
+    return plan ? plan.runPlan(context, { select: line.plan!.select }) : doctor!.runDoctor(context);
   }
   if (trust) {
     return trust.runTrust(trustRequest!, {

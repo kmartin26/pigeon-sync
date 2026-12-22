@@ -1,6 +1,6 @@
 {
   "name": "@kmartin26/pigeon-sync-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Command line interface of Pigeon Sync: checks the .vscode/sftp.json of a workspace and lists its destinations, offline.",
   "license": "MIT",

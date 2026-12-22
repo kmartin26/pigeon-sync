@@ -5,6 +5,10 @@
 // - serve fake TCP servers on the loopback address: `mute` accepts and never answers,
 //   `banner` sends an SSH banner and closes, `proxy` forwards to an SSH server
 //   and never closes the side of the command, even when the server ends;
+// - with `proxy.after` ({ bytes, action }), once the proxy has forwarded
+//   `bytes` bytes from the server to the command: `cut` closes both sides at
+//   once, `stall` stops forwarding in both directions without closing, and
+//   `signal` sends the signal of the spec;
 // - send a signal to the process group of the command, a delay after its
 //   start or after its first connection to the mute server.
 //
@@ -15,8 +19,9 @@
 //   node test/cli/runner.js <JSON spec>
 //
 // Writes one JSON document: the status, the signal and the outputs of the
-// command, and the times (milliseconds from the start) of its last output, of
-// the signal and of its end. This file is not loaded by the command.
+// command, the times (milliseconds from the start) of its last output, of the
+// signal and of its end, and the bytes that the proxy forwarded from the
+// server (`proxyBytes`) and when its action ran (`actionAt`). This file is not loaded by the command.
 'use strict';
 
 const { spawn } = require('child_process');
@@ -32,6 +37,8 @@ const sockets = new Set();
 let child = null;
 let signalAt = null;
 let signalTimer = null;
+let proxyBytes = 0;
+let actionAt = null;
 
 function keep(socket) {
   sockets.add(socket);
@@ -77,13 +84,47 @@ async function startServers() {
     await listen(wanted.banner, socket => socket.end('SSH-2.0-OpenSSH_9.6\r\n'));
   }
   if (wanted.proxy) {
+    const after = wanted.proxy.after;
     await listen(
       wanted.proxy.port,
       socket => {
         const upstream = net.connect(wanted.proxy.target.port, wanted.proxy.target.host);
         keep(upstream);
-        socket.pipe(upstream, { end: false });
-        upstream.pipe(socket, { end: false });
+        let stalled = false;
+        socket.on('data', chunk => {
+          if (!stalled) {
+            upstream.write(chunk);
+          }
+        });
+        upstream.on('data', chunk => {
+          if (stalled) {
+            return;
+          }
+          if (after && actionAt === null && proxyBytes + chunk.length >= after.bytes) {
+            // The part of the chunk up to the limit goes through, then the
+            // action runs.
+            const part = chunk.subarray(0, after.bytes - proxyBytes);
+            proxyBytes += part.length;
+            socket.write(part);
+            actionAt = elapsed();
+            if (after.action === 'cut') {
+              socket.destroy();
+              upstream.destroy();
+            } else if (after.action === 'stall') {
+              stalled = true;
+            } else if (after.action === 'signal') {
+              sendSignal();
+            }
+            if (after.action === 'signal') {
+              const rest = chunk.subarray(part.length);
+              proxyBytes += rest.length;
+              socket.write(rest);
+            }
+            return;
+          }
+          proxyBytes += chunk.length;
+          socket.write(chunk);
+        });
       },
       { allowHalfOpen: true }
     );
@@ -142,6 +183,8 @@ async function main() {
       lastOutputAt,
       signalAt,
       exitAt: child.exitAt === undefined ? elapsed() : child.exitAt,
+      proxyBytes,
+      actionAt,
     });
   });
 }
