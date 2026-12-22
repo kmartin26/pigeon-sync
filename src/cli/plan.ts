@@ -163,20 +163,30 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
     }
     rootId = checked.id;
     const expectedId = rootId;
-    // Each folder is listed, and each link read, only while the root is still
-    // that folder: the server is awaited meanwhile, and nothing is read under
-    // a folder put in its place.
-    const inRoot = (read: any) => async (...args: unknown[]) => {
+    // The server is awaited while the planner goes down the local folders. So
+    // each of its reads is made only while the root is still that folder, and
+    // while the folder of the read is at its real path: nothing is read under
+    // a folder put in place of the root, nor through a link put in place of a
+    // folder below it.
+    const inRoot = (read: any, folderOf: (fsPath: string) => string) => async (fsPath: string, ...rest: unknown[]) => {
       const real = await realpath(localRoot).catch(() => null);
       const stats = real === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
       if (!stats || stats.type !== FileType.Directory || stats.id !== expectedId) {
         throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
       }
-      return read.apply(localFs, args);
+      // A folder that is gone, or that cannot be read, gives the error of the
+      // read itself.
+      const folder = folderOf(fsPath);
+      const realFolder = await realpath(folder).catch(() => folder);
+      if (realFolder !== folder) {
+        throw problemsError([{ code: 'LOCAL_CHANGED', path: path.relative(localRoot, folder) || '.' }]);
+      }
+      return read.call(localFs, fsPath, ...rest);
     };
     const localView = Object.create(localFs);
-    localView.list = inRoot(localFs.list);
-    localView.readlink = inRoot(localFs.readlink);
+    localView.list = inRoot(localFs.list, dir => dir);
+    localView.lstat = inRoot(localFs.lstat, path.dirname);
+    localView.readlink = inRoot(localFs.readlink, path.dirname);
     sourceFs = localView;
     plan = await planSync({
       source: { fs: sourceFs, root: localRoot, side: 'local' },

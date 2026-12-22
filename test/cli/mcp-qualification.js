@@ -601,6 +601,30 @@ check('Q4 a root replaced while the server is awaited is not read, nor shown', a
   await replaced('check_connection', { workspace: 'app' }, 'doctor', 'onAuthentication');
 });
 
+check('Q4 a folder replaced by a link while the server is awaited is not followed', async () => {
+  const folder = ready('app', entry(), { 'index.html': 'new\n', 'css/deep/main.css': 'a\n' });
+  const elsewhere = path.join(OUTSIDE, 'elsewhere');
+  write(path.join(elsewhere, 'deep', 'outside.txt'), 'other\n');
+  for (const name of ['css', path.join('css', 'deep')]) {
+    const link = path.join(folder, name);
+    const client = await serve([folder]);
+    peers.ssh.onListed = () => {
+      fs.renameSync(link, path.join(folder, 'moved'));
+      fs.symlinkSync(name === 'css' ? elsewhere : path.join(elsewhere, 'deep'), link);
+    };
+    const result = await client.call('plan_sync', { workspace: 'app', direction: 'upload' });
+    peers.ssh.onListed = null;
+    assert.strictEqual(codeOf(result), 'PLAN_PROBLEMS', JSON.stringify(result));
+    // The second one is not listed yet when it is replaced: it is then a link
+    // of the workspace, which the plan refuses.
+    assert.deepStrictEqual(result.error.problems, [{ code: name === 'css' ? 'LOCAL_CHANGED' : 'LINK_OUTSIDE_ROOT', path: name }]);
+    assert.ok(!client.watched().some(record => record.path && (record.path.includes('outside.txt') || (record.path === link && /readdir|opendir/.test(record.name)))), 'the link was followed');
+    await client.stop();
+    fs.unlinkSync(link);
+    fs.renameSync(path.join(folder, 'moved'), link);
+  }
+});
+
 check('Q1 the revision of the protocol without an initialization: same results, same cancellation', async () => {
   const mute = workspace('mute', muted());
   const folder = ready('app', entry());
