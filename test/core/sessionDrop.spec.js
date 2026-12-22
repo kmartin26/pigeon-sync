@@ -186,10 +186,18 @@ test('drop destroys the socket after the server ended its side', async () => {
   );
   const session = newSession({ retain: true });
   await connect(session, { port });
+  const socket = clients[0]._sock;
+  const destroyedAtDrop = new Promise(resolve =>
+    clients[0].once('end', () => {
+      const { destroyed } = socket;
+      session.drop();
+      resolve(destroyed);
+    })
+  );
   sides[0].end();
-  await wait(100);
-  session.drop();
-  expect(openSockets()).toHaveLength(0);
+  // The client has received the end, and its socket is still open.
+  await expect(destroyedAtDrop).resolves.toBe(false);
+  expect(socket.destroyed).toBe(true);
 });
 
 test('drop closes an open connection, a second time without effect, and opens no other one', async () => {
