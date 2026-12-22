@@ -63,11 +63,21 @@ describe('createRemoteView', () => {
       calls[calls.length - 1].resolve({ type });
       await expect(listed).rejects.toMatchObject({ code: 'REMOTE_CHANGED', exitCode: 4 });
     }
-    const missing = view.fs.list('/r/gone');
-    const error = Object.assign(new Error('no such file'), { code: 2 });
+    // Gone before its lstat, or between its lstat and its listing.
+    const gone = view.fs.list('/r/gone');
+    calls[calls.length - 1].reject(Object.assign(new Error('no such file'), { code: 2 }));
+    await expect(gone).rejects.toMatchObject({ code: 'REMOTE_CHANGED', exitCode: 4 });
+    const goneLater = view.fs.list('/r/later');
+    calls[calls.length - 1].resolve({ type: FileType.Directory });
+    await tick();
+    calls[calls.length - 1].reject(Object.assign(new Error('no such file'), { code: 2 }));
+    await expect(goneLater).rejects.toMatchObject({ code: 'REMOTE_CHANGED', exitCode: 4 });
+    // Another failure keeps its error.
+    const refused = view.fs.list('/r/refused');
+    const error = Object.assign(new Error('permission denied'), { code: 3 });
     calls[calls.length - 1].reject(error);
-    await expect(missing).rejects.toBe(error);
-    expect(calls.map(call => call.name)).toEqual(['lstat', 'lstat', 'lstat', 'lstat']);
+    await expect(refused).rejects.toBe(error);
+    expect(calls.map(call => call.name)).toEqual(['lstat', 'lstat', 'lstat', 'lstat', 'lstat', 'list', 'lstat']);
     expect(view.running).toBe(0);
   });
 

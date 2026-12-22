@@ -28,6 +28,9 @@ const KEPT = ['constructor', 'getClient'];
 
 export const READ_LIMIT = 32;
 
+// The status of SFTP for a missing path.
+const NO_SUCH_FILE = 2;
+
 export interface RemoteView {
   fs: FileSystem;
   // Rejects the waiting reads with `error`, and refuses the next ones. The
@@ -60,8 +63,7 @@ export function createRemoteView(
   };
   const armTimer = () => {
     stopTimer();
-    // DevSkim: ignore DS172411
-    timer = setTimeout(() => {
+    timer = setTimeout(() => { // DevSkim: ignore DS172411
       timer = undefined;
       onTimeout();
     }, timeout);
@@ -119,12 +121,17 @@ export function createRemoteView(
       }
     });
 
+  // A folder that the planner saw and that is gone, or no longer a folder.
+  const changed = () => new CliError('REMOTE_CHANGED', 'A remote folder changed while the plan read it.', EXIT_PLAN);
+  const goneAsChanged = (error: any) => {
+    throw error && error.code === NO_SUCH_FILE ? changed() : error;
+  };
   const list = async (dir: unknown, ...rest: unknown[]) => {
-    const stats: any = await read('lstat', [dir]);
+    const stats: any = await read('lstat', [dir]).catch(goneAsChanged);
     if (!stats || stats.type !== FileType.Directory) {
-      throw new CliError('REMOTE_CHANGED', 'A remote folder changed while the plan read it.', EXIT_PLAN);
+      throw changed();
     }
-    return read('list', [dir, ...rest]);
+    return read('list', [dir, ...rest]).catch(goneAsChanged);
   };
   READS.forEach(name => {
     Object.defineProperty(view, name, { value: name === 'list' ? list : (...args: unknown[]) => read(name, args) });

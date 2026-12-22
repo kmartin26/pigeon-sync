@@ -529,6 +529,45 @@ describe('pigeon plan', () => {
       expect(seen).toEqual([]);
     });
 
+    test.each([
+      ['a link to another folder', 'link'],
+      ['another folder', 'folder'],
+    ])('the local root itself replaced by %s while the plan reads: LOCAL_CHANGED (4), no file of the new one read', async (name, kind) => {
+      const configuration = config({ ignore: ['secret.env'] });
+      await allow(configuration);
+      build(site, { 'a.txt': 'a' });
+      const other = path.join(base, 'other');
+      fs.mkdirSync(other);
+      build(other, { 'b.txt': 'b', 'secret.env': 's' });
+      const opened = [];
+      jest.spyOn(fs.promises, 'open').mockImplementation((file, ...rest) => {
+        opened.push(String(file));
+        return realOpen.call(fs.promises, file, ...rest);
+      });
+      const lstat = side.lstat;
+      let replaced = false;
+      Object.defineProperty(side, 'lstat', {
+        value(...args) {
+          if (!replaced) {
+            replaced = true;
+            fs.renameSync(site, path.join(workspace, 'site.old'));
+            if (kind === 'link') {
+              fs.symlinkSync(other, site);
+            } else {
+              fs.renameSync(other, site);
+            }
+          }
+          return lstat.apply(this, args);
+        },
+      });
+      connectWith();
+      const { exitCode, doc } = await plan(configuration);
+      expect(replaced).toBe(true);
+      expect(exitCode).toBe(4);
+      expect(doc.error.problems).toEqual([{ code: 'LOCAL_CHANGED', path: '.' }]);
+      expect(opened.filter(file => !file.endsWith('sftp.json') && !file.includes('pigeon-sync'))).toEqual([]);
+    });
+
     test('a context that passes through a link inside the workspace: planned from its real folder', async () => {
       fs.mkdirSync(path.join(workspace, 'real'));
       fs.symlinkSync('real', path.join(workspace, 'alias'));
@@ -655,6 +694,47 @@ describe('pigeon plan', () => {
       expect(doc.error).toEqual({ code: 'CONNECTION_LOST', message: 'The connection to the server was lost.' });
       expect(client.isClosed).toBe(true);
       expect(channel.listenerCount('close')).toBe(0);
+    });
+
+    test('the server closes the SFTP channel while the planner reads local folders only: CONNECTION_LOST (3), no plan', async () => {
+      const configuration = config();
+      await allow(configuration);
+      build(site, { 'a.txt': 'a', fresh: { deep: { 'b.txt': 'b' } } });
+      const { EventEmitter } = require('events');
+      const channel = new EventEmitter();
+      client.getFsClient = () => channel;
+      let remoteReads = 0;
+      const lstat = side.lstat;
+      const list = side.list;
+      Object.defineProperty(side, 'lstat', {
+        value(...args) {
+          remoteReads += 1;
+          return lstat.apply(this, args);
+        },
+      });
+      Object.defineProperty(side, 'list', {
+        value(...args) {
+          remoteReads += 1;
+          return list.apply(this, args);
+        },
+      });
+      let readsAtClose = null;
+      const readdir = fs.readdir;
+      jest.spyOn(fs, 'readdir').mockImplementation((dir, ...rest) => {
+        // `fresh/deep` exists only locally: listed with no remote read.
+        if (String(dir).endsWith(`${path.sep}deep`) && readsAtClose === null) {
+          readsAtClose = remoteReads;
+          channel.emit('close');
+        }
+        return readdir.call(fs, dir, ...rest);
+      });
+      connectWith();
+      const { exitCode, doc } = await plan(configuration);
+      expect(readsAtClose).not.toBeNull();
+      expect(remoteReads).toBe(readsAtClose);
+      expect(exitCode).toBe(3);
+      expect(doc.error).toEqual({ code: 'CONNECTION_LOST', message: 'The connection to the server was lost.' });
+      expect(doc.plan).toBeUndefined();
     });
 
     test('a local read that fails while a remote read is pending: LOCAL_UNREADABLE (4), no timer left', async () => {

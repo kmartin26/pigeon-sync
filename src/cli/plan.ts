@@ -90,6 +90,7 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   const localFs: typeof import('../core/localFs').default = require('../core/localFs').default;
   const { createRemoteView }: typeof import('./remoteView') = require('./remoteView');
   const { realpath }: typeof import('../core/configFile') = require('../core/configFile');
+  const { FileType }: typeof import('../core/fs') = require('../core/fs');
 
   const { config, target, destination } = step;
   const remoteFs: any = step.remoteFs;
@@ -141,12 +142,16 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   }
 
   let plan;
+  let rootId: string | undefined;
   try {
     // The context still leads to that folder; otherwise nothing is read.
+    // Its identity is the one that the planner must find at the root.
     const current = await realpath(baseDir).catch(() => null);
-    if (current !== localRoot) {
+    const checked = current === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
+    if (!checked || checked.type !== FileType.Directory || !checked.id) {
       throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
     }
+    rootId = checked.id;
     plan = await planSync({
       source: { fs: localFs, root: localRoot, side: 'local' },
       // Without its final separators: a server follows a link named with a
@@ -176,6 +181,15 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
     view.end(new CliError('INTERNAL_ERROR', 'Internal error.', EXIT_INTERNAL));
     leaves.forEach(leave => leave());
     step.close();
+  }
+  // An end of the connection noted while the planner ended its local work.
+  if (cause !== null) {
+    throw translate(null, cause);
+  }
+  // The planner listed the folder that was checked, and no other one put in
+  // its place since: no file is read otherwise.
+  if (!plan.sourceRoot || plan.sourceRoot.realpath !== localRoot || plan.sourceRoot.id !== rootId) {
+    throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
   }
 
   let document: PlanDocument & { planId: string };
