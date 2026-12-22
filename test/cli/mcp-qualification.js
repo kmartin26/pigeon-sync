@@ -51,6 +51,7 @@ const SECRET = {
   thrown: 'S3NT1NEL-THROWN-6d2f',
   key: 'S3NT1NEL-KEY-c0de',
   policy: 'S3NT1NEL-POLICY-4c4c',
+  argument: 'S3NT1NEL-ARGUMENT-1d1d',
 };
 
 const BASE = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pigeon-mcp-qualification-')));
@@ -96,6 +97,8 @@ const entry = (extra = {}) => ({
   ignore: ['.vscode'],
   ...extra,
 });
+
+const muted = () => entry({ port: peers.mute.port, connectTimeout: 60000 });
 
 function workspace(name, config, files = { 'index.html': 'new\n' }) {
   count += 1;
@@ -391,15 +394,11 @@ const isLinkedPolicy = file => linkedPolicy !== null && (file === linkedPolicy |
 function resultOf({ result, error }) {
   assert.ok(result, `no result: ${JSON.stringify(error)}`);
   assert.strictEqual(result.content.length, 1);
-  if (result.structuredContent) {
-    assert.deepStrictEqual(JSON.parse(result.content[0].text), result.structuredContent);
-    assert.strictEqual(result.structuredContent.schemaVersion, 1);
-    assert.strictEqual(Boolean(result.isError), !result.structuredContent.ok);
-  } else {
-    // The refusal of the arguments, by the library.
-    assert.strictEqual(result.isError, true);
-  }
-  return result.structuredContent || { ok: false, refused: result.content[0].text };
+  assert.ok(result.structuredContent, `no structured result: ${result.content[0].text}`);
+  assert.deepStrictEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  assert.strictEqual(result.structuredContent.schemaVersion, 1);
+  assert.strictEqual(Boolean(result.isError), !result.structuredContent.ok);
+  return result.structuredContent;
 }
 
 async function serve(roots, options) {
@@ -408,7 +407,7 @@ async function serve(roots, options) {
   return client;
 }
 
-const codeOf = result => (result.error ? result.error.code : result.refused ? 'REFUSED' : null);
+const codeOf = result => (result.error ? result.error.code : null);
 const noSockets = (client, what) => until(() => client.sockets().count === 0, `no socket left ${what}`, 3000);
 
 // ---------------------------------------------------------------------------
@@ -481,6 +480,9 @@ check('Q3 the arguments are checked before anything', async () => {
   const plan = { workspace: 'app', direction: 'upload' };
   for (const [name, params] of [
     ['list_targets', { path: '/etc' }],
+    ['list_targets', { [SECRET.argument]: SECRET.argument }],
+    ['check_connection', { workspace: 'app', profile: [SECRET.argument] }],
+    ['plan_sync', { ...plan, paths: [{ [SECRET.argument]: 1 }] }],
     ['check_connection', {}],
     ['check_connection', { workspace: 3 }],
     ['check_connection', { workspace: 'app', host: 'other.example.test' }],
@@ -494,7 +496,7 @@ check('Q3 the arguments are checked before anything', async () => {
     ['plan_sync', { ...plan, delete: true }],
     ['plan_sync', { ...plan, paths: Array(1001).fill('a') }],
   ]) {
-    assert.strictEqual(codeOf(await client.call(name, params)), 'REFUSED', `${name} ${JSON.stringify(params).slice(0, 80)}`);
+    assert.strictEqual(codeOf(await client.call(name, params)), 'ARGUMENTS_INVALID', `${name} ${JSON.stringify(params).slice(0, 80)}`);
   }
   for (const value of ['../x', '/etc/passwd', 'a/../../x', 'a//b', './a']) {
     assert.strictEqual(codeOf(await client.call('plan_sync', { ...plan, paths: [value] })), 'PATH_INVALID', value);
@@ -542,6 +544,61 @@ check('Q4 a root replaced by a link, or by another folder, is refused', async ()
   const { workspaces } = await client.call('list_targets', {});
   assert.deepStrictEqual(workspaces.map(item => [item.workspace, item.ok, codeOf(item)]), [['app', false, 'WORKSPACE_CHANGED'], ['other', true, null]]);
   assert.strictEqual(peers.ssh.connections, before);
+  await client.stop();
+});
+
+check('Q4 a root replaced while the server is awaited is not read, nor shown', async () => {
+  const folder = ready('app', entry());
+  const replaced = async (name, params, file, hook) => {
+    const client = await serve([folder]);
+    peers.ssh[hook] = () => {
+      fs.renameSync(folder, `${folder}-${file}`);
+      write(path.join(folder, `${file}.txt`), 'other\n');
+    };
+    const result = await client.call(name, params);
+    peers.ssh[hook] = null;
+    assert.strictEqual(codeOf(result), 'WORKSPACE_CHANGED', JSON.stringify(result));
+    assert.ok(!JSON.stringify(result).includes(`${file}.txt`));
+    const read = client.watched().some(record => record.path && record.path.includes(`${file}.txt`));
+    await noSockets(client, 'after the refusal');
+    await client.stop();
+    fs.rmSync(folder, { recursive: true });
+    fs.renameSync(`${folder}-${file}`, folder);
+    return read;
+  };
+  const plan = ['plan_sync', { workspace: 'app', direction: 'upload' }];
+  // During the authentication, then during the listing of the server.
+  assert.strictEqual(await replaced(...plan, 'early', 'onAuthentication'), false, 'the other folder was read');
+  await replaced(...plan, 'late', 'onListed');
+  await replaced('check_connection', { workspace: 'app' }, 'doctor', 'onAuthentication');
+});
+
+check('Q1 the revision of the protocol without an initialization: same results, same cancellation', async () => {
+  const mute = workspace('mute', muted());
+  const folder = ready('app', entry());
+  trust(mute, peers.ssh.hostKey);
+  allow(folder, mute);
+  const client = new Client([folder, mute]);
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+    'io.modelcontextprotocol/clientInfo': { name: 'qualification', version: '0' },
+  };
+  const start = (name, params) => client.request('tools/call', { name, arguments: params, _meta: meta });
+  const call = async (name, params) => resultOf(await start(name, params).answer);
+  const listed = await client.request('tools/list', { _meta: meta }).answer;
+  assert.deepStrictEqual(listed.result.tools, JSON.parse(fs.readFileSync(REFERENCE, 'utf8')));
+  assert.strictEqual((await call('list_targets', {})).ok, true);
+  assert.strictEqual((await call('check_connection', { workspace: 'app' })).ok, true);
+  assert.strictEqual(codeOf(await call('list_targets', { [SECRET.argument]: 1 })), 'ARGUMENTS_INVALID');
+  assert.strictEqual(codeOf(await call('check_connection', { workspace: '/etc' })), 'WORKSPACE_NOT_ALLOWED');
+  const before = peers.mute.connections;
+  const cancelled = start('check_connection', { workspace: 'mute' });
+  await until(() => peers.mute.connections === before + 1, 'the call connects');
+  client.send({ method: 'notifications/cancelled', params: { requestId: cancelled.id, _meta: meta } });
+  await noSockets(client, 'after the cancellation');
+  assert.strictEqual((await call('plan_sync', { workspace: 'app', direction: 'upload' })).ok, true);
+  assert.ok(!client.answered(cancelled));
   await client.stop();
 });
 
@@ -673,8 +730,6 @@ check('Q8 successive and concurrent calls on two workspaces are never mixed', as
   await noSockets(client, 'after the calls');
   await client.stop();
 });
-
-const muted = extra => entry({ port: peers.mute.port, connectTimeout: 60000, ...extra });
 
 check('Q8 four calls at a time, sixteen that wait, SERVER_BUSY beyond; offline calls still answer', async () => {
   const folder = workspace('mute', muted());
@@ -889,7 +944,9 @@ async function main() {
         failures += 1;
         console.log(`FAIL ${name}\n     ${error.stack.split('\n').slice(0, 12).join('\n     ')}`);
       }
-      peers.ssh.onList = null;
+      ['onList', 'onAuthentication', 'onListed'].forEach(hook => {
+        peers.ssh[hook] = null;
+      });
       running.forEach(client => {
         try {
           process.kill(-client.child.pid, 'SIGKILL');

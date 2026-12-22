@@ -490,8 +490,8 @@ pigeon mcp --root /work/site --root /work/shop
 - The server does not start (`ROOT_REFUSED`, exit code 2) when a folder does
   not exist, is given twice, holds your home folder, `~/.ssh` or the folder of
   the destination policy, or is inside one of the last two.
-- The identity of the folder is checked at each call: a folder that was
-  replaced gives `WORKSPACE_CHANGED` until the server starts again.
+- The identity of the folder is checked at each call, and again once connected:
+  a folder that was replaced gives `WORKSPACE_CHANGED` until the server starts again.
 - The configuration and the policy are read again at each call. The policy must
   be outside every workspace of the server (`POLICY_INSIDE_WORKSPACE`).
 
@@ -509,8 +509,8 @@ declaration could give itself another workspace.
   options of the command line, nor the paths of the policy and of the trust
   store.
 - Arguments that do not match the schema of a tool (an unknown key, another
-  type, `direction: "download"`) are refused by a text that starts with the
-  reason, without any of these fields.
+  type, `direction: "download"`) give `ARGUMENTS_INVALID`. The message never
+  repeats a value or an unknown key.
 - Credentials are never in a result. `list_targets` shows the host, port and
   user of each server, those that `~/.ssh/config` gives included.
 - `plan_sync` returns at most 300 operations, and 100 entries of `extraneous`,
@@ -636,6 +636,7 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `LOCAL_UNREADABLE` | 4 | `plan`: a local folder could not be read while the trees were compared. |
 | `REMOTE_CHANGED` | 4 | `plan`: a remote folder was gone, or no longer a folder, when the plan listed it. |
 | `CANCELLED` | 130 | `doctor`, `plan`: stopped by SIGINT, SIGTERM or SIGHUP. Tools: the server ends. |
+| `ARGUMENTS_INVALID` | | Tools of `mcp`: the arguments do not match the schema of the tool. |
 | `ROOT_REFUSED` | 2 | `mcp`: a folder of `--root` cannot be served. |
 | `WORKSPACE_NOT_ALLOWED` | | Tools of `mcp`: the server does not serve this workspace. |
 | `WORKSPACE_CHANGED` | | Tools of `mcp`: the folder of the workspace was replaced since the server started. |

@@ -2,6 +2,7 @@
 // the commands of the command line interface, called directly, and results
 // that hold no secret, no path of the files of the user, and a bounded number
 // of entries. This module does not load the MCP library nor ssh2.
+import type * as z from 'zod/v4';
 import type { ConnectedCommandSpec, ConnectedResult, Interrupt, Interrupts } from './connected';
 import { connectedResult } from './connected';
 import { CliError, EXIT_CANCELLED, EXIT_INTERNAL, EXIT_OK, EXIT_USAGE } from './errors';
@@ -242,8 +243,18 @@ export class Tools {
           persistent: true,
           onConnected: () => slot.connected(),
         },
-        spec
+        {
+          ...spec,
+          // The folder can be replaced while the server is awaited: it is
+          // still the one of the user before its files are read…
+          run: step => {
+            checkUnchanged(root);
+            return spec.run(step);
+          },
+        }
       );
+      // … and before what was read is shown.
+      checkUnchanged(root);
       return { root, result };
     } finally {
       slot.release();
@@ -278,6 +289,18 @@ function selectionOf(paths: string[] | undefined): string[] | undefined {
     }
     throw error;
   }
+}
+
+// The arguments of a call, checked against the schema of its tool. The message
+// names the known arguments that are wrong, and nothing that the client gave.
+export function parsed<S extends z.ZodObject>(schema: S, args: unknown): z.output<S> {
+  const { success, data, error } = schema.safeParse(args);
+  if (success) {
+    return data;
+  }
+  const names = Object.keys(schema.shape).filter(name => error.issues.some(issue => issue.path[0] === name));
+  const wrong = names.length > 0 ? `check ${names.join(', ')}` : 'an argument is not one of the tool';
+  throw new CliError('ARGUMENTS_INVALID', `The arguments do not match the schema of the tool: ${wrong}.`, EXIT_USAGE);
 }
 
 function shownTarget(target: TargetResult): object {

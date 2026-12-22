@@ -34,6 +34,7 @@ const REPLACED: { [code: string]: string } = {
 
 // Their messages quote no value and no path, and name no option.
 const NEUTRAL = new Set([
+  'ARGUMENTS_INVALID',
   'AUTH_FAILED',
   'AUTH_INTERACTIVE_REQUIRED',
   'CONFIG_CONFLICT',

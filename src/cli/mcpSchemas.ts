@@ -44,6 +44,15 @@ export const planSyncInput = z.strictObject({
     .describe('Files or folders to plan, relative to the local folder of the target, with "/" separators. Without it, the whole folder.'),
 });
 
+// The schema that the MCP library publishes, without its check: the library
+// answers a refusal by a text of its own, which can quote the names that the
+// client gave. The arguments are checked by `parsed`, in mcpTools.ts.
+export function published<T extends z.ZodType>(schema: T): T {
+  const standard = schema['~standard'];
+  const unchecked = { ...standard, jsonSchema: standard.jsonSchema, validate: (value: unknown) => ({ value }) };
+  return { '~standard': unchecked } as unknown as T;
+}
+
 // The results are open objects: a later version can add fields.
 const failure = z.looseObject({ code: z.string(), message: z.string() });
 const destination = z.looseObject({

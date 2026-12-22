@@ -23,7 +23,7 @@ const { conflictMessage, DEFAULT_MESSAGE, isKnownCode, mcpMessage } = require('.
 const { MAX_RUNNING, MAX_WAITING, OperationQueue } = require('../../src/cli/mcpQueue');
 const { checkRoots, checkUnchanged } = require('../../src/cli/mcpRoots');
 const schemas = require('../../src/cli/mcpSchemas');
-const { Call, failed, Tools } = require('../../src/cli/mcpTools');
+const { Call, failed, parsed, Tools } = require('../../src/cli/mcpTools');
 const { run } = require('../../src/cli/run');
 
 const SECRET = 'fake-mcp-secret';
@@ -321,7 +321,14 @@ describe('arguments', () => {
     ['no path in a selection', schemas.planSyncInput, { workspace: 'a', direction: 'upload', paths: [] }],
     ['too many paths', schemas.planSyncInput, { workspace: 'a', direction: 'upload', paths: Array(1001).fill('a') }],
   ])('refuse %s', (name, schema, value) => {
-    expect(schema.safeParse(value).success).toBe(false);
+    expect(errorOf(() => parsed(schema, value))).toMatchObject({ code: 'ARGUMENTS_INVALID' });
+  });
+
+  test('a refusal names the known arguments that are wrong, and nothing that the client gave', () => {
+    const message = value => errorOf(() => parsed(schemas.planSyncInput, value)).message;
+    expect(message({ workspace: 'a', direction: SECRET, paths: [SECRET], profile: 3 })).toMatch(/: check profile, direction\.$/);
+    expect(message({ workspace: 'a', direction: 'upload', [SECRET]: SECRET })).not.toContain(SECRET);
+    expect(errorOf(() => parsed(schemas.planSyncInput, [SECRET])).message).not.toContain(SECRET);
   });
 });
 

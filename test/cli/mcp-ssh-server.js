@@ -32,6 +32,9 @@ async function sshServer(accounts) {
     requests: [],
     // Called instead of the answer to a listing, when set.
     onList: null,
+    // Called before the answer to an authentication, and to a listing.
+    onAuthentication: null,
+    onListed: null,
   };
   const clients = new Set();
   const server = new Server({ hostKeys: [hostKey.private] }, client => {
@@ -51,6 +54,9 @@ async function sshServer(accounts) {
       }
       const accepted = context.method === 'password' && accounts[context.username] && accounts[context.username].password === context.password;
       state.authentications.push({ username: context.username, method: context.method, accepted: Boolean(accepted) });
+      if (state.onAuthentication) {
+        state.onAuthentication();
+      }
       if (accepted) {
         account = accounts[context.username];
         context.accept();
@@ -108,6 +114,9 @@ function serveFiles(sftp, account, state, client) {
       if (state.onList) {
         state.onList(client);
         return;
+      }
+      if (state.onListed) {
+        state.onListed();
       }
       listing.read = true;
       sftp.name(id, account().files.map(name => ({ filename: name, longname: name, attrs: FILE })));

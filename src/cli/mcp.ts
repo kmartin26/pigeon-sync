@@ -13,8 +13,9 @@ import {
   listTargetsOutput,
   planSyncInput,
   planSyncOutput,
+  published,
 } from './mcpSchemas';
-import { Call, failed, Tools } from './mcpTools';
+import { Call, failed, parsed, Tools } from './mcpTools';
 import type { Interrupt } from './connected';
 import { toJson } from './text';
 
@@ -116,11 +117,11 @@ function createServer(tools: Tools, calls: Calls, version: string): McpServer {
         'Offline: nothing is contacted. Gives the identifiers of the workspaces, valid for this server only, that the other tools need. ' +
         'Credentials are never shown. At most 100 targets by workspace: `counts` and `truncated` tell when there are more. ' +
         UNTRUSTED,
-      inputSchema: listTargetsInput,
+      inputSchema: published(listTargetsInput),
       outputSchema: listTargetsOutput,
       annotations: annotations(false),
     },
-    (args, ctx) => calls.run(ctx.mcpReq.signal, () => tools.listTargets(args))
+    (args, ctx) => calls.run(ctx.mcpReq.signal, () => tools.listTargets(parsed(listTargetsInput, args)))
   );
   server.registerTool(
     'check_connection',
@@ -130,11 +131,11 @@ function createServer(tools: Tools, calls: Calls, version: string): McpServer {
         'Checks one SFTP target up to its remote folder: configuration, destination policy of the user, host keys, credentials, connection and remote path. ' +
         'Connects only to a destination that the user allowed. Never asks for a password. Changes nothing. ' +
         UNTRUSTED,
-      inputSchema: checkConnectionInput,
+      inputSchema: published(checkConnectionInput),
       outputSchema: checkConnectionOutput,
       annotations: annotations(true),
     },
-    (args, ctx) => calls.run(ctx.mcpReq.signal, call => tools.checkConnection(args, call))
+    (args, ctx) => calls.run(ctx.mcpReq.signal, call => tools.checkConnection(parsed(checkConnectionInput, args), call))
   );
   server.registerTool(
     'plan_sync',
@@ -145,11 +146,11 @@ function createServer(tools: Tools, calls: Calls, version: string): McpServer {
         'and files found on the server only (extraneous), which are never removed. ' +
         'Large plans are truncated: `truncated` is then true, `counts` gives the totals, and the plan shown is incomplete. Give fewer `paths` to see all of a part; that part is another plan, with another planId. ' +
         UNTRUSTED,
-      inputSchema: planSyncInput,
+      inputSchema: published(planSyncInput),
       outputSchema: planSyncOutput,
       annotations: annotations(true),
     },
-    (args, ctx) => calls.run(ctx.mcpReq.signal, call => tools.planSync(args, call))
+    (args, ctx) => calls.run(ctx.mcpReq.signal, call => tools.planSync(parsed(planSyncInput, args), call))
   );
   return server;
 }
