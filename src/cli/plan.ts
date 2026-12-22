@@ -17,6 +17,9 @@ import type { PlanDocument, PlanOperation } from '../core/sync/planDocument';
 export interface PlanRequest {
   // The paths given with --path, normalized; undefined for the whole root.
   select?: string[];
+  // The identity that the local root had when the caller checked it; the root
+  // must still have it. Undefined: the identity that the plan finds first.
+  localRootId?: string;
 }
 
 type Cause = 'timedOut' | 'lost';
@@ -154,7 +157,8 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
     // Its identity is the one that the planner must find at the root.
     const current = await realpath(baseDir).catch(() => null);
     const checked = current === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
-    if (!checked || checked.type !== FileType.Directory || !checked.id) {
+    const expected = request.localRootId;
+    if (!checked || checked.type !== FileType.Directory || !checked.id || (expected !== undefined && checked.id !== expected)) {
       throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
     }
     rootId = checked.id;

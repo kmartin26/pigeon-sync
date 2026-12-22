@@ -155,11 +155,38 @@ function createServer(tools: Tools, calls: Calls, version: string): McpServer {
   return server;
 }
 
+const TOOLS = ['list_targets', 'check_connection', 'plan_sync'];
+
+// A call of a tool as the library may see it. The library repeats the name of
+// an unknown tool in its answer, and drops an argument named `__proto__`
+// before the schema of the tool can refuse it: both are replaced by a fixed
+// name, which gives the same refusal.
+export function withoutTraps<T>(message: T): T {
+  const { method, params } = message as any;
+  if (method !== 'tools/call' || !params || typeof params !== 'object') {
+    return message;
+  }
+  const name = typeof params.name !== 'string' || TOOLS.includes(params.name) ? params.name : 'unknown';
+  const args = params.arguments;
+  const trapped = args && typeof args === 'object' && Object.prototype.hasOwnProperty.call(args, '__proto__');
+  return { ...message, params: { ...params, name, ...(trapped ? { arguments: { proto: true } } : {}) } };
+}
+
 // The end of the connection with the client, however it comes: the end of
 // stdin, a write that fails, or a message that is too large.
 class Transport extends StdioServerTransport {
   constructor(private readonly onEnd: () => void) {
     super();
+  }
+
+  async start() {
+    const deliver = this.onmessage;
+    this.onmessage = message => {
+      if (deliver) {
+        deliver(withoutTraps(message));
+      }
+    };
+    await super.start();
   }
 
   async close() {

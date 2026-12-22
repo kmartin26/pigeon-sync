@@ -473,10 +473,36 @@ check('Q1 a line that is not a message does not stop the server', async () => {
   await client.stop();
 });
 
+// What the library refuses, or would drop, before the tools: nothing of the
+// client is repeated. The lines are written as they are, for `__proto__`.
+async function refusedByName(client, extra) {
+  const raw = params => {
+    const id = client.nextId;
+    client.nextId += 1;
+    const answer = new Promise(resolve => client.pending.set(id, resolve));
+    client.child.stdin.write(`{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":${params.replace(/}$/, `,"_meta":${JSON.stringify(extra)}}`)}}\n`);
+    return answer;
+  };
+  const unknown = await raw(`{"name":"${SECRET.argument}","arguments":{}}`);
+  assert.strictEqual(unknown.error.code, -32602, JSON.stringify(unknown));
+  for (const name of ['list_targets', 'check_connection']) {
+    const answer = await raw(`{"name":"${name}","arguments":{"workspace":"app","__proto__":{"${SECRET.argument}":1}}}`);
+    assert.strictEqual(codeOf(resultOf(answer)), 'ARGUMENTS_INVALID', name);
+  }
+  // A name or arguments of another type, and an unknown method.
+  for (const params of [`{"name":["${SECRET.argument}"],"arguments":{}}`, `{"name":"list_targets","arguments":["${SECRET.argument}"]}`, `{"name":"list_targets","arguments":"${SECRET.argument}"}`]) {
+    const answer = await raw(params);
+    assert.ok(answer.error || answer.result.isError, params);
+  }
+  const method = await client.request(SECRET.argument, { _meta: extra }).answer;
+  assert.strictEqual(method.error.code, -32601);
+}
+
 check('Q3 the arguments are checked before anything', async () => {
   const folder = ready('app', entry());
   const client = await serve([folder]);
   const before = client.watched().length;
+  await refusedByName(client, {});
   const plan = { workspace: 'app', direction: 'upload' };
   for (const [name, params] of [
     ['list_targets', { path: '/etc' }],
@@ -567,7 +593,8 @@ check('Q4 a root replaced while the server is awaited is not read, nor shown', a
     return read;
   };
   const plan = ['plan_sync', { workspace: 'app', direction: 'upload' }];
-  // During the authentication, then during the listing of the server.
+  // During the authentication: the other folder is not even listed. Then
+  // during the listing of the server.
   assert.strictEqual(await replaced(...plan, 'early', 'onAuthentication'), false, 'the other folder was read');
   await replaced(...plan, 'late', 'onListed');
   await replaced('check_connection', { workspace: 'app' }, 'doctor', 'onAuthentication');
@@ -592,6 +619,7 @@ check('Q1 the revision of the protocol without an initialization: same results, 
   assert.strictEqual((await call('check_connection', { workspace: 'app' })).ok, true);
   assert.strictEqual(codeOf(await call('list_targets', { [SECRET.argument]: 1 })), 'ARGUMENTS_INVALID');
   assert.strictEqual(codeOf(await call('check_connection', { workspace: '/etc' })), 'WORKSPACE_NOT_ALLOWED');
+  await refusedByName(client, meta);
   const before = peers.mute.connections;
   const cancelled = start('check_connection', { workspace: 'mute' });
   await until(() => peers.mute.connections === before + 1, 'the call connects');

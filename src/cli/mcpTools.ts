@@ -2,6 +2,7 @@
 // the commands of the command line interface, called directly, and results
 // that hold no secret, no path of the files of the user, and a bounded number
 // of entries. This module does not load the MCP library nor ssh2.
+import * as fs from 'fs';
 import type * as z from 'zod/v4';
 import type { ConnectedCommandSpec, ConnectedResult, Interrupt, Interrupts } from './connected';
 import { connectedResult } from './connected';
@@ -159,7 +160,7 @@ export class Tools {
 
   async checkConnection(args: TargetArguments, call: Call): Promise<object> {
     const { doctorSpec }: typeof import('./doctor') = require('./doctor');
-    const { root, result } = await this.connect(args, call, doctorSpec);
+    const { root, result } = await this.connect(args, call, () => doctorSpec);
     return fitted(divisor => connectedFields(root, result, divisor));
   }
 
@@ -167,7 +168,7 @@ export class Tools {
     // Before anything is looked at, as the command line.
     const select = selectionOf(args.paths);
     const { planSpec }: typeof import('./plan') = require('./plan');
-    const { root, result } = await this.connect(args, call, planSpec({ select }));
+    const { root, result } = await this.connect(args, call, localRootId => planSpec({ select, localRootId }));
     return fitted(divisor => {
       const fields: any = connectedFields(root, result, divisor);
       const { plan } = result.fields;
@@ -219,7 +220,7 @@ export class Tools {
   private async connect(
     args: TargetArguments,
     call: Call,
-    spec: ConnectedCommandSpec
+    specOf: (localRootId: string | undefined) => ConnectedCommandSpec
   ): Promise<{ root: Root; result: ConnectedResult }> {
     const root = this.rootOf(args.workspace);
     const slot = await this.queue.enter(handler => call.subscribe(reason => handler(interruption(reason))));
@@ -228,12 +229,18 @@ export class Tools {
         throw call.error;
       }
       const { workspace, cliPorts, evaluation } = this.evaluate(root);
+      const targets = selected(evaluation.targets, args);
+      // The identity of the local folder while the root is still the one of
+      // the user: the plan reads this folder, and no other one put in its
+      // place later.
+      const localRootId = targets.length === 1 ? identityOf(targets[0].localPath) : undefined;
+      checkUnchanged(root);
       const result = await connectedResult(
         {
           json: true,
           workspace: root.folder,
           configFile: workspace.configFile,
-          evaluation: { targets: selected(evaluation.targets, args), problems: evaluation.problems },
+          evaluation: { targets, problems: evaluation.problems },
           cliPorts,
           platform: this.environment.platform,
           env: this.environment.env,
@@ -243,22 +250,26 @@ export class Tools {
           persistent: true,
           onConnected: () => slot.connected(),
         },
-        {
-          ...spec,
-          // The folder can be replaced while the server is awaited: it is
-          // still the one of the user before its files are read…
-          run: step => {
-            checkUnchanged(root);
-            return spec.run(step);
-          },
-        }
+        specOf(localRootId)
       );
-      // … and before what was read is shown.
+      // The folder can be replaced while the server is awaited: nothing is
+      // shown of another one.
       checkUnchanged(root);
       return { root, result };
     } finally {
       slot.release();
     }
+  }
+}
+
+// As the local file system of the core names it. A folder that is gone has an
+// identity that no other one has.
+function identityOf(folder: string): string {
+  try {
+    const { dev, ino } = fs.lstatSync(folder);
+    return `${dev}:${ino}`;
+  } catch (error) {
+    return 'missing';
   }
 }
 

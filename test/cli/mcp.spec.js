@@ -332,6 +332,21 @@ describe('arguments', () => {
   });
 });
 
+describe('traps of the library', () => {
+  const { withoutTraps } = require('../../src/cli/mcp');
+
+  test('a call is changed only for an unknown tool or an argument named __proto__', () => {
+    const call = params => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params });
+    const plain = call({ name: 'list_targets', arguments: { workspace: 'a' }, _meta: { a: 1 } });
+    expect(withoutTraps(plain)).toEqual(plain);
+    const other = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+    expect(withoutTraps(other)).toBe(other);
+    expect(withoutTraps(call({ name: SECRET }))).toEqual(call({ name: 'unknown' }));
+    const trapped = JSON.parse('{"workspace":"a","__proto__":{}}');
+    expect(schemas.listTargetsInput.safeParse(withoutTraps(call({ name: 'list_targets', arguments: trapped })).params.arguments).success).toBe(false);
+  });
+});
+
 describe('tools', () => {
   const tools = (...folders) => new Tools(checkRoots(folders, environment()), environment());
   const plan = (operations, problems) => ({
