@@ -51,9 +51,9 @@ function listen(server) {
 
 // An SSH server that accepts PASSWORD, serves an empty SFTP channel and
 // forwards to the servers of this file.
-function sshServer() {
+function sshServer(options) {
   return listen(
-    new Server({ hostKeys: [hostKey] }, client => {
+    new Server({ hostKeys: [hostKey], ...options }, client => {
       client.on('error', () => undefined);
       client.on('authentication', ctx => {
         if (ctx.method === 'password' && ctx.password === PASSWORD) {
@@ -171,33 +171,74 @@ test('drop destroys the socket when it comes between the failure and the rejecti
   expect(openSockets()).toHaveLength(0);
 });
 
-test('drop destroys the socket after the server ended its side', async () => {
-  const upstream = await sshServer();
-  let sides;
-  const port = await listen(
+// A proxy whose `end` ends the side of the client only.
+async function endingProxy(port) {
+  let side;
+  const proxyPort = await listen(
     net.createServer({ allowHalfOpen: true }, socket => {
-      const server = net.connect(upstream, LOCAL);
-      sides = [socket, server];
-      peers.push(socket, server);
-      sides.forEach(side => side.on('error', () => undefined));
-      socket.on('data', chunk => server.write(chunk));
-      server.on('data', chunk => socket.writable && socket.write(chunk));
+      const upstream = net.connect(port, LOCAL);
+      side = socket;
+      peers.push(socket, upstream);
+      [socket, upstream].forEach(peer => peer.on('error', () => undefined));
+      socket.on('data', chunk => upstream.write(chunk));
+      upstream.on('data', chunk => socket.writable && socket.write(chunk));
     })
   );
-  const session = newSession({ retain: true });
-  await connect(session, { port });
-  const socket = clients[0]._sock;
-  const destroyedAtDrop = new Promise(resolve =>
-    clients[0].once('end', () => {
-      const { destroyed } = socket;
+  return { port: proxyPort, end: () => side.end() };
+}
+
+// Runs `action` while the client handles the end of its server, before or after
+// the listeners of the extension; resolves to whether its socket was destroyed
+// before that.
+function atEnd(client, order, action) {
+  return new Promise((resolve, reject) =>
+    client[order]('end', () => {
+      const { destroyed } = client._sock;
+      try {
+        action();
+        resolve(destroyed);
+      } catch (error) {
+        reject(error);
+      }
+    })
+  );
+}
+
+describe.each(['prependOnceListener', 'once'])('drop when the server ended its side (%s)', order => {
+  test('destroys the socket', async () => {
+    const proxy = await endingProxy(await sshServer());
+    const session = newSession({ retain: true });
+    await connect(session, { port: proxy.port });
+    const dropped = atEnd(clients[0], order, () => session.drop());
+    const socket = clients[0]._sock;
+    proxy.end();
+    // The client has received the end, and its socket is still open.
+    await expect(dropped).resolves.toBe(false);
+    expect(socket.destroyed).toBe(true);
+  });
+
+  // Once its server ended, ssh2 cannot compress another message: with zlib,
+  // whatever writes to the channel throws.
+  test.each(['none', 'zlib'])('destroys the socket of a hop, whose channel is not closed yet (%s)', async compress => {
+    const proxy = await endingProxy(await sshServer({ algorithms: { compress: [compress] } }));
+    const session = newSession({ retain: true });
+    await connect(session, {
+      port: proxy.port,
+      hop: { host: LOCAL, port: await sshServer(), username: 'user', password: PASSWORD },
+    });
+    const [socket] = openSockets();
+    const hop = clients.find(client => client._sock === socket);
+    const channel = clients.find(client => client !== hop)._sock;
+    let state;
+    const dropped = atEnd(hop, order, () => {
+      state = channel.outgoing.state;
       session.drop();
-      resolve(destroyed);
-    })
-  );
-  sides[0].end();
-  // The client has received the end, and its socket is still open.
-  await expect(destroyedAtDrop).resolves.toBe(false);
-  expect(socket.destroyed).toBe(true);
+    });
+    proxy.end();
+    await expect(dropped).resolves.toBe(false);
+    expect(state).not.toBe('closed');
+    expect(socket.destroyed).toBe(true);
+  });
 });
 
 test('drop closes an open connection, a second time without effect, and opens no other one', async () => {
