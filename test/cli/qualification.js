@@ -561,6 +561,21 @@ function checkEveryRun(result) {
   const textCode = /\(([A-Z_]+)\)$/m.exec(result.stderr || '');
   const errorCode = result.doc && result.doc.error ? result.doc.error.code : textCode ? textCode[1] : undefined;
   const roots = runRoots(result.argv, result.cwd, errorCode);
+  // A plan made: only the files of its uploads are opened, and only folders
+  // under its local root are listed.
+  const madePlan = isPlan && result.doc && result.doc.ok ? result.doc.plan : null;
+  const plannedFiles = new Set(
+    madePlan ? madePlan.operations.filter(op => op.action === 'upload' && op.type === 'file').map(op => path.join(madePlan.localRoot, op.path)) : []
+  );
+  const checkPlanned = (file, what) => {
+    const real = realOrSelf(file);
+    const stats = lstatOrNull(real);
+    const folder = stats !== null && !(stats instanceof Error) && stats.isDirectory();
+    assert.ok(
+      folder ? isUnder(real, madePlan.localRoot) : plannedFiles.has(real),
+      `${context}: ${what} ${file}, which is not ${folder ? 'under the local root' : 'a file'} of the plan`
+    );
+  };
   reads.concat(result.syscalls).forEach(({ file: name, failed, system, name: call, flags }) => {
     const file = path.resolve(result.cwd, name);
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
@@ -570,13 +585,24 @@ function checkEveryRun(result) {
     // the files of its plan, read-only, without following a link and without
     // waiting on a FIFO. Never a file that a case marks as excluded.
     const planRead = isPlan && roots.some(root => isUnder(file, root)) && isPlanRead(file, call, flags, system);
-    assert.ok(planRead || allowedOpen(file, roots, isConnected), `${context}: opened ${file}, outside the allowed files`);
+    const named = allowedOpen(file, roots, isConnected);
+    assert.ok(planRead || named, `${context}: opened ${file}, outside the allowed files`);
+    if (planRead && !named && madePlan) {
+      checkPlanned(file, 'opened');
+    }
     assert.ok(!(isPlan && NEVER_OPENED_BY_PLAN.has(file)), `${context}: opened ${file}, which the ignore setting excludes`);
     assert.ok(file !== '/dev/tty', `${context}: opened /dev/tty`);
     if (!failed) {
       (system ? openedBySystem : opened).add(file);
     }
   });
+  if (madePlan) {
+    result.watch
+      .filter(entry => entry.kind === 'fs' && /readdir|opendir/.test(entry.name))
+      .map(entry => path.resolve(result.cwd, entry.path))
+      .filter(folder => roots.some(root => isUnder(realOrSelf(folder), root)))
+      .forEach(folder => checkPlanned(folder, 'listed'));
+  }
   // Nothing outside the allowed folders is even looked at (lstat, stat,
   // readlink, realpath…): a path chosen by a configuration never reaches an
   // automounted or network folder.
@@ -1975,12 +2001,12 @@ function dockerOut(args) {
 
 const sshLog = server => dockerOut(['logs', server.container]).split('\n');
 
-// The tree of the account: types, modes, owners, sizes, times, link targets
-// and contents.
+// The tree of the account: types, modes, owners, sizes, inodes, modification
+// and change times, link targets and contents.
 function remoteTree(server) {
   return dockerOut([
     'exec', server.container, 'sh', '-c',
-    "find /home/tester -xdev -printf '%y %m %U %G %s %T@ %p -> %l\\n' | sort; find /home/tester -xdev -type f -exec sha256sum {} + | sort",
+    "find /home/tester -xdev -printf '%y %m %U %G %s %i %T@ %C@ %p -> %l\\n' | sort; find /home/tester -xdev -type f -exec sha256sum {} + | sort",
   ]);
 }
 
@@ -2348,6 +2374,8 @@ function planNetwork() {
     write(path.join(site, 'css', 'main.css'), 'body {}\n');
     write(path.join(site, 'secret.env'), `TOKEN=${SENTINELS.password}\n`);
     fs.symlinkSync('css/main.css', path.join(site, 'latest'));
+    // Beside the target, in the workspace: never read.
+    write(path.join(folder, 'notes.txt'), 'notes\n');
     touchLocal(site, ['index.html', 'same.txt', 'css/main.css', 'secret.env']);
     NEVER_OPENED_BY_PLAN.add(path.join(site, 'secret.env'));
     return site;
@@ -2499,11 +2527,11 @@ function planNetwork() {
 
   check('plan (network): a connection cut during the plan: CONNECTION_LOST (3); a server that stops answering: CONNECTION_TIMEOUT (3)', () => {
     assert.ok(middle !== null, 'no measure of the proxy');
-    const cut = withSshLogs(() => plan(proxyWorkspace(), [], { runner: proxy({ bytes: middle, action: 'cut' }) })).result;
+    const cut = planOn(proxyWorkspace(), [], { runner: proxy({ bytes: middle, action: 'cut' }) });
     assert.ok(cut.times.actionAt !== null, 'the proxy did not cut');
     failedAt(cut, 'plan', 'CONNECTION_LOST', 3);
     assert.strictEqual(cut.doc.error.message, 'The connection to the server was lost.');
-    const stalled = withSshLogs(() => plan(proxyWorkspace({ connectTimeout: 2000 }), [], { runner: proxy({ bytes: middle, action: 'stall' }) })).result;
+    const stalled = planOn(proxyWorkspace({ connectTimeout: 2000 }), [], { runner: proxy({ bytes: middle, action: 'stall' }) });
     assert.ok(stalled.times.actionAt !== null, 'the proxy did not stall');
     failedAt(stalled, 'plan', 'CONNECTION_TIMEOUT', 3);
     assert.strictEqual(stalled.doc.error.message, 'The server did not answer the reads of the plan in time.');
@@ -2514,7 +2542,8 @@ function planNetwork() {
   check('plan (network): SIGINT or SIGTERM during the plan: CANCELLED (130), every connection closed', () => {
     assert.ok(middle !== null, 'no measure of the proxy');
     ['SIGINT', 'SIGTERM'].forEach(name => {
-      const { result, logs } = withSshLogs(() => plan(proxyWorkspace(), [], { runner: { ...proxy({ bytes: middle, action: 'signal' }), signal: { name } } }));
+      const result = planOn(proxyWorkspace(), [], { runner: { ...proxy({ bytes: middle, action: 'signal' }), signal: { name } } });
+      const { logs } = result;
       assert.ok(result.times.signalAt !== null, `${name}: no signal sent`);
       failedAt(result, 'plan', 'CANCELLED', 130);
       assert.ok(result.times.exitAt - result.times.signalAt < 5000, `${name}: ended ${result.times.exitAt - result.times.signalAt} ms after the signal`);

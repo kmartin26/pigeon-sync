@@ -10,7 +10,14 @@
 // the running reads must come within `timeout` milliseconds: each answer
 // gives the next one the whole delay again. A read that waits in the queue
 // does not count, nor does the work of the planner between two reads.
-import { CliError, EXIT_INTERNAL } from './errors';
+//
+// A folder is listed only if it is still a folder, by `lstat`, just before:
+// SFTP lists a folder by its path and follows a link, so a folder replaced by
+// a link since the listing of its parent would be listed through that link.
+// `lstat` narrows that window to the time between the two requests; it does
+// not close it.
+import { CliError, EXIT_INTERNAL, EXIT_PLAN } from './errors';
+import { FileType } from '../core/fs';
 import type { FileSystem } from '../core/fs';
 
 // The reads that the planner makes on the remote side.
@@ -53,10 +60,11 @@ export function createRemoteView(
   };
   const armTimer = () => {
     stopTimer();
+    // DevSkim: ignore DS172411
     timer = setTimeout(() => {
       timer = undefined;
       onTimeout();
-    }, timeout); // DevSkim: ignore DS172411
+    }, timeout);
   };
 
   const answered = () => {
@@ -111,8 +119,15 @@ export function createRemoteView(
       }
     });
 
+  const list = async (dir: unknown, ...rest: unknown[]) => {
+    const stats: any = await read('lstat', [dir]);
+    if (!stats || stats.type !== FileType.Directory) {
+      throw new CliError('REMOTE_CHANGED', 'A remote folder changed while the plan read it.', EXIT_PLAN);
+    }
+    return read('list', [dir, ...rest]);
+  };
   READS.forEach(name => {
-    Object.defineProperty(view, name, { value: (...args: unknown[]) => read(name, args) });
+    Object.defineProperty(view, name, { value: name === 'list' ? list : (...args: unknown[]) => read(name, args) });
   });
 
   // Every other method of the prototype chain throws.

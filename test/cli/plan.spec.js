@@ -452,13 +452,38 @@ describe('pigeon plan', () => {
       expect(doc.error).toMatchObject({ code: 'PLAN_CONFLICT', problems: [{ code: 'CONFLICT', message: expect.stringContaining(root) }] });
     });
 
-    test('a local root changed since the evaluation of the workspace: LOCAL_CHANGED at the root (4)', async () => {
+    // Notes each local read (lstat, listing, open) under `folder`.
+    const watchLocal = folder => {
+      const seen = [];
+      const note = name => (original, object) =>
+        jest.spyOn(object, name).mockImplementation((file, ...rest) => {
+          if (path.resolve(String(file)).startsWith(folder)) {
+            seen.push(`${name} ${path.relative(folder, String(file))}`);
+          }
+          return original.call(object, file, ...rest);
+        });
+      note('lstat')(fs.lstat, fs);
+      note('readdir')(fs.readdir, fs);
+      note('open')(fs.promises.open, fs.promises);
+      return seen;
+    };
+
+    test('a local root changed since the evaluation of the workspace: LOCAL_CHANGED at the root (4), the new folder never read', async () => {
       fs.mkdirSync(path.join(workspace, 'one'));
       fs.mkdirSync(path.join(workspace, 'two'));
       fs.symlinkSync('one', path.join(workspace, 'entry'));
       const configuration = config({ context: 'entry' });
       await allow(configuration);
-      build(path.join(workspace, 'two'), { 'a.txt': 'a' });
+      build(path.join(workspace, 'two'), { 'a.txt': 'a', sub: { 'b.txt': 'b' } });
+      const seen = watchLocal(path.join(workspace, 'two'));
+      const lists = [];
+      const list = side.list;
+      Object.defineProperty(side, 'list', {
+        value(dir, ...rest) {
+          lists.push(dir);
+          return list.call(this, dir, ...rest);
+        },
+      });
       mockCreateConnection.mockImplementation(() => ({
         open: async () => {
           fs.unlinkSync(path.join(workspace, 'entry'));
@@ -470,6 +495,38 @@ describe('pigeon plan', () => {
       const { exitCode, doc } = await plan(configuration);
       expect(exitCode).toBe(4);
       expect(doc.error.problems).toEqual([{ code: 'LOCAL_CHANGED', path: '.' }]);
+      expect(seen).toEqual([]);
+      expect(lists).toEqual([]);
+    });
+
+    test('a link of the context redirected while the plan reads: the folder that the workspace check found is planned, the new one never read', async () => {
+      fs.mkdirSync(path.join(workspace, 'one'));
+      fs.mkdirSync(path.join(workspace, 'two'));
+      fs.symlinkSync('one', path.join(workspace, 'entry'));
+      const configuration = config({ context: 'entry', ignore: ['secret.env'] });
+      await allow(configuration);
+      build(path.join(workspace, 'one'), { 'a.txt': 'a', 'secret.env': 's' });
+      build(path.join(workspace, 'two'), { 'b.txt': 'b', sub: { 'c.txt': 'c' } });
+      const seen = watchLocal(path.join(workspace, 'two'));
+      const lstat = side.lstat;
+      let redirected = false;
+      Object.defineProperty(side, 'lstat', {
+        value(...args) {
+          if (!redirected) {
+            redirected = true;
+            fs.unlinkSync(path.join(workspace, 'entry'));
+            fs.symlinkSync('two', path.join(workspace, 'entry'));
+          }
+          return lstat.apply(this, args);
+        },
+      });
+      connectWith();
+      const { exitCode, doc } = await plan(configuration);
+      expect(redirected).toBe(true);
+      expect(exitCode).toBe(0);
+      expect(doc.plan.localRoot).toBe(path.join(workspace, 'one'));
+      expect(doc.plan.operations.map(op => op.path)).toEqual(['a.txt']);
+      expect(seen).toEqual([]);
     });
 
     test('a context that passes through a link inside the workspace: planned from its real folder', async () => {
@@ -568,6 +625,88 @@ describe('pigeon plan', () => {
       expect(doc.error).toEqual({ code: 'CONNECTION_TIMEOUT', message: 'The server did not answer the reads of the plan in time.' });
       expect(events.filter(event => event === 'close').length).toBeGreaterThanOrEqual(1);
       expect(client.isClosed).toBe(true);
+    });
+
+    test('the server closes the SFTP channel alone, a read pending: CONNECTION_LOST (3) at once, the connection closed', async () => {
+      const configuration = config({ connectTimeout: 5000 });
+      await allow(configuration);
+      build(site, { dir: { 'a.txt': 'a' } });
+      build(remote, { dir: {} });
+      const { EventEmitter } = require('events');
+      const channel = new EventEmitter();
+      client.getFsClient = () => channel;
+      const list = side.list;
+      Object.defineProperty(side, 'list', {
+        value(dir, ...rest) {
+          if (dir.endsWith('/dir')) {
+            // The channel closes; the SSH connection stays open, and the read
+            // fails only once it ends.
+            setImmediate(() => channel.emit('close'));
+            return new Promise((resolve, reject) => client.onEnd(() => reject(new Error('No response from server'))));
+          }
+          return list.call(this, dir, ...rest);
+        },
+      });
+      connectWith();
+      const started = Date.now();
+      const { exitCode, doc } = await plan(configuration);
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(exitCode).toBe(3);
+      expect(doc.error).toEqual({ code: 'CONNECTION_LOST', message: 'The connection to the server was lost.' });
+      expect(client.isClosed).toBe(true);
+      expect(channel.listenerCount('close')).toBe(0);
+    });
+
+    test('a local read that fails while a remote read is pending: LOCAL_UNREADABLE (4), no timer left', async () => {
+      const TIMEOUT = 61234;
+      const configuration = config({ connectTimeout: TIMEOUT });
+      await allow(configuration);
+      build(site, { locked: { 'a.txt': 'a' } });
+      build(remote, { locked: {} });
+      const timers = new Set();
+      const realSet = global.setTimeout;
+      const realClear = global.clearTimeout;
+      jest.spyOn(global, 'setTimeout').mockImplementation((fn, ms, ...rest) => {
+        const timer = realSet(fn, ms, ...rest);
+        if (ms === TIMEOUT) {
+          timers.add(timer);
+        }
+        return timer;
+      });
+      jest.spyOn(global, 'clearTimeout').mockImplementation(timer => {
+        timers.delete(timer);
+        return realClear(timer);
+      });
+      let pending = false;
+      const list = side.list;
+      Object.defineProperty(side, 'list', {
+        value(dir, ...rest) {
+          if (dir.endsWith('/locked')) {
+            // An answer that never comes, even after the close.
+            pending = true;
+            return new Promise(() => undefined);
+          }
+          return list.call(this, dir, ...rest);
+        },
+      });
+      const readdir = fs.readdir;
+      jest.spyOn(fs, 'readdir').mockImplementation((dir, ...rest) => {
+        if (String(dir).endsWith(`${path.sep}locked`)) {
+          const callback = rest[rest.length - 1];
+          // Fails once the remote read is sent.
+          const fail = () => (pending ? callback(Object.assign(new Error('EACCES: refused'), { code: 'EACCES' })) : setImmediate(fail));
+          setImmediate(fail);
+          return undefined;
+        }
+        return readdir.call(fs, dir, ...rest);
+      });
+      connectWith();
+      const { exitCode, doc } = await plan(configuration);
+      expect(pending).toBe(true);
+      expect(exitCode).toBe(4);
+      expect(doc.error.code).toBe('LOCAL_UNREADABLE');
+      expect(events).toContain('close');
+      expect(timers.size).toBe(0);
     });
 
     test('a server slow but active: no timeout', async () => {

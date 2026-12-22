@@ -319,7 +319,11 @@ connection (steps 1 to 6, the same codes), then a seventh step, `plan`:
    path, as the sync of the extension compares them: a file is uploaded when
    it is missing on the server or differs in size or modification time; a
    folder missing on the server is created; the `ignore` setting applies, and
-   the configuration files are never uploaded.
+   the configuration files are never uploaded. The local folder is read by
+   its real path, as the workspace check found it: if the context leads
+   elsewhere once connected, nothing is read (`LOCAL_CHANGED`). Each remote
+   folder is listed only if `lstat` still finds a folder just before
+   (`REMOTE_CHANGED` otherwise).
 2. The connection is closed as soon as the remote folder is read, whatever the
    result.
 3. Then the local files of the plan are read, for their SHA-256, and the
@@ -537,6 +541,7 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `PLAN_PROBLEMS` | 4 | `plan`: the plan has problems, listed in `error.problems` (see [Planning an upload](#planning-an-upload)). |
 | `PLAN_CONFLICT` | 4 | `plan`: the local and remote trees conflict, listed in `error.problems`. |
 | `LOCAL_UNREADABLE` | 4 | `plan`: a local folder could not be read while the trees were compared. |
+| `REMOTE_CHANGED` | 4 | `plan`: a remote folder was no longer a folder when the plan listed it. |
 | `CANCELLED` | 130 | `doctor`, `plan`: stopped by SIGINT, SIGTERM or SIGHUP. |
 
 Warnings of a target (they do not change the exit code):
@@ -625,6 +630,12 @@ There is no user setting for it in this version.
   replaced by another one exactly during its listing can go unnoticed: the plan
   then describes the other folder, or misses files. A command that runs a plan
   must check each file again when it uploads it.
+- SFTP lists a remote folder by its path, and the server follows a link
+  there. `pigeon plan` checks with `lstat` that each folder is still a folder
+  just before it lists it, but a folder replaced by a link between these two
+  requests is listed through the link: the plan can then describe remote
+  entries from elsewhere on the server. Only the server's own confinement (a
+  chroot) closes that window.
 - `pigeon doctor` refuses a remote path that is a symbolic link, even to a
   folder.
 - An SSH agent that asks for its own confirmation (`ssh-add -c`, a fingerprint

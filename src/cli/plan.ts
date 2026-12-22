@@ -6,6 +6,7 @@
 // ends: the files are read for their digests after it. This module loads
 // neither ssh2 nor the planner at its start: its final step requires them,
 // once the destination policy allows the destination.
+import * as path from 'path';
 import { ConnectedContext, FinalResult, FinalStep, runConnected } from './connected';
 import { CliError, EXIT_INTERNAL, EXIT_NETWORK, EXIT_PLAN, EXIT_USAGE, ProblemsError } from './errors';
 import { Output } from './output';
@@ -88,6 +89,7 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   const { TransferDirection }: typeof import('../core/transferTask') = require('../core/transferTask');
   const localFs: typeof import('../core/localFs').default = require('../core/localFs').default;
   const { createRemoteView }: typeof import('./remoteView') = require('./remoteView');
+  const { realpath }: typeof import('../core/configFile') = require('../core/configFile');
 
   const { config, target, destination } = step;
   const remoteFs: any = step.remoteFs;
@@ -95,6 +97,16 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   if (baseDir === undefined) {
     throw new CliError('INTERNAL_ERROR', 'Internal error.', EXIT_INTERNAL);
   }
+  // The planner reads the local folder by its real path, as the workspace
+  // check found it: a link of the context redirected since then is never
+  // followed. The ignore setting still sees the paths under the context as
+  // the configuration writes it.
+  const localRoot = target.localPath;
+  const ignore = config.ignore;
+  const localIgnore =
+    ignore &&
+    ((fsPath: string, side: any, isDirectory?: boolean) =>
+      ignore(side === 'local' ? path.join(baseDir, path.relative(localRoot, fsPath)) : fsPath, side, isDirectory));
 
   let cause: Cause | null = null;
   let closing = false;
@@ -111,23 +123,37 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
       step.close();
     },
   });
-  const leaves = [
-    remoteFs.getClient().onEnd((error: Error) => {
-      note('lost');
-      view.end(error);
-    }),
-    step.onInterrupt(error => view.end(error)),
-  ];
+  const lost = (error: Error) => {
+    note('lost');
+    view.end(error);
+  };
+  const leaves = [remoteFs.getClient().onEnd(lost), step.onInterrupt(error => view.end(error))];
+  // The server can close the SFTP channel alone: its pending reads would
+  // then wait for answers that never come.
+  const channel = remoteFs.getClient().getFsClient ? remoteFs.getClient().getFsClient() : undefined;
+  if (channel && typeof channel.once === 'function') {
+    const closed = () => {
+      lost(new CliError('CONNECTION_LOST', CONNECTION_LOST, EXIT_NETWORK));
+      step.close();
+    };
+    channel.once('close', closed);
+    leaves.push(() => channel.removeListener('close', closed));
+  }
 
   let plan;
   try {
+    // The context still leads to that folder; otherwise nothing is read.
+    const current = await realpath(baseDir).catch(() => null);
+    if (current !== localRoot) {
+      throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
+    }
     plan = await planSync({
-      source: { fs: localFs, root: baseDir, side: 'local' },
+      source: { fs: localFs, root: localRoot, side: 'local' },
       // Without its final separators: a server follows a link named with a
       // final "/".
       target: { fs: view.fs, root: config.remotePath.replace(/\/+$/, '') || '/', side: 'remote' },
       direction: TransferDirection.LOCAL_TO_REMOTE,
-      option: { ignore: config.ignore, reportExtraneous: true },
+      option: { ignore: localIgnore, reportExtraneous: true },
       transferSettings: { perserveTargetMode: false },
       reverseTransferSettings: { perserveTargetMode: false },
       ends: [step.onInterrupt],
@@ -146,6 +172,8 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
     throw translate(error, cause);
   } finally {
     closing = true;
+    // No read waits nor times out once the planner has ended.
+    view.end(new CliError('INTERNAL_ERROR', 'Internal error.', EXIT_INTERNAL));
     leaves.forEach(leave => leave());
     step.close();
   }

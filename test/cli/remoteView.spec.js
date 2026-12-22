@@ -2,7 +2,7 @@
 // few reads at once, within an inactivity timeout.
 const path = require('path');
 const { createRemoteView, READ_LIMIT } = require('../../src/cli/remoteView');
-const { SFTPFileSystem, RemoteFileSystem } = require('../../src/core/fs');
+const { SFTPFileSystem, RemoteFileSystem, FileType } = require('../../src/core/fs');
 const LocalRemoteFs = require('../helper/localRemoteFs').default;
 
 // A remote file system whose reads wait until the test answers them.
@@ -38,13 +38,36 @@ describe('createRemoteView', () => {
     const { side, calls } = pendingFs();
     const view = createRemoteView(side, { timeout: 1000, onTimeout: () => undefined });
     const listed = view.fs.list('/r', { strict: true });
-    expect(calls.map(call => [call.name, call.args])).toEqual([['list', ['/r', { strict: true }]]]);
-    calls[0].resolve(['entry']);
+    // A folder is listed once lstat finds it still a folder.
+    expect(calls.map(call => [call.name, call.args])).toEqual([['lstat', ['/r']]]);
+    calls[0].resolve({ type: FileType.Directory });
+    await tick();
+    expect(calls.map(call => [call.name, call.args])).toEqual([
+      ['lstat', ['/r']],
+      ['list', ['/r', { strict: true }]],
+    ]);
+    calls[1].resolve(['entry']);
     await expect(listed).resolves.toEqual(['entry']);
     const failed = view.fs.lstat('/x');
     const error = Object.assign(new Error('no such file'), { code: 2 });
-    calls[1].reject(error);
+    calls[2].reject(error);
     await expect(failed).rejects.toBe(error);
+    expect(view.running).toBe(0);
+  });
+
+  test('a folder that is no longer a folder when it is listed: REMOTE_CHANGED, never listed', async () => {
+    const { side, calls } = pendingFs();
+    const view = createRemoteView(side, { timeout: 1000, onTimeout: () => undefined });
+    for (const type of [FileType.SymbolicLink, FileType.File, FileType.Unknown]) {
+      const listed = view.fs.list('/r/d');
+      calls[calls.length - 1].resolve({ type });
+      await expect(listed).rejects.toMatchObject({ code: 'REMOTE_CHANGED', exitCode: 4 });
+    }
+    const missing = view.fs.list('/r/gone');
+    const error = Object.assign(new Error('no such file'), { code: 2 });
+    calls[calls.length - 1].reject(error);
+    await expect(missing).rejects.toBe(error);
+    expect(calls.map(call => call.name)).toEqual(['lstat', 'lstat', 'lstat', 'lstat']);
     expect(view.running).toBe(0);
   });
 
