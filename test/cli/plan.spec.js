@@ -576,6 +576,45 @@ describe('pigeon plan', () => {
       expect(listed).toEqual([]);
     });
 
+    test('interrupted while a local folder is checked: the folder is not listed once the plan has ended', async () => {
+      const configuration = config();
+      await allow(configuration);
+      build(site, { dir: { 'b.txt': 'b' } });
+      const listed = [];
+      const readdir = fs.readdir;
+      jest.spyOn(fs, 'readdir').mockImplementation((dir, ...rest) => {
+        listed.push(path.relative(site, String(dir)));
+        return readdir.call(fs, dir, ...rest);
+      });
+      let interrupt;
+      const interrupts = {
+        subscribe(handler) {
+          interrupt = handler;
+          return () => undefined;
+        },
+      };
+      // The first lstat of the folder is the one of its listing; the second
+      // one checks it before it is listed. That one answers after the plan.
+      const lstat = fs.lstat;
+      let seen = 0;
+      let answer;
+      jest.spyOn(fs, 'lstat').mockImplementation((file, ...rest) => {
+        if (String(file) === path.join(site, 'dir') && (seen += 1) === 2) {
+          answer = () => lstat.call(fs, file, ...rest);
+          interrupt('signal');
+          return undefined;
+        }
+        return lstat.call(fs, file, ...rest);
+      });
+      connectWith();
+      const { exitCode, doc } = await plan(configuration, [], { interrupts });
+      expect(exitCode).toBe(130);
+      expect(doc.error.code).toBe('CANCELLED');
+      answer();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(listed.filter(dir => !dir.startsWith('..'))).toEqual(['']);
+    });
+
     test('a local root that the configuration files exclude: PATH_EXCLUDED (4), not LOCAL_CHANGED', async () => {
       fs.mkdirSync(path.join(site, '.vscode', 'sftp.json'), { recursive: true });
       const configuration = config({ context: 'site/.vscode/sftp.json' });

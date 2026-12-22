@@ -8,7 +8,7 @@
 // once the destination policy allows the destination.
 import * as path from 'path';
 import { ConnectedCommandSpec, ConnectedContext, FinalResult, FinalStep, runConnected } from './connected';
-import { CliError, EXIT_INTERNAL, EXIT_NETWORK, EXIT_PLAN, EXIT_USAGE, ProblemsError } from './errors';
+import { CliError, EXIT_CANCELLED, EXIT_INTERNAL, EXIT_NETWORK, EXIT_PLAN, EXIT_USAGE, ProblemsError } from './errors';
 import { Output } from './output';
 import { baseDirOf } from './targets';
 import { printable } from './text';
@@ -153,33 +153,50 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   let rootId: string | undefined;
   let sourceFs: any = localFs;
   try {
-    // The context still leads to that folder; otherwise nothing is read.
-    // Its identity is the one that the planner must find at the root.
-    const current = await realpath(baseDir).catch(() => null);
-    const checked = current === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
-    const expected = request.localRootId;
-    if (!checked || checked.type !== FileType.Directory || !checked.id || (expected !== undefined && checked.id !== expected)) {
-      throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
+    // The identity of the root is the one that the planner must find there. It
+    // is checked before any path is resolved: a link put in its place is not
+    // followed, even to find where it leads. A caller that gives the identity
+    // has checked the context; otherwise the context still leads to the root.
+    const isRoot = async (id: string | undefined) => {
+      const stats = await localFs.lstat(localRoot).catch(() => null);
+      if (!stats || stats.type !== FileType.Directory || !stats.id || (id !== undefined && stats.id !== id)) {
+        return undefined;
+      }
+      return (await realpath(localRoot).catch(() => null)) === localRoot ? stats.id : undefined;
+    };
+    const changed = (folder: string) => problemsError([{ code: 'LOCAL_CHANGED', path: path.relative(localRoot, folder) || '.' }]);
+    const leads = request.localRootId !== undefined || (await realpath(baseDir).catch(() => null)) === localRoot;
+    rootId = leads ? await isRoot(request.localRootId) : undefined;
+    if (rootId === undefined) {
+      throw changed(localRoot);
     }
-    rootId = checked.id;
     const expectedId = rootId;
     // The server is awaited while the planner goes down the local folders. So
     // each of its reads is made only while the root is still that folder, and
-    // while the folder of the read is at its real path: nothing is read under
-    // a folder put in place of the root, nor through a link put in place of a
-    // folder below it.
-    const inRoot = (read: any, folderOf: (fsPath: string) => string) => async (fsPath: string, ...rest: unknown[]) => {
-      const real = await realpath(localRoot).catch(() => null);
-      const stats = real === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
-      if (!stats || stats.type !== FileType.Directory || stats.id !== expectedId) {
-        throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
+    // while no folder from the root to the read is a link: nothing is read
+    // under a folder put in place of the root, nor through a link put in place
+    // of a folder below it. No read starts once the plan has ended.
+    const checkWanted = () => {
+      if (closing || step.interrupted()) {
+        throw new CliError('CANCELLED', 'The plan has ended.', EXIT_CANCELLED);
       }
-      // A folder that is gone, or that cannot be read, gives the error of the
-      // read itself.
-      const folder = folderOf(fsPath);
-      const realFolder = await realpath(folder).catch(() => folder);
-      if (realFolder !== folder) {
-        throw problemsError([{ code: 'LOCAL_CHANGED', path: path.relative(localRoot, folder) || '.' }]);
+    };
+    const inRoot = (read: any, folderOf: (fsPath: string) => string) => async (fsPath: string, ...rest: unknown[]) => {
+      const same = await isRoot(expectedId);
+      checkWanted();
+      if (same === undefined) {
+        throw changed(localRoot);
+      }
+      let folder = localRoot;
+      for (const name of path.relative(localRoot, folderOf(fsPath)).split(path.sep).filter(part => part !== '' && part !== '..')) {
+        folder = path.join(folder, name);
+        // A folder that is gone, or that cannot be read, stops the plan with
+        // the error of its read.
+        const stats = await localFs.lstat(folder);
+        checkWanted();
+        if (stats.type !== FileType.Directory) {
+          throw changed(folder);
+        }
       }
       return read.call(localFs, fsPath, ...rest);
     };

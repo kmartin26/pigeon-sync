@@ -6,7 +6,7 @@ export const SCHEMA_VERSION = 1;
 export const MAX_SELECTED = 1000;
 
 const MAX_NAME = 1024;
-const MAX_PATH = 4096;
+export const MAX_PATH = 4096;
 
 // Text without a null character, which no path and no name can hold.
 const text = (max: number) =>

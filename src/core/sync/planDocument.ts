@@ -215,9 +215,12 @@ async function rootProblem(plan: SyncPlan): Promise<PlanProblemCode | null> {
     return 'LOCAL_UNSUPPORTED';
   }
   try {
-    const real = await realpath(plan.config.source.root);
-    const stats = await fs.promises.lstat(real);
-    return real === listed.realpath && stats.isDirectory() && identityOf(stats) === listed.id ? null : 'LOCAL_CHANGED';
+    // The identity first: a link put in place of the folder is not resolved.
+    const stats = await fs.promises.lstat(listed.realpath);
+    if (!stats.isDirectory() || identityOf(stats) !== listed.id) {
+      return 'LOCAL_CHANGED';
+    }
+    return (await realpath(plan.config.source.root)) === listed.realpath ? null : 'LOCAL_CHANGED';
   } catch (error) {
     return CHANGED_CODES.includes(error.code) ? 'LOCAL_CHANGED' : 'LOCAL_UNREADABLE';
   }

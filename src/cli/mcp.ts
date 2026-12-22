@@ -12,6 +12,8 @@ import {
   listTargetsInput,
   listTargetsOutput,
   planSyncInput,
+  MAX_PATH,
+  MAX_SELECTED,
   planSyncOutput,
   published,
 } from './mcpSchemas';
@@ -200,11 +202,15 @@ export function withoutEcho<T>(message: T): T {
   };
 }
 
+// The largest message that is read: the most `paths` of the longest size, each
+// character escaped as \uXXXX, and the rest of the call.
+const MAX_MESSAGE_SIZE = MAX_SELECTED * (MAX_PATH * 6 + 3) + 1024 * 1024;
+
 // The end of the connection with the client, however it comes: the end of
 // stdin, a write that fails, or a message that is too large.
 class Transport extends StdioServerTransport {
   constructor(private readonly onEnd: () => void) {
-    super();
+    super(process.stdin, process.stdout, { maxBufferSize: MAX_MESSAGE_SIZE });
   }
 
   async start() {

@@ -524,6 +524,14 @@ check('Q3 the arguments are checked before anything', async () => {
   ]) {
     assert.strictEqual(codeOf(await client.call(name, params)), 'ARGUMENTS_INVALID', `${name} ${JSON.stringify(params).slice(0, 80)}`);
   }
+  // The largest selection of the schema, in ASCII JSON: over 24 MiB. It is
+  // read, and refused for its workspace.
+  const id = client.nextId;
+  client.nextId += 1;
+  const largest = new Promise(resolve => client.pending.set(id, resolve));
+  const escaped = JSON.stringify(Array.from({ length: 1000 }, (_, index) => `${index}`.padEnd(4096, '-'))).replace(/-/g, '\\u00e9');
+  client.child.stdin.write(`{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":"plan_sync","arguments":{"workspace":"other","direction":"upload","paths":${escaped}}}}\n`);
+  assert.strictEqual(codeOf(resultOf(await largest)), 'WORKSPACE_NOT_ALLOWED');
   for (const value of ['../x', '/etc/passwd', 'a/../../x', 'a//b', './a']) {
     assert.strictEqual(codeOf(await client.call('plan_sync', { ...plan, paths: [value] })), 'PATH_INVALID', value);
   }
@@ -618,7 +626,7 @@ check('Q4 a folder replaced by a link while the server is awaited is not followe
     // The second one is not listed yet when it is replaced: it is then a link
     // of the workspace, which the plan refuses.
     assert.deepStrictEqual(result.error.problems, [{ code: name === 'css' ? 'LOCAL_CHANGED' : 'LINK_OUTSIDE_ROOT', path: name }]);
-    assert.ok(!client.watched().some(record => record.path && (record.path.includes('outside.txt') || (record.path === link && /readdir|opendir/.test(record.name)))), 'the link was followed');
+    assert.ok(!client.watched().some(record => record.path && (record.path.includes('outside.txt') || (record.path === link && /readdir|opendir|realpath|\.stat/.test(record.name)))), 'the link was followed');
     await client.stop();
     fs.unlinkSync(link);
     fs.renameSync(path.join(folder, 'moved'), link);
