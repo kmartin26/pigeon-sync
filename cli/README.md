@@ -5,11 +5,11 @@ It reads the `.vscode/sftp.json` of a workspace, as the extension uses it, and
 works without VS Code.
 
 It checks a configuration, lists its destinations, keeps the host keys of the
-SSH servers that you trust, and checks that a target can connect. Only
-`pigeon trust` (for the key exchange only, when you give no key) and
-`pigeon doctor` (for the destinations that your destination policy allows)
-open a connection. No command asks for anything, writes on a server or
-transfers files.
+SSH servers that you trust, checks that a target can connect, and plans an
+upload without running it. Only `pigeon trust` (for the key exchange only,
+when you give no key), `pigeon doctor` and `pigeon plan` (for the
+destinations that your destination policy allows) open a connection. No
+command asks for anything, writes on a server or transfers files.
 
 ## Requirements
 
@@ -21,7 +21,7 @@ The package is not published yet. Install it from its archive, in a project or
 in a folder of your choice:
 
 ```sh
-npm install --prefix ~/pigeon-cli ./kmartin26-pigeon-sync-cli-0.1.0.tgz
+npm install --prefix ~/pigeon-cli ./kmartin26-pigeon-sync-cli-0.2.0.tgz
 ~/pigeon-cli/node_modules/.bin/pigeon --version
 ```
 
@@ -36,6 +36,8 @@ pigeon trust        [--workspace <folder>] [--context <folder>] [--profile <name
 pigeon trust        [--workspace <folder>] [--context <folder>] [--profile <name>] [--hop 1|2]
                     --remove [--json]
 pigeon doctor       [--workspace <folder>] [--context <folder>] [--profile <name>] [--json]
+pigeon plan         --direction upload [--path <path>]... [--workspace <folder>]
+                    [--context <folder>] [--profile <name>] [--json]
 pigeon --help | -h  [command]
 pigeon --version    [--json]
 ```
@@ -48,6 +50,8 @@ pigeon --version    [--json]
   fingerprint matches the one you give (see [Trusting a server](#trusting-a-server)).
 - `doctor` checks one SFTP target from its configuration to its remote folder,
   without writing anything (see [Checking a target](#checking-a-target)).
+- `plan` plans the upload of one SFTP target, without running it and without
+  writing anything (see [Planning an upload](#planning-an-upload)).
 
 A *target* is an entry without profiles, or one profile of an entry with
 profiles. An entry with profiles is only used through its profiles.
@@ -268,7 +272,8 @@ error `details.server`, the name of the server in the trust store).
 
 ### The destination policy
 
-`pigeon doctor` connects only to the destinations that you allow, in the file
+`pigeon doctor` and `pigeon plan` connect only to the destinations that you
+allow, in the file
 `destinations.json` beside the trust store (same folder, same protections:
 folder 700, file 600, owned by you, not a symbolic link, 1 MiB at most, UTF-8).
 No command writes it: edit it by hand. Without it, every destination is
@@ -294,6 +299,8 @@ keys or the network are used.
 - The policy must be outside the workspace: if the folder of the policy is
   in the workspace (real paths), it is not read (`POLICY_INSIDE_WORKSPACE`,
   exit code 5).
+- `pigeon plan` needs `read` too: it reads the remote folder and writes
+  nothing. A later command that writes will need its own permission.
 
 The policy protects against what a workspace holds: an `sftp.json`, or files
 that a tool wrote in the workspace, cannot make the command connect to a
@@ -302,11 +309,154 @@ that chooses the environment of the command (`HOME`, `XDG_CONFIG_HOME`) or
 that can write in your configuration folder: such a process could already run
 `ssh` with your keys.
 
+## Planning an upload
+
+`pigeon plan --direction upload` makes the plan of an upload to one SFTP
+target, and does not run it. It runs the checks of `pigeon doctor` up to the
+connection (steps 1 to 6, the same codes), then a seventh step, `plan`:
+
+1. The local folder of the target (its `context`) is compared with its remote
+   path, as the sync of the extension compares them: a file is uploaded when
+   it is missing on the server or differs in size or modification time; a
+   folder missing on the server is created; the `ignore` setting applies, and
+   the configuration files are never uploaded. The local folder is read by
+   its real path, as the workspace check found it: if the context leads
+   elsewhere once connected, nothing is read, and if another folder took its
+   place while it was compared, no file is read (`LOCAL_CHANGED`). Each remote
+   folder is listed only if `lstat` still finds a folder just before
+   (`REMOTE_CHANGED` otherwise, also for a folder gone meanwhile).
+2. The connection is closed as soon as the remote folder is read, whatever the
+   result.
+3. Then the local files of the plan are read, for their SHA-256, and the
+   targets of the local links.
+
+`--direction upload` is required: it is the only direction. `--path <path>`
+plans only this file or folder, relative to the local folder of the target
+and, on the server, to its remote path; repeat it for several paths (1000 at
+most). A path is written with `/`, without `.`, `..` or empty names (a single
+final `/` is allowed); otherwise the command line is refused
+(`PATH_INVALID`, exit code 64) before anything is read.
+
+```text
+$ pigeon plan --direction upload
+Workspace: /work/site
+Configuration: /work/site/.vscode/sftp.json
+Target: . | "site"
+Destination: sftp tester@127.0.0.1:52222 /upload/demo
+  id sha256:84078cd810f77b36ef01165e5afeca4c8781953bfcd45804bfc07a424892bd98
+Destination policy: /srv/me/.config/pigeon-sync/destinations.json
+
+[ok] configuration
+[ok] protocol
+[ok] policy
+[ok] hostKeys
+[ok] credentials
+[ok] connection
+[ok] plan
+
+Plan sha256:59b1dd47d22e2716df08625771303ab6bebbc7b691620b15d82930bca9dbba11
+  local /work/site
+  remote /upload/demo
+mkdir .vscode
+mkdir img
+upload img/logo.png (5120 bytes)
+upload index.html (33 bytes, replaces 13 bytes, remote newer)
+upload latest -> img/logo.png
+extraneous old.html (file)
+3 upload(s), 2 folder(s) to create, 1 extraneous, 0 skipped.
+
+pigeon plan passed.
+```
+
+The folder `.vscode` is created, empty, as the sync of the extension creates
+it: the configuration file is never uploaded. Add `.vscode` to `ignore` to
+leave it out.
+
+With `--json`, the document has the fields of `pigeon doctor`, the check
+`plan` instead of `remotePath`, and, when the plan is ready, `plan` (the same
+plan, wrapped here):
+
+```json
+{"planVersion":1,"direction":"upload",
+ "destination":"sha256:84078cd810f77b36ef01165e5afeca4c8781953bfcd45804bfc07a424892bd98",
+ "localRoot":"/work/site","remoteRoot":"/upload/demo","selection":[],
+ "createRemoteRoot":false,
+ "operations":[
+   {"action":"mkdir","path":".vscode"},
+   {"action":"mkdir","path":"img"},
+   {"action":"upload","path":"img/logo.png","type":"file","size":5120,
+    "mtime":1767319445,
+    "sha256":"a11937f356a9b0ba592c82f5290bac8016cb33a3f9bc68d3490147c158ebb10d",
+    "remote":null},
+   {"action":"upload","path":"index.html","type":"file","size":33,
+    "mtime":1767319445,
+    "sha256":"01bc95afcddca475d48a9301846a44db8f47af470f450743afc4edefb15baf52",
+    "remote":{"type":"file","size":13,"mtime":1797898574},"remoteNewer":true},
+   {"action":"upload","path":"latest","type":"symlink",
+    "linkTarget":"img/logo.png","remote":null}],
+ "extraneous":[{"path":"old.html","type":"file"}],
+ "skipped":[],
+ "planId":"sha256:59b1dd47d22e2716df08625771303ab6bebbc7b691620b15d82930bca9dbba11"}
+```
+
+- `operations` are sorted by path, a `mkdir` before the uploads below it.
+  Paths are relative to the two roots, with `/`. Times are in seconds.
+- An upload of a file gives its size, modification time and SHA-256, and what
+  it replaces: `remote` (`size`, `mtime`) or `null`. `remoteNewer` is `true`
+  when the file on the server is newer than the local one.
+- A local symbolic link is uploaded as a link (`linkTarget`, as it is written).
+  A link must point inside the local folder of the target, by a relative path,
+  without going through another link; otherwise the plan fails with
+  `LINK_OUTSIDE_ROOT`.
+- `createRemoteRoot` is `true` when the remote path does not exist yet.
+- `extraneous` lists what exists on the server only (`file`, `directory`,
+  `symlink` or `other`). It is never removed.
+- `skipped` lists local entries that cannot be uploaded (`type`: a FIFO, a
+  socket or a device).
+- `selection` gives the paths of `--path`, normalized.
+- `planId` is `sha256:` and the SHA-256 of the document without `planId`, in a
+  canonical JSON (keys sorted, no spaces). Two plans of the same files, with
+  the same remote state, destination and selection, have the same `planId`;
+  the time of the plan is not in it.
+
+When the plan cannot be made, the command exits with 4 and `error.problems`
+lists every problem, sorted:
+
+| Problem | Meaning |
+| --- | --- |
+| `PATH_NOT_FOUND` | A path of `--path` does not exist locally. |
+| `PATH_EXCLUDED` | A path of `--path`, or the whole folder, is excluded by the `ignore` setting. |
+| `PATH_NOT_FOLDER` | A path of `--path` goes through something that is not a folder. |
+| `PATH_UNSUPPORTED` | A path of `--path` names an entry that cannot be uploaded. |
+| `LINK_OUTSIDE_ROOT` | A local link points outside the local folder, absolutely, upward or through another link. |
+| `LOCAL_CHANGED` | A local file, link or folder changed between the comparison and its read, or the local folder (`.`) is no longer the one that the workspace check found. |
+| `LOCAL_UNREADABLE` | A local file could not be read. |
+| `LOCAL_UNSUPPORTED` | A local file has no identity that the command can check. |
+
+A conflict between the local and remote trees (`PLAN_CONFLICT`: a remote path
+that is a file or a link, an entry of another type on each side) gives one
+problem `{code: "CONFLICT", message}` per conflict, as the planner reports it.
+
+A local link to `../../etc/hosts`:
+
+```text
+[failed] plan PLAN_PROBLEMS: The plan cannot be made: it has a problem.
+
+problem LINK_OUTSIDE_ROOT hosts
+
+pigeon plan failed (PLAN_PROBLEMS).
+```
+
+What the plan does not check: the permissions on the server, the free space,
+and the state of the server when an upload runs. A plan describes the two
+trees when it was made; a command that runs it must check them again.
+
 ### Command line errors
 
 Unknown options, unknown commands, missing or empty values, repeated options,
 `--` and incompatible options (`--help` or `--version` with other options or a
-command) are errors with exit code 64. The messages never repeat the value of
+command, an option of another command) are errors with exit code 64. Only
+`--path` may be repeated. The messages never repeat the value of
 an argument.
 
 ## Output
@@ -362,32 +512,38 @@ Every document has `schemaVersion` (1), `command`, `ok` and `exitCode`.
 | `ACCESS_REFUSED` | 2 | In a target or an entry problem: the security policy refuses an access. |
 | `REMOTE_UNSUPPORTED` | 2 | In a target: the `remote` key is used. |
 | `HOP_CHAIN_UNSUPPORTED` | 2 | In a target: more than one hop. |
-| `TARGET_AMBIGUOUS` | 2 | `trust`, `doctor`: the selection does not give exactly one target. |
+| `TARGET_AMBIGUOUS` | 2 | `trust`, `doctor`, `plan`: the selection does not give exactly one target. |
 | `TRUST_NOT_SSH` | 2 | `trust`: the target does not use SFTP. |
 | `HOP_NOT_FOUND` | 2 | `trust`: the target has no connection of `--hop`. |
 | `TRUST_ENDPOINT_UNSUPPORTED` | 2 | `trust`: the store cannot name the server. |
 | `FINGERPRINT_MISMATCH` | 3 | `trust`: the key has another fingerprint than the one given. Nothing is written. |
-| `HOST_KEY_CHANGED` | 3 | `trust`: the store has another key of the same type for the server. `doctor`: the server presented a key that the store does not trust. |
-| `NETWORK_ERROR` | 3 | `trust`, `doctor`: the connection or the key exchange failed, a bastion did not forward, or the server closed the connection. |
-| `TRUST_STORE_INVALID` | 3 | `trust`, `doctor`: the trust store cannot be read or used. |
+| `HOST_KEY_CHANGED` | 3 | `trust`: the store has another key of the same type for the server. `doctor`, `plan`: the server presented a key that the store does not trust. |
+| `NETWORK_ERROR` | 3 | `trust`, `doctor`, `plan`: the connection or the key exchange failed, a bastion did not forward, or the server closed the connection. |
+| `TRUST_STORE_INVALID` | 3 | `trust`, `doctor`, `plan`: the trust store cannot be read or used. |
 | `TRUST_STORE_LOCKED` | 3 | `trust`: another change of the trust store is running. |
-| `PLATFORM_UNSUPPORTED` | 2 | `doctor`: Windows, where the trust store and the policy cannot be checked. |
-| `PROTOCOL_UNSUPPORTED` | 2 | `doctor`: the target does not use SFTP. |
-| `CONFIG_UNSUPPORTED` | 2 | `doctor`: a connection option that the command does not support, or a wrong `connectTimeout`. |
-| `DESTINATION_NOT_ALLOWED` | 5 | `doctor`: the destination policy does not allow the destination. |
-| `POLICY_INVALID` | 5 | `doctor`: the destination policy cannot be read or is invalid. |
-| `POLICY_INSIDE_WORKSPACE` | 5 | `doctor`: the destination policy is in the workspace. |
-| `HOST_KEY_UNKNOWN` | 3 | `doctor`: the trust store has no key for a server of the chain. |
-| `AUTH_INTERACTIVE_REQUIRED` | 3 | `doctor`: a connection would need something typed by the user. |
-| `CREDENTIALS_INVALID` | 3 | `doctor`: a private key cannot be read, is not a private key, or its passphrase is wrong. |
-| `CREDENTIALS_UNSUPPORTED` | 3 | `doctor`: the key of a hop would be read on the server before it. |
-| `CONNECTION_TIMEOUT` | 3 | `doctor`: the server did not complete the connection, open the SFTP channel or read the remote path in time. |
-| `AUTH_FAILED` | 3 | `doctor`: the server refused the authentication. |
-| `SFTP_UNAVAILABLE` | 3 | `doctor`: the server refused the SFTP subsystem. |
-| `CONNECTION_LOST` | 3 | `doctor`: the connection ended while the remote path was read. |
+| `PLATFORM_UNSUPPORTED` | 2 | `doctor`, `plan`: Windows, where the trust store and the policy cannot be checked. |
+| `PROTOCOL_UNSUPPORTED` | 2 | `doctor`, `plan`: the target does not use SFTP. |
+| `CONFIG_UNSUPPORTED` | 2 | `doctor`, `plan`: a connection option that the command does not support, or a wrong `connectTimeout`. |
+| `DESTINATION_NOT_ALLOWED` | 5 | `doctor`, `plan`: the destination policy does not allow the destination. |
+| `POLICY_INVALID` | 5 | `doctor`, `plan`: the destination policy cannot be read or is invalid. |
+| `POLICY_INSIDE_WORKSPACE` | 5 | `doctor`, `plan`: the destination policy is in the workspace. |
+| `HOST_KEY_UNKNOWN` | 3 | `doctor`, `plan`: the trust store has no key for a server of the chain. |
+| `AUTH_INTERACTIVE_REQUIRED` | 3 | `doctor`, `plan`: a connection would need something typed by the user. |
+| `CREDENTIALS_INVALID` | 3 | `doctor`, `plan`: a private key cannot be read, is not a private key, or its passphrase is wrong. |
+| `CREDENTIALS_UNSUPPORTED` | 3 | `doctor`, `plan`: the key of a hop would be read on the server before it. |
+| `CONNECTION_TIMEOUT` | 3 | `doctor`, `plan`: the server did not complete the connection or open the SFTP channel in time; `doctor`: or read the remote path; `plan`: or answer a read of the plan (see below). |
+| `AUTH_FAILED` | 3 | `doctor`, `plan`: the server refused the authentication. |
+| `SFTP_UNAVAILABLE` | 3 | `doctor`, `plan`: the server refused the SFTP subsystem. |
+| `CONNECTION_LOST` | 3 | `doctor`: the connection ended while the remote path was read. `plan`: while the remote folder was read. |
 | `REMOTE_PATH_UNREADABLE` | 3 | `doctor`: the server refused or failed to read the remote path. |
 | `REMOTE_PATH_NOT_FOLDER` | 2 | `doctor`: the remote path is a file, a symbolic link or another type. |
-| `CANCELLED` | 130 | `doctor`: stopped by SIGINT, SIGTERM or SIGHUP. |
+| `REMOTE_UNREADABLE` | 3 | `plan`: the server refused or failed to read a remote path. |
+| `PATH_INVALID` | 64 | `plan`: a path of `--path` is not a relative path inside the folder. |
+| `PLAN_PROBLEMS` | 4 | `plan`: the plan has problems, listed in `error.problems` (see [Planning an upload](#planning-an-upload)). |
+| `PLAN_CONFLICT` | 4 | `plan`: the local and remote trees conflict, listed in `error.problems`. |
+| `LOCAL_UNREADABLE` | 4 | `plan`: a local folder could not be read while the trees were compared. |
+| `REMOTE_CHANGED` | 4 | `plan`: a remote folder was gone, or no longer a folder, when the plan listed it. |
+| `CANCELLED` | 130 | `doctor`, `plan`: stopped by SIGINT, SIGTERM or SIGHUP. |
 
 Warnings of a target (they do not change the exit code):
 
@@ -407,18 +563,22 @@ path does not exist yet.
 | 0 | Success. |
 | 1 | Internal error, or Node.js older than 22. |
 | 2 | Configuration error: no configuration, invalid configuration, a target or an entry with an error, a refused access. |
-| 3 | Network, authentication, credential or host key error, or a trust store that cannot be used. |
+| 3 | Network, authentication, credential or host key error, a trust store that cannot be used, or a remote read that failed. |
+| 4 | A plan that cannot be made (`pigeon plan`). |
 | 5 | The destination policy refuses the destination, or cannot be used. |
 | 64 | Command line error. |
-| 130 | Stopped by a signal (`pigeon doctor`). |
+| 130 | Stopped by a signal (`pigeon doctor`, `pigeon plan`). |
 
-Codes 4 and 6 are reserved for later versions.
+Code 6 is reserved for later versions.
 
 ## Security policy
 
 The command reads only the `.vscode/sftp.json` of the workspace, the trust
-store, the destination policy (`pigeon doctor`), and the files that the policy
-below allows. The configuration cannot extend this policy.
+store, the destination policy (`pigeon doctor`, `pigeon plan`), the files that
+the policy below allows, and, for `pigeon plan`, the folders and files of the
+local folder of the target that the `ignore` setting does not exclude: each
+file of the plan is opened read-only, without following a link and without
+waiting on a FIFO. The configuration cannot extend this policy.
 There is no user setting for it in this version.
 
 | Configuration | Allowed | Otherwise |
@@ -427,7 +587,7 @@ There is no user setting for it in this version.
 | `context` | A folder in the workspace (real path) | `ACCESS_REFUSED` |
 | `ignore` file | An existing regular file in the workspace, 1 MiB at most, without a private key | `ACCESS_REFUSED` |
 | `sshConfigPath` | `~/.ssh/config`, or a file in the workspace, by an absolute path or `~/`, 1 MiB at most, without a private key. A missing `~/.ssh/config` is an empty one; another missing file gives `SSH_CONFIG_MISSING`. | `ACCESS_REFUSED` |
-| `privateKeyPath`, `localPrivateKeyPath` of a hop, `IdentityFile` of the SSH config | A path in `~/.ssh`. Only `pigeon doctor` opens the file, as a regular file of 1 MiB at most, without following a final link, once the destination policy allows the destination. The `privateKeyPath` of a hop, read on the preceding server, is not checked, and `pigeon doctor` refuses it. | `ACCESS_REFUSED` |
+| `privateKeyPath`, `localPrivateKeyPath` of a hop, `IdentityFile` of the SSH config | A path in `~/.ssh`. Only `pigeon doctor` and `pigeon plan` open the file, as a regular file of 1 MiB at most, without following a final link, once the destination policy allows the destination. The `privateKeyPath` of a hop, read on the preceding server, is not checked, and `pigeon doctor` and `pigeon plan` refuse it. | `ACCESS_REFUSED` |
 | `agent` | The value of `SSH_AUTH_SOCK` | `ACCESS_REFUSED` |
 | Environment variables | `SSH_AUTH_SOCK` only | `ACCESS_REFUSED` |
 | `remote` | Not supported | `REMOTE_UNSUPPORTED` |
@@ -451,11 +611,35 @@ There is no user setting for it in this version.
 ## Limitations
 
 - No transfer and no remote change. `pigeon trust` connects to the first
-  server of one target, for the key exchange only; `pigeon doctor` connects to
-  the destinations that the destination policy allows. A target refused by the
-  security policy (for example with `remote` or more than one hop) gets no
-  connection.
-- No FTP for `pigeon doctor`.
+  server of one target, for the key exchange only; `pigeon doctor` and
+  `pigeon plan` connect to the destinations that the destination policy
+  allows. A target refused by the security policy (for example with `remote`
+  or more than one hop) gets no connection.
+- No FTP for `pigeon doctor` and `pigeon plan`. `pigeon plan` plans uploads
+  only, and nothing runs a plan in this version.
+- `pigeon plan` sends at most 32 remote reads at once. While a read runs, the
+  server must answer one of them within the `connectTimeout` of the
+  configuration (`CONNECTION_TIMEOUT` otherwise): the listing of a single
+  remote folder so large that it takes longer than that ends the plan,
+  even on a server that still answers.
+- `pigeon plan` compares a file by its size and modification time, as the
+  sync of the extension does: a file changed without a change of either is
+  not uploaded.
+- Node.js cannot open a folder relative to another one that is already open,
+  nor list a folder that it holds open. `pigeon plan` checks the identity of
+  the local root just before it lists it, of each local folder before and
+  after it lists it, and of each file and link when it reads them, but a
+  folder replaced by another one exactly during its listing can go unnoticed:
+  the plan then describes the other folder, or misses files. A command that
+  runs a plan must check each file again when it uploads it.
+- SFTP reads a remote path by its name, and the server follows the links on
+  its way. `pigeon plan` checks with `lstat` that each folder is still a
+  folder just before it lists it, but this checks the last name only: a
+  folder replaced by a link between these two requests, or a parent folder
+  replaced by a link while the plan runs, is followed. The plan can then
+  describe remote entries from elsewhere on the server. Links in the remote
+  path itself are followed by design, as the extension follows them. Only the
+  server's own confinement (a chroot) closes that window.
 - `pigeon doctor` refuses a remote path that is a symbolic link, even to a
   folder.
 - An SSH agent that asks for its own confirmation (`ssh-add -c`, a fingerprint

@@ -184,7 +184,7 @@ function environment(extra) {
 }
 
 // Runs the command. Returns its output, and the records of watch.js.
-// pigeon doctor, or a run with `runner` options, goes through
+// pigeon doctor and pigeon plan, or a run with `runner` options, go through
 // test/cli/runner.js: `runner.servers` are its fake servers, `runner.signal`
 // the signal to send ({ name, after: 'start' | 'connect', delay }).
 // `expectSignal`: the run may end by this signal (pigeon trust on Ctrl-C).
@@ -202,9 +202,9 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false, runner, expectSign
   }
   let child;
   let times = null;
-  if (runner || argv[0] === 'doctor') {
+  if (runner || argv[0] === 'doctor' || argv[0] === 'plan') {
     const spec = { command, args: commandArgs, cwd, env: environment(env), timeout: 20000, ...(runner || {}) };
-    const outer = spawnSync(process.execPath, [RUNNER, JSON.stringify(spec)], { cwd: BASE, encoding: 'utf8', timeout: 30000 });
+    const outer = spawnSync(process.execPath, [RUNNER, JSON.stringify(spec)], { cwd: BASE, encoding: 'utf8', timeout: spec.timeout + 10000 });
     if (outer.error || outer.status !== 0) {
       throw outer.error || new Error(`runner.js: ${outer.stderr}`);
     }
@@ -213,7 +213,13 @@ function pigeon(argv, { cwd = BASE, env = {}, direct = false, runner, expectSign
       throw new Error(`runner.js: ${child.error}`);
     }
     assert.ok(!child.timedOut, `pigeon ${argv.join(' ')}: still running after ${spec.timeout} ms`);
-    times = { lastOutputAt: child.lastOutputAt, signalAt: child.signalAt, exitAt: child.exitAt };
+    times = {
+      lastOutputAt: child.lastOutputAt,
+      signalAt: child.signalAt,
+      exitAt: child.exitAt,
+      proxyBytes: child.proxyBytes,
+      actionAt: child.actionAt,
+    };
   } else {
     child = spawnSync(command, commandArgs, {
       cwd,
@@ -475,13 +481,17 @@ function checkEveryRun(result) {
     [],
     `${context}: module loaded outside the bundle`
   );
-  // Only pigeon trust and pigeon doctor load ssh2, and only they connect: once
-  // at most (the server behind a bastion is reached through the bastion);
-  // pigeon trust to the first server, without --key or --remove.
+  // Only pigeon trust, pigeon doctor and pigeon plan load ssh2, and only they
+  // connect: once at most (the server behind a bastion is reached through the
+  // bastion); pigeon trust to the first server, without --key or --remove.
   const isHelp = result.argv.includes('--help') || result.argv.includes('-h');
   const isTrust = result.argv[0] === 'trust' && !isHelp;
   const isDoctor = result.argv[0] === 'doctor' && !isHelp;
-  if (!isTrust && !isDoctor) {
+  const isPlan = result.argv[0] === 'plan' && !isHelp;
+  // The commands that read the destination policy and connect to the
+  // destinations that it allows.
+  const isConnected = isDoctor || isPlan;
+  if (!isTrust && !isConnected) {
     assert.deepStrictEqual(result.watch.filter(entry => entry.kind === 'ssh2'), [], `${context}: ssh2 loaded`);
   }
   // The only process: on macOS, `/bin/ls -lde --` for the access control list
@@ -491,8 +501,8 @@ function checkEveryRun(result) {
     .filter(entry => entry.kind === 'process')
     .forEach(entry => {
       const target = entry.args[2];
-      assert.ok((isTrust || isDoctor) && process.platform === 'darwin', `${context}: process ${entry.file} ${entry.args.join(' ')}`);
-      const protectedFiles = isDoctor ? [REAL_STORE, REAL_POLICY] : [REAL_STORE];
+      assert.ok((isTrust || isConnected) && process.platform === 'darwin', `${context}: process ${entry.file} ${entry.args.join(' ')}`);
+      const protectedFiles = isConnected ? [REAL_STORE, REAL_POLICY] : [REAL_STORE];
       assert.ok(
         protectedFiles.some(file => target === file || file.startsWith(target === '/' ? '/' : `${target}/`)),
         `${context}: access control list of ${target}`
@@ -501,7 +511,7 @@ function checkEveryRun(result) {
   // Each attempt counts: two connections to the same server are two.
   const connections = result.watch.filter(entry => entry.kind === 'connect').map(entry => entry.address);
   const mayConnect =
-    isDoctor || (isTrust && !result.argv.includes('--key') && !result.argv.some(arg => arg.startsWith('--key=')) && !result.argv.includes('--remove'));
+    isConnected || (isTrust && !result.argv.includes('--key') && !result.argv.some(arg => arg.startsWith('--key=')) && !result.argv.includes('--remove'));
   assert.ok(connections.length <= (mayConnect ? 1 : 0), `${context}: connections to ${connections.join(', ')}`);
   result.connections = connections;
   // The system calls agree: one connect() at most, to an allowed address
@@ -546,22 +556,53 @@ function checkEveryRun(result) {
   // workspaces, ~/.ssh/config and the log of watch.js are opened.
   const reads = result.watch
     .filter(entry => entry.kind === 'fs' && /open|readFile|createReadStream/.test(entry.name))
-    .map(entry => ({ file: entry.path, failed: false }));
+    .map(entry => ({ file: entry.path, failed: false, name: entry.name, flags: entry.flags }));
   // The code of the error of the run, in JSON or in text.
   const textCode = /\(([A-Z_]+)\)$/m.exec(result.stderr || '');
   const errorCode = result.doc && result.doc.error ? result.doc.error.code : textCode ? textCode[1] : undefined;
   const roots = runRoots(result.argv, result.cwd, errorCode);
-  reads.concat(result.syscalls).forEach(({ file: name, failed, system }) => {
+  // A plan made: only the files of its uploads are opened, and only folders
+  // under its local root are listed.
+  const madePlan = isPlan && result.doc && result.doc.ok ? result.doc.plan : null;
+  const plannedFiles = new Set(
+    madePlan ? madePlan.operations.filter(op => op.action === 'upload' && op.type === 'file').map(op => path.join(madePlan.localRoot, op.path)) : []
+  );
+  const checkPlanned = (file, what) => {
+    const real = realOrSelf(file);
+    const stats = lstatOrNull(real);
+    const folder = stats !== null && !(stats instanceof Error) && stats.isDirectory();
+    assert.ok(
+      folder ? isUnder(real, madePlan.localRoot) : plannedFiles.has(real),
+      `${context}: ${what} ${file}, which is not ${folder ? 'under the local root' : 'a file'} of the plan`
+    );
+  };
+  reads.concat(result.syscalls).forEach(({ file: name, failed, system, name: call, flags }) => {
     const file = path.resolve(result.cwd, name);
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
     assert.ok(!file.includes(SENTINELS.keyFolder), `${context}: opened ${file}`);
     assert.ok(!isUnder(file, OUTSIDE), `${context}: opened ${file}, outside the workspace`);
-    assert.ok(allowedOpen(file, roots, isDoctor), `${context}: opened ${file}, outside the allowed files`);
+    // pigeon plan also reads its workspace: the folders that it lists, and
+    // the files of its plan, read-only, without following a link and without
+    // waiting on a FIFO. Never a file that a case marks as excluded.
+    const planRead = isPlan && roots.some(root => isUnder(file, root)) && isPlanRead(file, call, flags, system);
+    const named = allowedOpen(file, roots, isConnected);
+    assert.ok(planRead || named, `${context}: opened ${file}, outside the allowed files`);
+    if (planRead && !named && madePlan) {
+      checkPlanned(file, 'opened');
+    }
+    assert.ok(!(isPlan && NEVER_OPENED_BY_PLAN.has(file)), `${context}: opened ${file}, which the ignore setting excludes`);
     assert.ok(file !== '/dev/tty', `${context}: opened /dev/tty`);
     if (!failed) {
       (system ? openedBySystem : opened).add(file);
     }
   });
+  if (madePlan) {
+    result.watch
+      .filter(entry => entry.kind === 'fs' && /readdir|opendir/.test(entry.name))
+      .map(entry => path.resolve(result.cwd, entry.path))
+      .filter(folder => roots.some(root => isUnder(realOrSelf(folder), root)))
+      .forEach(folder => checkPlanned(folder, 'listed'));
+  }
   // Nothing outside the allowed folders is even looked at (lstat, stat,
   // readlink, realpath…): a path chosen by a configuration never reaches an
   // automounted or network folder.
@@ -592,6 +633,28 @@ function checkEveryRun(result) {
     .forEach(entry => {
       assert.ok(/^fs\.(lstat|readlink)/.test(entry.name), `${context}: ${entry.name} on the key`);
     });
+}
+
+// The files that no run of pigeon plan may open: excluded by the ignore
+// setting of their workspace.
+const NEVER_OPENED_BY_PLAN = new Set();
+
+// An open of pigeon plan in its workspace: the listing of a folder, or the
+// read of a file of the plan (O_RDONLY|O_NOFOLLOW|O_NONBLOCK).
+function isPlanRead(file, call, flags, system) {
+  if (system) {
+    const list = flags.split('|');
+    return !isWriteFlags(flags || 'r') && (list.includes('O_NOFOLLOW') || list.includes('O_DIRECTORY'));
+  }
+  if (call === 'fs.promises.open') {
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    return flags === (O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  }
+  if (/opendir/.test(call)) {
+    const stats = lstatOrNull(file);
+    return stats !== null && !(stats instanceof Error) && stats.isDirectory();
+  }
+  return false;
 }
 
 // Whether open flags, as fs takes them or as strace prints them, write.
@@ -1938,12 +2001,12 @@ function dockerOut(args) {
 
 const sshLog = server => dockerOut(['logs', server.container]).split('\n');
 
-// The tree of the account: types, modes, owners, sizes, times, link targets
-// and contents.
+// The tree of the account: types, modes, owners, sizes, inodes, modification
+// and change times, link targets and contents.
 function remoteTree(server) {
   return dockerOut([
     'exec', server.container, 'sh', '-c',
-    "find /home/tester -xdev -printf '%y %m %U %G %s %T@ %p -> %l\\n' | sort; find /home/tester -xdev -type f -exec sha256sum {} + | sort",
+    "find /home/tester -xdev -printf '%y %m %U %G %s %i %T@ %C@ %p -> %l\\n' | sort; find /home/tester -xdev -type f -exec sha256sum {} + | sort",
   ]);
 }
 
@@ -2184,6 +2247,349 @@ function doctorNetwork() {
 }
 
 // ---------------------------------------------------------------------------
+// pigeon plan
+
+function plan(ws, extra = [], options) {
+  return json(['plan', '--direction', 'upload', '--workspace', ws, ...extra], options);
+}
+
+// The time of the local files of the plans: 2026-01-02T03:04:05Z.
+const PLAN_TIME = 1767323045;
+
+// Sets the modification time of local files, in seconds.
+function touchLocal(folder, names, seconds = PLAN_TIME) {
+  names.forEach(name => fs.utimesSync(path.join(folder, name), seconds, seconds));
+}
+
+function planOffline() {
+  const base = { protocol: 'sftp', host: DOCTOR_HOST, port: 2222, username: 'tester', password: SENTINELS.password, remotePath: '/upload', connectTimeout: 5000 };
+
+  check('plan: its help, and the command line errors before anything is read (64)', () => {
+    const help = pigeon(['plan', '--help']);
+    assert.strictEqual(help.status, 0);
+    assert.match(help.stdout, /^Usage: pigeon plan --direction upload/);
+    const ws = workspace(base);
+    const cases = [
+      [['plan'], /needs --direction upload/],
+      [['plan', '--direction', 'download'], /--direction takes upload/],
+      [['plan', '--direction', 'upload', '--direction', 'upload'], /given more than once/],
+      [['plan', '--direction', 'upload', '--path', '../x'], /not a path inside the folder/],
+      [['plan', '--direction', 'upload', '--path', '/etc'], /not a relative path/],
+      [['plan', '--direction', 'upload', '--path', 'a//b'], /not a path inside the folder/],
+      [['plan', '--direction', 'upload', `--path=${SENTINELS.argument}/../..`], /not a path inside the folder/],
+      [['doctor', '--path', 'a'], /option of pigeon plan only/],
+      [['targets', '--direction', 'upload'], /option of pigeon plan only/],
+    ];
+    for (const [argv, message] of cases) {
+      const result = json(argv.concat('--workspace', ws));
+      assert.strictEqual(result.status, 64, `${argv.join(' ')}: ${result.stdout}`);
+      assert.match(result.doc.error.message, message);
+      assert.ok(['USAGE', 'PATH_INVALID'].includes(result.doc.error.code));
+      assert.ok(!loadsSsh2(result), `${argv.join(' ')}: ssh2 loaded`);
+      assert.deepStrictEqual(result.connections, []);
+      assert.deepStrictEqual(opensOf(result, path.join(ws, '.vscode', 'sftp.json')), [], `${argv.join(' ')}: configuration read`);
+    }
+  });
+
+  check('plan: a destination that the policy does not allow is refused (5) without ssh2 and without any connection', () => {
+    resetStore();
+    fs.rmSync(POLICY, { force: true });
+    const ws = workspace(base);
+    const result = plan(ws);
+    failedAt(result, 'policy', 'DESTINATION_NOT_ALLOWED', 5);
+    assert.ok(!loadsSsh2(result), 'ssh2 loaded');
+    assert.deepStrictEqual(result.connections, []);
+    assert.deepStrictEqual(result.doc.checks.map(item => item.check), ['configuration', 'protocol', 'policy', 'hostKeys', 'credentials', 'connection', 'plan']);
+  });
+
+  check('plan: a server without a trusted key is refused (3) before any connection', () => {
+    resetStore();
+    const ws = workspace(base);
+    allowOnly(ws);
+    const result = plan(ws);
+    failedAt(result, 'hostKeys', 'HOST_KEY_UNKNOWN', 3);
+    assert.deepStrictEqual(result.connections, []);
+  });
+  resetStore();
+}
+
+const planStatuses = doc => doc.checks.map(item => `${item.check} ${item.status}${item.code ? ` ${item.code}` : ''}`);
+
+function planNetwork() {
+  if (SSH_SERVERS.length < 2 || !SSH_SERVERS[1].clientKeys) {
+    console.log('# pigeon plan: no --ssh-servers with the bastion, the cases that connect are skipped');
+    return;
+  }
+  if (!DOCKER) {
+    console.log('# pigeon plan: docker cannot reach the servers, the cases that connect are skipped');
+    return;
+  }
+  const [sftp, bastion] = SSH_SERVERS;
+  const PASSWORD = 'it-fake-password';
+  // The trees before the fixtures of the plans, which the last case removes:
+  // only the time of /home/tester/upload may then differ.
+  const outsidePlans = tree =>
+    tree
+      .split('\n')
+      .filter(line => !/ \/home\/tester\/upload(\/plan(\/| |$)| ->)/.test(line))
+      .join('\n');
+  const trees = SSH_SERVERS.map(remoteTree).map(outsidePlans);
+  // The remote tree of the plans, made here, as the account.
+  const remote = script => dockerOut(['exec', '-u', '1001', sftp.container, 'sh', '-c', `set -e; cd /home/tester/upload; ${script}`]);
+  remote(
+    [
+      'rm -rf plan',
+      'mkdir -p plan/site/extra plan/many',
+      'printf "<p>old</p>\\n" > plan/site/index.html',
+      'printf "same\\n" > plan/site/same.txt',
+      `touch -d @${PLAN_TIME} plan/site/same.txt`,
+      'printf "x\\n" > plan/site/only-remote.txt',
+      'printf "e\\n" > plan/site/extra/e.txt',
+      'ln -s extra plan/site/dirlink',
+      'ln -s site plan/rootlink',
+      'cd plan/many && i=0; while [ $i -lt 2000 ]; do d=$(printf "d%04d" $i); mkdir $d; printf "remote\\n" > $d/f.txt; i=$((i+1)); done',
+    ].join('; ')
+  );
+  const direct = (extra = {}) => ({
+    protocol: 'sftp',
+    host: sftp.host,
+    port: sftp.port,
+    username: 'tester',
+    password: PASSWORD,
+    context: 'site',
+    remotePath: '/upload/plan/site',
+    connectTimeout: 10000,
+    ignore: ['secret.env'],
+    ...extra,
+  });
+  const throughBastion = (extra = {}) => ({
+    ...direct({ host: bastion.host, port: bastion.port, ...extra }),
+    hop: { host: sftp.internal.host, port: sftp.internal.port, username: 'tester', password: PASSWORD },
+  });
+  // The local folder of the plans: `site` of a new workspace.
+  const localSite = folder => {
+    const site = path.join(folder, 'site');
+    write(path.join(site, 'index.html'), '<p>new site</p>\n');
+    write(path.join(site, 'same.txt'), 'same\n');
+    write(path.join(site, 'css', 'main.css'), 'body {}\n');
+    write(path.join(site, 'secret.env'), `TOKEN=${SENTINELS.password}\n`);
+    fs.symlinkSync('css/main.css', path.join(site, 'latest'));
+    // Beside the target, in the workspace: never read.
+    write(path.join(folder, 'notes.txt'), 'notes\n');
+    touchLocal(site, ['index.html', 'same.txt', 'css/main.css', 'secret.env']);
+    NEVER_OPENED_BY_PLAN.add(path.join(site, 'secret.env'));
+    return site;
+  };
+  const ready = (config, keys, files = localSite) => {
+    resetStore();
+    const folder = workspace(config);
+    files(folder);
+    keys.forEach((line, index) => trustLine(folder, line, index + 1));
+    allowOnly(folder);
+    return folder;
+  };
+  // A run of pigeon plan: the logs of the servers (each SSH connection
+  // closed), and the remote tree unchanged.
+  const planOn = (ws, extra, options) => {
+    const before = remoteTree(sftp);
+    const { result, logs } = withSshLogs(() => plan(ws, extra, options));
+    result.logs = logs;
+    assert.strictEqual(remoteTree(sftp), before, 'the remote tree changed');
+    return result;
+  };
+
+  check('plan (network): the plan of a folder, direct and through the bastion; the same planId twice (0)', () => {
+    const expected = [
+      ['mkdir', 'css'],
+      ['upload', 'css/main.css'],
+      ['upload', 'index.html'],
+      ['upload', 'latest'],
+    ];
+    [[direct(), [sftp.hostKey], `${sftp.host}:${sftp.port}`], [throughBastion(), [bastion.hostKey, sftp.hostKey], `${bastion.host}:${bastion.port}`]].forEach(
+      ([config, keys, address]) => {
+        const ws = ready(config, keys);
+        const first = planOn(ws);
+        assert.strictEqual(first.status, 0, first.stdout);
+        assert.deepStrictEqual(planStatuses(first.doc), ['configuration ok', 'protocol ok', 'policy ok', 'hostKeys ok', 'credentials ok', 'connection ok', 'plan ok']);
+        assert.deepStrictEqual(first.connections, [address]);
+        const doc = first.doc.plan;
+        assert.deepStrictEqual(doc.operations.map(op => [op.action, op.path]), expected);
+        assert.strictEqual(doc.remoteRoot, '/upload/plan/site');
+        assert.strictEqual(doc.localRoot, path.join(ws, 'site'));
+        const index = doc.operations.find(op => op.path === 'index.html');
+        assert.strictEqual(index.size, 16);
+        assert.strictEqual(index.mtime, PLAN_TIME);
+        assert.strictEqual(index.remote.size, 11);
+        assert.strictEqual(index.remoteNewer, true);
+        assert.strictEqual(index.sha256, crypto.createHash('sha256').update('<p>new site</p>\n').digest('hex'));
+        assert.deepStrictEqual(doc.operations.find(op => op.path === 'latest'), { action: 'upload', path: 'latest', type: 'symlink', linkTarget: 'css/main.css', remote: null });
+        assert.deepStrictEqual(doc.extraneous, [
+          { path: 'dirlink', type: 'symlink' },
+          { path: 'extra', type: 'directory' },
+          { path: 'only-remote.txt', type: 'file' },
+        ]);
+        assert.deepStrictEqual(doc.skipped, []);
+        const second = planOn(ws);
+        assert.strictEqual(second.doc.plan.planId, doc.planId);
+        if (first.logs) {
+          const server = config.hop ? first.logs.bastion : first.logs.sftp;
+          assert.strictEqual(acceptedLines(server).length, 1);
+        }
+      }
+    );
+  });
+
+  check('plan (network): a changed local byte, then a changed remote file, give another planId', () => {
+    const ws = ready(direct(), [sftp.hostKey]);
+    const first = planOn(ws).doc.plan.planId;
+    fs.writeFileSync(path.join(ws, 'site', 'index.html'), '<p>new sitf</p>\n');
+    touchLocal(path.join(ws, 'site'), ['index.html']);
+    const local = planOn(ws).doc.plan.planId;
+    assert.notStrictEqual(local, first);
+    remote('printf "<p>older</p>\\n" > plan/site/index.html');
+    const changed = planOn(ws).doc.plan.planId;
+    assert.notStrictEqual(changed, local);
+    remote('printf "<p>old</p>\\n" > plan/site/index.html');
+  });
+
+  check('plan (network): --path of a file and of a folder; a missing path (4)', () => {
+    const ws = ready(direct(), [sftp.hostKey]);
+    const selected = planOn(ws, ['--path', 'css/', '--path', 'index.html']);
+    assert.strictEqual(selected.status, 0, selected.stdout);
+    assert.deepStrictEqual(selected.doc.plan.selection, ['css', 'index.html']);
+    assert.deepStrictEqual(selected.doc.plan.operations.map(op => op.path), ['css', 'css/main.css', 'index.html']);
+    assert.deepStrictEqual(selected.doc.plan.extraneous, []);
+    const missing = planOn(ws, ['--path', 'missing.html']);
+    failedAt(missing, 'plan', 'PLAN_PROBLEMS', 4);
+    assert.deepStrictEqual(missing.doc.error.problems, [{ code: 'PATH_NOT_FOUND', path: 'missing.html' }]);
+  });
+
+  check('plan (network): local links that leave the folder are refused (4)', () => {
+    ['/etc/hosts', '../../outside', 'css/../../x'].forEach(target => {
+      const ws = ready(direct(), [sftp.hostKey], folder => {
+        localSite(folder);
+        fs.symlinkSync(target, path.join(folder, 'site', 'bad'));
+      });
+      const result = planOn(ws);
+      failedAt(result, 'plan', 'PLAN_PROBLEMS', 4);
+      assert.deepStrictEqual(result.doc.error.problems, [{ code: 'LINK_OUTSIDE_ROOT', path: 'bad' }]);
+    });
+  });
+
+  check('plan (network): a missing remote root is planned (0); a remote root that is a link is refused (4), also with a final /', () => {
+    const missing = planOn(ready(direct({ remotePath: '/upload/plan/new' }), [sftp.hostKey]));
+    assert.strictEqual(missing.status, 0, missing.stdout);
+    assert.strictEqual(missing.doc.plan.createRemoteRoot, true);
+    ['/upload/plan/rootlink', '/upload/plan/rootlink/', '/upload/plan/rootlink//'].forEach(remotePath => {
+      const result = planOn(ready(direct({ remotePath }), [sftp.hostKey]));
+      failedAt(result, 'plan', 'PLAN_CONFLICT', 4);
+      assert.strictEqual(result.doc.error.problems.length, 1);
+      assert.strictEqual(result.doc.error.problems[0].code, 'CONFLICT');
+    });
+  });
+
+  // 2000 folders on both sides, each with a file that differs.
+  const manyFiles = folder => {
+    for (let index = 0; index < 2000; index += 1) {
+      const name = `d${String(index).padStart(4, '0')}`;
+      write(path.join(folder, 'many', name, 'f.txt'), 'local!\n');
+    }
+  };
+  const many = (extra = {}) => direct({ context: 'many', remotePath: '/upload/plan/many', ignore: [], ...extra });
+
+  check('plan (network): 2000 folders on both sides, without any timeout nor refused read (0)', () => {
+    const ws = ready(many(), [sftp.hostKey], manyFiles);
+    const result = planOn(ws, [], { runner: { timeout: 120000 } });
+    assert.strictEqual(result.status, 0, result.stdout);
+    assert.strictEqual(result.doc.plan.operations.length, 2000);
+    assert.ok(result.doc.plan.operations.every(op => op.action === 'upload' && op.remote && op.remote.size === 7));
+  });
+
+  // The bytes from the server through the proxy: after the connection (a run
+  // of pigeon doctor), and for the whole plan.
+  const proxied = (extra = {}) => many({ host: '127.0.0.1', port: PROXY_PORT, ...extra }); // DevSkim: ignore DS162092
+  const proxy = after => ({ servers: { proxy: { port: PROXY_PORT, target: { host: sftp.host, port: sftp.port }, after } }, timeout: 120000 });
+  let middle = null;
+  const proxyWorkspace = (extra = {}) => ready(proxied(extra), [sftp.hostKey], manyFiles);
+
+  check('plan (network): the bytes of a connection and of a plan through the proxy', () => {
+    const ws = proxyWorkspace();
+    const connected = withSshLogs(() => doctor(ws, { runner: proxy() })).result;
+    assert.strictEqual(connected.status, 0, connected.stdout);
+    const whole = withSshLogs(() => plan(ws, [], { runner: proxy() })).result;
+    assert.strictEqual(whole.status, 0, whole.stdout);
+    const { proxyBytes: atConnection } = connected.times;
+    const { proxyBytes: atEnd } = whole.times;
+    assert.ok(atEnd > atConnection * 4, `${atConnection} bytes for the connection, ${atEnd} for the plan`);
+    middle = Math.floor((atConnection + atEnd) / 2);
+    console.log(`# proxy: ${atConnection} bytes up to the connection, ${atEnd} for the plan, events after ${middle}`);
+  });
+
+  check('plan (network): a connection cut during the plan: CONNECTION_LOST (3); a server that stops answering: CONNECTION_TIMEOUT (3)', () => {
+    assert.ok(middle !== null, 'no measure of the proxy');
+    const cut = planOn(proxyWorkspace(), [], { runner: proxy({ bytes: middle, action: 'cut' }) });
+    assert.ok(cut.times.actionAt !== null, 'the proxy did not cut');
+    failedAt(cut, 'plan', 'CONNECTION_LOST', 3);
+    assert.strictEqual(cut.doc.error.message, 'The connection to the server was lost.');
+    const stalled = planOn(proxyWorkspace({ connectTimeout: 2000 }), [], { runner: proxy({ bytes: middle, action: 'stall' }) });
+    assert.ok(stalled.times.actionAt !== null, 'the proxy did not stall');
+    failedAt(stalled, 'plan', 'CONNECTION_TIMEOUT', 3);
+    assert.strictEqual(stalled.doc.error.message, 'The server did not answer the reads of the plan in time.');
+    const waited = stalled.times.exitAt - stalled.times.actionAt;
+    assert.ok(waited >= 1000 && waited < 8000, `ended ${waited} ms after the stall`);
+  });
+
+  check('plan (network): SIGINT or SIGTERM during the plan: CANCELLED (130), every connection closed', () => {
+    assert.ok(middle !== null, 'no measure of the proxy');
+    ['SIGINT', 'SIGTERM'].forEach(name => {
+      const result = planOn(proxyWorkspace(), [], { runner: { ...proxy({ bytes: middle, action: 'signal' }), signal: { name } } });
+      const { logs } = result;
+      assert.ok(result.times.signalAt !== null, `${name}: no signal sent`);
+      failedAt(result, 'plan', 'CANCELLED', 130);
+      assert.ok(result.times.exitAt - result.times.signalAt < 5000, `${name}: ended ${result.times.exitAt - result.times.signalAt} ms after the signal`);
+      if (logs) {
+        assert.strictEqual(acceptedLines(logs.sftp).length, 1);
+      }
+    });
+  });
+
+  check('plan (network): a wrong password (3), a changed host key, also behind the bastion (3)', () => {
+    const wrong = planOn(ready(direct({ password: SENTINELS.password }), [sftp.hostKey]));
+    failedAt(wrong, 'connection', 'AUTH_FAILED', 3);
+    const other = newHostKey();
+    const changed = planOn(ready(direct(), [other.line]));
+    failedAt(changed, 'connection', 'HOST_KEY_CHANGED', 3);
+    const behind = planOn(ready(throughBastion(), [bastion.hostKey, other.line]));
+    failedAt(behind, 'connection', 'HOST_KEY_CHANGED', 3);
+    if (changed.logs) {
+      assert.deepStrictEqual(authenticationLines(changed.logs.sftp), []);
+      assert.deepStrictEqual(authenticationLines(behind.logs.sftp), []);
+    }
+  });
+
+  check('plan (network): text output, without any secret', () => {
+    const ws = ready(direct(), [sftp.hostKey]);
+    const result = withSshLogs(() => pigeon(['plan', '--direction', 'upload', '--workspace', ws])).result;
+    assert.strictEqual(result.status, 0, result.stderr);
+    const lines = result.stdout.split('\n');
+    assert.ok(lines.includes('[ok] plan'));
+    assert.ok(lines.some(line => /^Plan sha256:[0-9a-f]{64}$/.test(line)));
+    assert.ok(lines.includes('upload index.html (16 bytes, replaces 11 bytes, remote newer)'));
+    assert.ok(lines.includes('upload latest -> css/main.css'));
+    assert.ok(lines.includes('extraneous dirlink (symlink)'));
+    assert.ok(lines.includes('3 upload(s), 1 folder(s) to create, 3 extraneous, 0 skipped.'));
+    assert.ok(lines.includes('pigeon plan passed.'));
+    assert.ok(!result.stdout.includes(SENTINELS.password));
+  });
+
+  check('plan (network): the remote trees are unchanged, but for the tree made by the qualification', () => {
+    remote('rm -rf plan');
+    assert.deepStrictEqual(SSH_SERVERS.map(remoteTree).map(outsidePlans), trees);
+  });
+  resetStore();
+}
+
+// ---------------------------------------------------------------------------
 
 setUpHome();
 console.log(`# ${BIN}`);
@@ -2201,6 +2607,8 @@ try {
   trustNetwork();
   doctorOffline();
   doctorNetwork();
+  planOffline();
+  planNetwork();
   secrets();
 } finally {
   // Make the locked files removable.
