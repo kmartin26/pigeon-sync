@@ -3,7 +3,7 @@
 // destination policy, trust store, credentials and connection (connected.ts),
 // then the remote path. This module does not load ssh2: connected.ts requires
 // connection.ts once the destination policy allows the destination.
-import { ConnectedContext, FinalResult, FinalStep, runConnected, withDeadline } from './connected';
+import { ConnectedCommandSpec, ConnectedContext, FinalResult, FinalStep, runConnected, withDeadline } from './connected';
 import { CliError, EXIT_CONFIG, EXIT_NETWORK, EXIT_OK } from './errors';
 import { Output } from './output';
 
@@ -30,6 +30,8 @@ async function remotePathStep({ config, remoteFs, settled }: FinalStep): Promise
   return {};
 }
 
+export const doctorSpec: ConnectedCommandSpec = { command: 'doctor', finalCheck: 'remotePath', run: remotePathStep };
+
 export function runDoctor(context: DoctorContext): Promise<Output> {
-  return runConnected(context, { command: 'doctor', finalCheck: 'remotePath', run: remotePathStep });
+  return runConnected(context, doctorSpec);
 }

@@ -70,6 +70,11 @@ export default abstract class RemoteFileSystem extends FileSystem {
     this.client.end(undefined, force);
   }
 
+  // Destroys the sockets that the end of the connection left open.
+  destroySockets() {
+    this.client.destroySockets();
+  }
+
   get isClosed(): boolean {
     return this.client.isClosed;
   }

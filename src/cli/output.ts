@@ -55,11 +55,11 @@ export function versionOutput(json: boolean, version: string): Output {
   };
 }
 
-function reportExitCode({ targets, problems }: Evaluation): number {
+export function reportExitCode({ targets, problems }: Evaluation): number {
   return problems.length === 0 && targets.every(target => target.status === 'ok') ? EXIT_OK : EXIT_CONFIG;
 }
 
-function jsonTarget(target: TargetResult, withDestination: boolean): object {
+export function jsonTarget(target: TargetResult, withDestination: boolean): object {
   const fields: any = {
     entry: target.entry,
     name: target.name,

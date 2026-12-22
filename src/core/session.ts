@@ -11,6 +11,16 @@ export class ConnectionSession {
 
   private closed = false;
 
+  // Every connection that the session opened, with `retain` only.
+  private readonly retained: Set<RemoteConnection> | undefined;
+
+  // With `retain`, the session keeps each connection that it opened until
+  // drop(), also the ones that ended: for a program that stays running after
+  // the session, and that opens few connections in it.
+  constructor({ retain = false }: { retain?: boolean } = {}) {
+    this.retained = retain ? new Set() : undefined;
+  }
+
   // The connection stays open until each of its owners releases it. A
   // connection keeps the services of the owner that opened it. A refusal is a
   // rejected promise, never an exception.
@@ -37,6 +47,9 @@ export class ConnectionSession {
     if (connection === undefined) {
       connection = new RemoteConnection(identity, option, ports, this.forget, hostKeyVerifier);
       this.connections.set(identity, connection);
+      if (this.retained) {
+        this.retained.add(connection);
+      }
       connection.open();
     }
 
@@ -102,6 +115,23 @@ export class ConnectionSession {
     // A listener that throws does not keep the other connections open.
     if (errors.length > 0) {
       throw errors[0];
+    }
+  }
+
+  // Closes the session, then destroys the sockets of every connection that it
+  // opened. A connection that failed ends as usual and leaves the session:
+  // close() no longer reaches it, and its socket stays open as long as the
+  // server keeps its side open. Needs `retain`; without it, the same as
+  // close().
+  drop() {
+    try {
+      this.close();
+    } finally {
+      if (this.retained) {
+        const connections = Array.from(this.retained);
+        this.retained.clear();
+        connections.forEach(connection => connection.drop());
+      }
     }
   }
 

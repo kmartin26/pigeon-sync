@@ -39,6 +39,13 @@ export interface ConnectedContext {
   env: { [name: string]: string | undefined };
   home: string;
   interrupts?: Interrupts;
+  // Other folders than the workspace where the destination policy may not be.
+  policyForbiddenIn?: string[];
+  // For a program that goes on after the command: nothing of the connection
+  // remains once the command ends, even when the server keeps its side open.
+  persistent?: boolean;
+  // Called once the connection is open.
+  onConnected?(): void;
 }
 
 // The checks before the final step, the same for each command.
@@ -143,7 +150,7 @@ export function withDeadline<T>(promise: Promise<T>, delay: number, error: () =>
 // and the missing names below it. The real path of the system, as the
 // workspace has it: on a disk that ignores the letter case, the JavaScript
 // realpath keeps the case of its argument.
-function wouldBeRealPath(folder: string): string {
+export function wouldBeRealPath(folder: string): string {
   const missing: string[] = [];
   let current = folder;
   for (;;) {
@@ -160,7 +167,24 @@ function wouldBeRealPath(folder: string): string {
   }
 }
 
+// The result of a command that connects, before it is written: `fields` are the
+// fields of its JSON document.
+export interface ConnectedResult {
+  exitCode: number;
+  fields: any;
+  warning: CliError | null;
+}
+
 export async function runConnected(context: ConnectedContext, spec: ConnectedCommandSpec): Promise<Output> {
+  const { command } = spec;
+  const { exitCode, fields, warning } = await connectedResult(context, spec);
+  if (context.json) {
+    return { stdout: document(command, exitCode, fields), stderr: '', exitCode };
+  }
+  return { stdout: textOf(command, fields, warning, spec.textLines ? spec.textLines(fields) : []), stderr: '', exitCode };
+}
+
+export async function connectedResult(context: ConnectedContext, spec: ConnectedCommandSpec): Promise<ConnectedResult> {
   const { command } = spec;
   const names = [...CHECKS, spec.finalCheck];
   const checks: Check[] = names.map(check => ({ check, status: 'skipped' as const }));
@@ -238,7 +262,8 @@ export async function runConnected(context: ConnectedContext, spec: ConnectedCom
 
     // 3. Destination policy, outside the workspace.
     throwIfInterrupted();
-    if (isInside(wouldBeRealPath(path.dirname(policy.file)), context.workspace)) {
+    const policyFolder = wouldBeRealPath(path.dirname(policy.file));
+    if ([context.workspace, ...(context.policyForbiddenIn || [])].some(folder => isInside(policyFolder, folder))) {
       throw new CliError(
         'POLICY_INSIDE_WORKSPACE',
         `The destination policy ${policy.file} is inside the workspace: the workspace would choose its own destinations.`,
@@ -287,6 +312,7 @@ export async function runConnected(context: ConnectedContext, spec: ConnectedCom
       workspace: context.workspace,
       storePath,
       configPorts: context.cliPorts.ports,
+      persistent: context.persistent,
     });
     connection = opened;
     // Each connection within its own timeout, then the SFTP channel within the
@@ -302,6 +328,9 @@ export async function runConnected(context: ConnectedContext, spec: ConnectedCom
         () => new CliError('CONNECTION_TIMEOUT', 'The server did not complete the connection in time.', EXIT_NETWORK)
       )
     );
+    if (context.onConnected) {
+      context.onConnected();
+    }
     pass();
 
     // 7. The final step of the command.
@@ -345,6 +374,9 @@ export async function runConnected(context: ConnectedContext, spec: ConnectedCom
         // A listener of the end that throws: the connections are closed all
         // the same.
       }
+      if (context.persistent) {
+        (connection as import('./connection').Connection).drop();
+      }
     }
     unsubscribe();
   }
@@ -372,10 +404,7 @@ export async function runConnected(context: ConnectedContext, spec: ConnectedCom
   } else {
     Object.assign(fields, finalFields);
   }
-  if (context.json) {
-    return { stdout: document(command, exitCode, fields), stderr: '', exitCode };
-  }
-  return { stdout: textOf(command, fields, warning, spec.textLines ? spec.textLines(fields) : []), stderr: '', exitCode };
+  return { exitCode, fields, warning };
 }
 
 function endpointText({ host, port, username }: { host: string | null; port: number; username: string | null }): string {

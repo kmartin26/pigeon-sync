@@ -644,6 +644,20 @@ export default class SSHClient extends RemoteClient {
     }
   }
 
+  // `Client.destroy` of ssh2 does nothing once the client has ended its side
+  // (it asks for a writable socket): a server that never closes its own side
+  // would keep the socket open. The socket is destroyed here itself; the one of
+  // a server behind a hop is a channel, which closes with the hop.
+  destroySockets() {
+    const socket = this._client._sock;
+    if (socket && !socket.destroyed) {
+      socket.destroy();
+    }
+    if (this.hoppingClients) {
+      this.hoppingClients.forEach(client => client.destroySockets());
+    }
+  }
+
   getFsClient() {
     return this.sftp;
   }

@@ -113,6 +113,13 @@ export default abstract class RemoteClient {
     }
   }
 
+  // Destroys the sockets that an end left open while the server closes its
+  // side: for a client that is ended already. A client that cannot drop its
+  // connection keeps its usual end.
+  destroySockets(): void {
+    return;
+  }
+
   // To call after each wait and before opening a resource: the client can be
   // ended in the meantime.
   protected _throwIfEnded() {
