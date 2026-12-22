@@ -627,13 +627,18 @@ export default class SSHClient extends RemoteClient {
   // the requests in progress and clears its timers. Any end destroys the
   // streams to the agent, which ssh2 waits for without a timeout.
   _endClient(force: boolean) {
-    if (force) {
-      if (this.sftp) {
-        refuseRequests(this.sftp);
+    if (force && this.sftp) {
+      refuseRequests(this.sftp);
+    }
+    try {
+      if (force) {
+        this._client.destroy();
+      } else {
+        this._client.end();
       }
-      this._client.destroy();
-    } else {
-      this._client.end();
+    } catch (error) {
+      // The server is behind a hop that has ended, with compression: ssh2
+      // cannot send the end any more. The channel closes with the hop.
     }
     this.agentStreams.forEach(stream => stream.destroy());
     this.agentStreams.clear();
@@ -641,6 +646,21 @@ export default class SSHClient extends RemoteClient {
     if (this.hoppingClients) {
       // last connect first end
       this.hoppingClients.reverse().forEach(client => client.end(undefined, force));
+    }
+  }
+
+  // `Client.destroy` of ssh2 does nothing once the client has ended its side
+  // (it asks for a writable socket): a server that never closes its own side
+  // would keep the socket open. The socket is destroyed here itself. The one of
+  // a server behind a hop is a channel: it closes with the socket of the hop,
+  // and closing it here would write to a connection that may have ended.
+  destroySockets() {
+    const socket = this._client._sock;
+    if (socket instanceof Socket) {
+      socket.destroy();
+    }
+    if (this.hoppingClients) {
+      this.hoppingClients.forEach(client => client.destroySockets());
     }
   }
 

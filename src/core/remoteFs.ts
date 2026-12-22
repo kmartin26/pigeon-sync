@@ -207,6 +207,13 @@ export class RemoteConnection {
     this.close(true);
   }
 
+  // Nothing of the connection remains, even when it ended before as usual and
+  // its server never closed its side.
+  drop() {
+    this.shutdown(new Error('The connection was closed'));
+    this.fs.destroySockets();
+  }
+
   private close(force: boolean = false) {
     if (this.isClosed) {
       return;

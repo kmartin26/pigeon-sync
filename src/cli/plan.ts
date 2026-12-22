@@ -7,7 +7,7 @@
 // neither ssh2 nor the planner at its start: its final step requires them,
 // once the destination policy allows the destination.
 import * as path from 'path';
-import { ConnectedContext, FinalResult, FinalStep, runConnected } from './connected';
+import { ConnectedCommandSpec, ConnectedContext, FinalResult, FinalStep, runConnected } from './connected';
 import { CliError, EXIT_INTERNAL, EXIT_NETWORK, EXIT_PLAN, EXIT_USAGE, ProblemsError } from './errors';
 import { Output } from './output';
 import { baseDirOf } from './targets';
@@ -278,6 +278,10 @@ function textLines(fields: any): string[] {
   return lines;
 }
 
+export function planSpec(request: PlanRequest): ConnectedCommandSpec {
+  return { command: 'plan', finalCheck: 'plan', run: step => planStep(step, request), textLines };
+}
+
 export function runPlan(context: ConnectedContext, request: PlanRequest): Promise<Output> {
-  return runConnected(context, { command: 'plan', finalCheck: 'plan', run: step => planStep(step, request), textLines });
+  return runConnected(context, planSpec(request));
 }

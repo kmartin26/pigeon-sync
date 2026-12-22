@@ -269,6 +269,9 @@ export interface Connection {
   open(): Promise<FileSystem>;
   // Closes every connection, also while it opens; returns at once.
   close(): void;
+  // Destroys what a closed connection left open: its server may never close
+  // its side. For a `persistent` connection only.
+  drop(): void;
 }
 
 // One session and one file service for the command. Nothing is asked to the
@@ -280,8 +283,10 @@ export function createConnection(options: {
   workspace: string;
   storePath: string;
   configPorts: ConfigPorts;
+  // For a program that goes on after the command: see `drop`.
+  persistent?: boolean;
 }): Connection {
-  const session = new ConnectionSession();
+  const session = new ConnectionSession({ retain: options.persistent === true });
   const refusals: Refusal[] = [];
   const verifier = recordingVerifier(createStoreVerifier(options.storePath), refusals);
   const ports: ServicePorts = {
@@ -315,6 +320,9 @@ export function createConnection(options: {
       } finally {
         service.dispose();
       }
+    },
+    drop() {
+      session.drop();
     },
   };
 }

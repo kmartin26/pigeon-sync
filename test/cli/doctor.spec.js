@@ -605,6 +605,57 @@ describe('pigeon doctor', () => {
       expect(exitCode).toBe(0);
     });
 
+    describe('for a program that goes on after the command', () => {
+      const { connectedResult } = require('../../src/cli/connected');
+      const { doctorSpec } = require('../../src/cli/doctor');
+      const { createCliPorts } = require('../../src/cli/policy');
+      const { evaluate } = require('../../src/cli/targets');
+
+      const result = extra => {
+        const configFile = path.join(workspace, '.vscode', 'sftp.json');
+        const cliPorts = createCliPorts({ workspace, home, env: {} });
+        const evaluation = evaluate(configFile, fs.readFileSync(configFile, 'utf8'), workspace, {}, cliPorts);
+        return connectedResult(
+          { json: true, workspace, configFile, evaluation, cliPorts, platform: 'linux', env: {}, home, interrupts, ...extra },
+          doctorSpec
+        );
+      };
+
+      test.each([
+        ['a success', () => connection.open.mockResolvedValue(remoteFs(async () => ({ type: FileType.Directory }))), 0, 1],
+        ['a failure', () => connection.open.mockRejectedValue(new Error('refused')), 1, 0],
+      ])('after %s, the connection is closed, then dropped', async (name, prepare, exitCode, connected) => {
+        prepare();
+        const calls = [];
+        connection.close.mockImplementation(() => {
+          calls.push('close');
+          throw new Error('listener');
+        });
+        connection.drop = jest.fn(() => calls.push('drop'));
+        const onConnected = jest.fn();
+        const { exitCode: code, fields } = await result({ persistent: true, onConnected });
+        expect(code).toBe(exitCode);
+        expect(fields.checks).toHaveLength(7);
+        expect(calls).toEqual(['close', 'drop']);
+        expect(onConnected).toHaveBeenCalledTimes(connected);
+        expect(mockCreateConnection.mock.calls[0][0].persistent).toBe(true);
+      });
+
+      test('without persistent, nothing is dropped', async () => {
+        connection.open.mockResolvedValue(remoteFs(async () => ({ type: FileType.Directory })));
+        connection.drop = jest.fn();
+        await result({});
+        expect(connection.drop).not.toHaveBeenCalled();
+      });
+
+      test('a policy in another forbidden folder: refused (5) before any connection', async () => {
+        const { exitCode, fields } = await result({ policyForbiddenIn: [path.join(base, 'other'), home] });
+        expect(exitCode).toBe(5);
+        expect(fields.error.code).toBe('POLICY_INSIDE_WORKSPACE');
+        expect(mockCreateConnection).not.toHaveBeenCalled();
+      });
+    });
+
     test('text output', async () => {
       connection.open.mockResolvedValue(remoteFs(async () => ({ type: FileType.Directory })));
       const output = await execute(['doctor'], direct, { interrupts });
