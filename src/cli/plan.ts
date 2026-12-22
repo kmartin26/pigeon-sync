@@ -137,12 +137,18 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
       lost(new CliError('CONNECTION_LOST', CONNECTION_LOST, EXIT_NETWORK));
       step.close();
     };
+    // ssh2 gives `end` for the end of the channel by the server, and `close`.
+    channel.once('end', closed);
     channel.once('close', closed);
-    leaves.push(() => channel.removeListener('close', closed));
+    leaves.push(() => {
+      channel.removeListener('end', closed);
+      channel.removeListener('close', closed);
+    });
   }
 
   let plan;
   let rootId: string | undefined;
+  let sourceFs: any = localFs;
   try {
     // The context still leads to that folder; otherwise nothing is read.
     // Its identity is the one that the planner must find at the root.
@@ -152,8 +158,24 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
       throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
     }
     rootId = checked.id;
+    const expectedId = rootId;
+    // The root is listed only while it is still that folder: the planner
+    // takes the identity of its root just before, and compares nothing with a
+    // folder put in its place.
+    const localView = Object.create(localFs);
+    localView.list = async (dir: string, ...rest: unknown[]) => {
+      if (dir === localRoot) {
+        const real = await realpath(localRoot).catch(() => null);
+        const stats = real === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
+        if (!stats || stats.type !== FileType.Directory || stats.id !== expectedId) {
+          throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
+        }
+      }
+      return (localFs.list as any)(dir, ...rest);
+    };
+    sourceFs = localView;
     plan = await planSync({
-      source: { fs: localFs, root: localRoot, side: 'local' },
+      source: { fs: sourceFs, root: localRoot, side: 'local' },
       // Without its final separators: a server follows a link named with a
       // final "/".
       target: { fs: view.fs, root: config.remotePath.replace(/\/+$/, '') || '/', side: 'remote' },
@@ -165,6 +187,10 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
       documents: { openDocuments: () => [] },
       select: request.select,
     });
+    // A channel that can no longer answer, before the close of the plan.
+    if (remoteFs.isClosed) {
+      note('lost');
+    }
   } catch (error) {
     // The end of the connection may come just after the failure of a read
     // that it caused.
@@ -188,7 +214,7 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   }
   // The planner listed the folder that was checked, and no other one put in
   // its place since: no file is read otherwise.
-  if (!plan.sourceRoot || plan.sourceRoot.realpath !== localRoot || plan.sourceRoot.id !== rootId) {
+  if (!plan.excludedRoot && (!plan.sourceRoot || plan.sourceRoot.realpath !== localRoot || plan.sourceRoot.id !== rootId)) {
     throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
   }
 

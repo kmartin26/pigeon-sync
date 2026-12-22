@@ -625,12 +625,13 @@ There is no user setting for it in this version.
 - `pigeon plan` compares a file by its size and modification time, as the
   sync of the extension does: a file changed without a change of either is
   not uploaded.
-- Node.js cannot open a folder relative to another one that is already open.
-  `pigeon plan` checks the identity of each local folder before and after it
-  lists it, and of each file and link when it reads them, but a folder
-  replaced by another one exactly during its listing can go unnoticed: the plan
-  then describes the other folder, or misses files. A command that runs a plan
-  must check each file again when it uploads it.
+- Node.js cannot open a folder relative to another one that is already open,
+  nor list a folder that it holds open. `pigeon plan` checks the identity of
+  the local root just before it lists it, of each local folder before and
+  after it lists it, and of each file and link when it reads them, but a
+  folder replaced by another one exactly during its listing can go unnoticed:
+  the plan then describes the other folder, or misses files. A command that
+  runs a plan must check each file again when it uploads it.
 - SFTP reads a remote path by its name, and the server follows the links on
   its way. `pigeon plan` checks with `lstat` that each folder is still a
   folder just before it lists it, but this checks the last name only: a

@@ -544,6 +544,12 @@ describe('pigeon plan', () => {
         opened.push(String(file));
         return realOpen.call(fs.promises, file, ...rest);
       });
+      const listed = [];
+      const readdir = fs.readdir;
+      jest.spyOn(fs, 'readdir').mockImplementation((dir, ...rest) => {
+        listed.push(String(dir));
+        return readdir.call(fs, dir, ...rest);
+      });
       const lstat = side.lstat;
       let replaced = false;
       Object.defineProperty(side, 'lstat', {
@@ -566,6 +572,18 @@ describe('pigeon plan', () => {
       expect(exitCode).toBe(4);
       expect(doc.error.problems).toEqual([{ code: 'LOCAL_CHANGED', path: '.' }]);
       expect(opened.filter(file => !file.endsWith('sftp.json') && !file.includes('pigeon-sync'))).toEqual([]);
+      // The folder put in place of the root is never listed.
+      expect(listed).toEqual([]);
+    });
+
+    test('a local root that the configuration files exclude: PATH_EXCLUDED (4), not LOCAL_CHANGED', async () => {
+      fs.mkdirSync(path.join(site, '.vscode', 'sftp.json'), { recursive: true });
+      const configuration = config({ context: 'site/.vscode/sftp.json' });
+      await allow(configuration);
+      connectWith();
+      const { exitCode, doc } = await plan(configuration);
+      expect(exitCode).toBe(4);
+      expect(doc.error.problems).toEqual([{ code: 'PATH_EXCLUDED', path: '.' }]);
     });
 
     test('a context that passes through a link inside the workspace: planned from its real folder', async () => {
@@ -696,7 +714,11 @@ describe('pigeon plan', () => {
       expect(channel.listenerCount('close')).toBe(0);
     });
 
-    test('the server closes the SFTP channel while the planner reads local folders only: CONNECTION_LOST (3), no plan', async () => {
+    test.each([
+      ['closes the SFTP channel', 'close'],
+      ['ends the SFTP channel', 'end'],
+      ['leaves the channel unable to answer, without any event', 'silent'],
+    ])('the server %s while the planner reads local folders only: CONNECTION_LOST (3), no plan', async (name, how) => {
       const configuration = config();
       await allow(configuration);
       build(site, { 'a.txt': 'a', fresh: { deep: { 'b.txt': 'b' } } });
@@ -724,7 +746,11 @@ describe('pigeon plan', () => {
         // `fresh/deep` exists only locally: listed with no remote read.
         if (String(dir).endsWith(`${path.sep}deep`) && readsAtClose === null) {
           readsAtClose = remoteReads;
-          channel.emit('close');
+          if (how === 'silent') {
+            client.isClosed = true;
+          } else {
+            channel.emit(how);
+          }
         }
         return readdir.call(fs, dir, ...rest);
       });
