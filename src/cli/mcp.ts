@@ -172,6 +172,34 @@ export function withoutTraps<T>(message: T): T {
   return { ...message, params: { ...params, name, ...(trapped ? { arguments: { proto: true } } : {}) } };
 }
 
+const ERROR_MESSAGES: { [code: string]: string } = {
+  '-32700': 'Parse error',
+  '-32600': 'Invalid request',
+  '-32601': 'Method not found',
+  '-32602': 'Invalid params',
+  '-32022': 'Unsupported protocol version',
+};
+
+// An error of the protocol, which the library writes: its text and its data can
+// repeat what the client sent. Only the code goes out, with the versions of the
+// protocol that the server knows: a client needs them to choose one, and
+// recognizes them with `requested`.
+export function withoutEcho<T>(message: T): T {
+  const { error } = message as any;
+  if (!error) {
+    return message;
+  }
+  const supported = error.data && error.data.supported;
+  return {
+    ...message,
+    error: {
+      code: error.code,
+      message: ERROR_MESSAGES[error.code] || 'The request failed',
+      ...(Array.isArray(supported) ? { data: { supported, requested: 'unknown' } } : {}),
+    },
+  };
+}
+
 // The end of the connection with the client, however it comes: the end of
 // stdin, a write that fails, or a message that is too large.
 class Transport extends StdioServerTransport {
@@ -187,6 +215,10 @@ class Transport extends StdioServerTransport {
       }
     };
     await super.start();
+  }
+
+  send(message: Parameters<StdioServerTransport['send']>[0]) {
+    return super.send(withoutEcho(message));
   }
 
   async close() {

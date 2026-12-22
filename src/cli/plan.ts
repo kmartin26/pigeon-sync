@@ -163,20 +163,20 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
     }
     rootId = checked.id;
     const expectedId = rootId;
-    // The root is listed only while it is still that folder: the planner
-    // takes the identity of its root just before, and compares nothing with a
-    // folder put in its place.
-    const localView = Object.create(localFs);
-    localView.list = async (dir: string, ...rest: unknown[]) => {
-      if (dir === localRoot) {
-        const real = await realpath(localRoot).catch(() => null);
-        const stats = real === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
-        if (!stats || stats.type !== FileType.Directory || stats.id !== expectedId) {
-          throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
-        }
+    // Each folder is listed, and each link read, only while the root is still
+    // that folder: the server is awaited meanwhile, and nothing is read under
+    // a folder put in its place.
+    const inRoot = (read: any) => async (...args: unknown[]) => {
+      const real = await realpath(localRoot).catch(() => null);
+      const stats = real === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
+      if (!stats || stats.type !== FileType.Directory || stats.id !== expectedId) {
+        throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
       }
-      return (localFs.list as any)(dir, ...rest);
+      return read.apply(localFs, args);
     };
+    const localView = Object.create(localFs);
+    localView.list = inRoot(localFs.list);
+    localView.readlink = inRoot(localFs.readlink);
     sourceFs = localView;
     plan = await planSync({
       source: { fs: sourceFs, root: localRoot, side: 'local' },

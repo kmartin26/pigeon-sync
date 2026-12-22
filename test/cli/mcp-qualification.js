@@ -574,11 +574,12 @@ check('Q4 a root replaced by a link, or by another folder, is refused', async ()
 });
 
 check('Q4 a root replaced while the server is awaited is not read, nor shown', async () => {
-  const folder = ready('app', entry());
+  const folder = ready('app', entry(), { 'index.html': 'new\n', 'css/main.css': 'a\n' });
   const replaced = async (name, params, file, hook) => {
     const client = await serve([folder]);
     peers.ssh[hook] = () => {
       fs.renameSync(folder, `${folder}-${file}`);
+      write(path.join(folder, 'css', `${file}.txt`), 'other\n');
       write(path.join(folder, `${file}.txt`), 'other\n');
     };
     const result = await client.call(name, params);
@@ -593,10 +594,10 @@ check('Q4 a root replaced while the server is awaited is not read, nor shown', a
     return read;
   };
   const plan = ['plan_sync', { workspace: 'app', direction: 'upload' }];
-  // During the authentication: the other folder is not even listed. Then
-  // during the listing of the server.
+  // During the authentication, then during the listing of the server: the
+  // folders put in place of the root and of css are not even listed.
   assert.strictEqual(await replaced(...plan, 'early', 'onAuthentication'), false, 'the other folder was read');
-  await replaced(...plan, 'late', 'onListed');
+  assert.strictEqual(await replaced(...plan, 'late', 'onListed'), false, 'a folder of the other root was read');
   await replaced('check_connection', { workspace: 'app' }, 'doctor', 'onAuthentication');
 });
 
@@ -628,6 +629,30 @@ check('Q1 the revision of the protocol without an initialization: same results, 
   assert.strictEqual((await call('plan_sync', { workspace: 'app', direction: 'upload' })).ok, true);
   assert.ok(!client.answered(cancelled));
   await client.stop();
+});
+
+check('Q7 a version of the protocol that does not exist is refused, and not repeated', async () => {
+  const meta = version => ({
+    'io.modelcontextprotocol/protocolVersion': version,
+    'io.modelcontextprotocol/clientCapabilities': {},
+    'io.modelcontextprotocol/clientInfo': { name: SECRET.argument, version: SECRET.argument },
+  });
+  for (const method of ['server/discover', 'tools/list', 'tools/call', 'subscriptions/listen']) {
+    const client = new Client([workspace('app', entry())]);
+    const refused = await client.request(method, { _meta: meta(SECRET.argument) }).answer;
+    assert.strictEqual(refused.error.code, -32022, JSON.stringify(refused));
+    assert.ok(refused.error.data.supported.includes('2026-07-28'));
+    // The client chooses one of them, and goes on.
+    const { result } = await client.request('tools/list', { _meta: meta('2026-07-28') }).answer;
+    assert.strictEqual(result.tools.length, 3);
+    // Whatever the library answers then, Q7 looks for the marker in it.
+    await client.request(method, { _meta: meta(SECRET.argument) }).answer;
+    await client.stop();
+  }
+  const old = new Client([workspace('app', entry())]);
+  const answer = await old.request('initialize', { protocolVersion: SECRET.argument, capabilities: {}, clientInfo: { name: SECRET.argument, version: '0' } }).answer;
+  assert.ok(/^20[0-9-]+$/.test(answer.result.protocolVersion), JSON.stringify(answer));
+  await old.stop();
 });
 
 check('Q4 a policy that is inside any root is not used', async () => {

@@ -333,7 +333,19 @@ describe('arguments', () => {
 });
 
 describe('traps of the library', () => {
-  const { withoutTraps } = require('../../src/cli/mcp');
+  const { withoutEcho, withoutTraps } = require('../../src/cli/mcp');
+
+  test('an error of the protocol keeps its code and the versions of the server only', () => {
+    const answer = { jsonrpc: '2.0', id: 1, result: { ok: true } };
+    expect(withoutEcho(answer)).toBe(answer);
+    const error = { code: -32022, message: SECRET, data: { supported: ['v'], requested: SECRET, [SECRET]: 1 } };
+    expect(withoutEcho({ jsonrpc: '2.0', id: 1, error })).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      error: { code: -32022, message: 'Unsupported protocol version', data: { supported: ['v'], requested: 'unknown' } },
+    });
+    expect(JSON.stringify(withoutEcho({ id: 1, error: { code: 7, message: SECRET, data: SECRET } }))).not.toContain(SECRET);
+  });
 
   test('a call is changed only for an unknown tool or an argument named __proto__', () => {
     const call = params => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params });
