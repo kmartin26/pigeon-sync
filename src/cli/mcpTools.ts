@@ -2,6 +2,7 @@
 // the commands of the command line interface, called directly, and results
 // that hold no secret, no path of the files of the user, and a bounded number
 // of entries. This module does not load the MCP library nor ssh2.
+import * as path from 'path';
 import type * as z from 'zod/v4';
 import type { ConnectedCommandSpec, ConnectedResult, Interrupt, Interrupts } from './connected';
 import { connectedResult } from './connected';
@@ -15,7 +16,8 @@ import { jsonTarget, reportExitCode, SCHEMA_VERSION } from './output';
 import { CliPorts, createCliPorts } from './policy';
 import { Evaluation, evaluate, TargetResult } from './targets';
 import { toJson } from './text';
-import { findWorkspace, readConfigFile, Workspace } from './workspace';
+import { readConfigFile, Workspace } from './workspace';
+import { CONFIG_PATH } from '../constants';
 import { normalizeSelection, SelectionError } from '../core/sync/selection';
 
 const MAX_TARGETS = 100;
@@ -203,7 +205,9 @@ export class Tools {
   // nothing is shared between two calls.
   private evaluate(root: Root): Evaluated {
     checkUnchanged(root);
-    const workspace = findWorkspace(undefined, root.folder);
+    // Named from the folder that was given when the server started, which is not
+    // resolved again: a link put in its place never becomes the workspace.
+    const workspace = { folder: root.folder, alias: root.alias, configFile: path.join(root.folder, CONFIG_PATH) };
     const text = readConfigFile(workspace);
     const cliPorts = createCliPorts({
       workspace: root.folder,
@@ -253,6 +257,10 @@ export class Tools {
         },
         specOf(localRootId)
       );
+      // Nothing is looked at for a call that was interrupted.
+      if (call.error) {
+        throw call.error;
+      }
       // The folder can be replaced while the server is awaited: nothing is
       // shown of another one.
       checkUnchanged(root);

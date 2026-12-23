@@ -466,6 +466,51 @@ describe('tools', () => {
     }
   });
 
+  test('a root replaced by a link just after its check never becomes the workspace', () => {
+    const app = folder('app', entry());
+    const outside = folder('outside', entry({ host: 'outside.example.test' }));
+    const tool = tools(app);
+    const { lstatSync } = fs;
+    let replaced = false;
+    const seen = [];
+    ['openSync', 'statSync', 'readlinkSync'].forEach(name => {
+      const original = fs[name];
+      jest.spyOn(fs, name).mockImplementation((file, ...rest) => {
+        seen.push(String(file));
+        return original.call(fs, file, ...rest);
+      });
+    });
+    jest.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+      const stats = lstatSync.call(fs, file, options);
+      seen.push(String(file));
+      // The last look of the check at the root.
+      if (!replaced && file === app && options && options.bigint) {
+        replaced = true;
+        fs.renameSync(app, path.join(base, 'moved'));
+        fs.symlinkSync(outside, app);
+        seen.length = 0;
+      }
+      return stats;
+    });
+    const result = tool.listTargets({}).workspaces[0];
+    expect(replaced).toBe(true);
+    expect(result).toMatchObject({ ok: false, error: { code: 'CONFIG_UNREADABLE' } });
+    expect(seen.filter(file => file.startsWith(outside) || file.startsWith(`${app}${path.sep}`))).toEqual([]);
+  });
+
+  test('nothing is looked at once a connected call is cancelled', async () => {
+    const tool = tools(folder('app', entry()));
+    const call = new Call();
+    let lstat;
+    mockConnectedResult.mockImplementation(async () => {
+      call.interrupt('signal');
+      lstat = jest.spyOn(fs, 'lstatSync');
+      return plan([]);
+    });
+    await expect(tool.checkConnection({ workspace: 'app' }, call)).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(lstat).not.toHaveBeenCalled();
+  });
+
   test('a link of the given path that another workspace changes is not followed', () => {
     folder('app', entry());
     const other = folder('other', entry());
