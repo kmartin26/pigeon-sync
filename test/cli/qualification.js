@@ -63,6 +63,7 @@ const PROXY_PORT = 52295;
 const FAKE_ADDRESSES = [MUTE_PORT, BANNER_PORT, PROXY_PORT].map(port => `127.0.0.1:${port}`); // DevSkim: ignore DS162092
 const ALLOWED_ADDRESSES = SSH_SERVERS.map(server => `${server.host}:${server.port}`).concat(SSH_SERVERS.length > 0 ? [CLOSED_PORT, ...FAKE_ADDRESSES] : []);
 const RUNNER = path.join(__dirname, 'runner.js');
+const NODE_MAJOR = Number(process.versions.node.split('.')[0]);
 
 if (!fs.existsSync(BIN)) {
   console.error(`${BIN} does not exist: build it with npx webpack --mode production --config webpack.cli.config.js.`);
@@ -578,6 +579,11 @@ function checkEveryRun(result) {
   };
   reads.concat(result.syscalls).forEach(({ file: name, failed, system, name: call, flags }) => {
     const file = path.resolve(result.cwd, name);
+    // Node.js 26 looks for a package.json from the current folder up when it
+    // starts, before any script.
+    if (system && failed && NODE_MAJOR >= 26 && path.basename(file) === 'package.json' && isUnder(realOrSelf(result.cwd), path.dirname(file))) {
+      return;
+    }
     assert.ok(!file.startsWith(KEY), `${context}: opened the key ${file}`);
     assert.ok(!file.includes(SENTINELS.keyFolder), `${context}: opened ${file}`);
     assert.ok(!isUnder(file, OUTSIDE), `${context}: opened ${file}, outside the workspace`);

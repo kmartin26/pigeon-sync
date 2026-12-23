@@ -15,6 +15,9 @@ export interface CliPortsOptions {
   // The path of the workspace as the user reached it, before its links are
   // resolved: a path of the configuration may go through it.
   workspaceAlias?: string;
+  // The paths that this path went through when the user gave it, for a process
+  // that stays: it is looked at only along them. Undefined: it is given now.
+  workspaceAliasPaths?: string[];
   // The home folder, as the core uses it for `~` (os.homedir()).
   home: string;
   // The environment of the process, as the core reads it for `agent: "$VAR"`.
@@ -62,9 +65,9 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
   // that the user chose (the workspace as given, ~/.ssh, ~/.ssh/config), so
   // that the links of the user are followed. The final checks still compare
   // real paths.
-  const walk = (target: string) => {
+  const walk = (target: string, known?: string[]) => {
     try {
-      return walkOf(target);
+      return known ? { paths: known, real: realPathOf(target, { folders: [workspace], paths: known }) } : walkOf(target);
     } catch (error) {
       if (error instanceof RealPathError) {
         return undefined;
@@ -72,7 +75,7 @@ export function createCliPorts(options: CliPortsOptions): CliPorts {
       throw error;
     }
   };
-  const aliasWalk = options.workspaceAlias ? walk(path.resolve(options.workspaceAlias)) : undefined;
+  const aliasWalk = options.workspaceAlias ? walk(path.resolve(options.workspaceAlias), options.workspaceAliasPaths) : undefined;
   // An alias is kept only if it leads to the workspace.
   const aliasPaths = aliasWalk && aliasWalk.real.exists && aliasWalk.real.path === workspace ? aliasWalk.paths : [];
   const workspaceAllowed: Allowed = { folders: [workspace], paths: aliasPaths };

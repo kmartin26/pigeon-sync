@@ -25,7 +25,8 @@
     "pigeon": "dist/cli.js"
   },
   "files": [
-    "dist/cli.js"
+    "dist/cli.js",
+    "THIRD_PARTY_LICENSES"
   ],
   "engines": {
     "node": ">=22"

@@ -4,7 +4,7 @@ import * as os from 'os';
 import { wantsJson } from './args';
 import { Output } from './output';
 import type { Interrupt, Interrupts } from './connected';
-import { internalErrorOutput, run } from './run';
+import { internalErrorOutput, run, RunResult } from './run';
 
 // Nothing but the output of the command goes to stderr: no deprecation or
 // other process warning, which code bundled from a dependency could emit.
@@ -88,11 +88,13 @@ function write(output: Output) {
 
 // A reader of stdout that stops early (`pigeon targets | head -1`): stop
 // quietly.
-process.stdout.on('error', (error: any) => {
+function onOutputError(error: any) {
   if (error && error.code === 'EPIPE') {
     process.exit(process.exitCode || 0);
   }
-});
+}
+
+process.stdout.on('error', onOutputError);
 
 function onUnexpected() {
   // After the output, nothing changes: the exit code is the one of the
@@ -110,6 +112,20 @@ function onUnexpected() {
 
 process.on('uncaughtException', onUnexpected);
 process.on('unhandledRejection', onUnexpected);
+
+// Writes the output, or gives the process to a server: it writes many
+// documents, and has its own end, so none of the handlers above stays.
+function finish(result: RunResult) {
+  if (!result.start) {
+    write(result);
+    return;
+  }
+  written = true;
+  process.stdout.removeListener('error', onOutputError);
+  process.removeListener('uncaughtException', onUnexpected);
+  process.removeListener('unhandledRejection', onUnexpected);
+  result.start();
+}
 
 // A deleted current folder makes process.cwd() fail.
 function currentFolder(): string | undefined {
@@ -129,7 +145,7 @@ try {
     nodeVersion: process.version,
     platform: process.platform,
     interrupts,
-  }).then(write, onUnexpected);
+  }).then(finish, onUnexpected);
 } catch (error) {
   onUnexpected();
 }

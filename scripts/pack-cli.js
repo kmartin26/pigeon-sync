@@ -23,10 +23,17 @@ const { spawnSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const BUNDLE = path.join(ROOT, 'dist', 'cli.js');
+const LICENSES = path.join(ROOT, 'dist', 'THIRD_PARTY_LICENSES');
 const MANIFEST = path.join(ROOT, 'cli', 'package.json');
 
 // The exact content of the archive.
-const EXPECTED_FILES = ['package/LICENSE', 'package/README.md', 'package/dist/cli.js', 'package/package.json'];
+const EXPECTED_FILES = [
+  'package/LICENSE',
+  'package/README.md',
+  'package/THIRD_PARTY_LICENSES',
+  'package/dist/cli.js',
+  'package/package.json',
+];
 
 // Text that must not appear in any file of the archive.
 const FORBIDDEN = [
@@ -149,15 +156,16 @@ function installCheck(archive, version, sshServers) {
   assert.strictEqual(version_.status, 0, `the installed pigeon failed: ${version_.stderr}`);
   assert.strictEqual(version_.stdout, `${version}\n`);
   console.log(`installed in ${prefix}`);
-  const qualification = spawnSync(
-    process.execPath,
-    [path.join(ROOT, 'test', 'cli', 'qualification.js'), '--bin', bin, '--direct'].concat(
-      sshServers ? ['--ssh-servers', sshServers] : []
-    ),
-    { cwd: work, stdio: 'inherit' }
-  );
+  const servers = sshServers ? ['--ssh-servers', sshServers] : [];
+  const failed = [
+    ['qualification.js', '--direct'],
+    ['mcp-qualification.js'],
+  ].filter(([script, ...extra]) => {
+    const argv = [path.join(ROOT, 'test', 'cli', script), '--bin', bin, ...extra, ...servers];
+    return spawnSync(process.execPath, argv, { cwd: work, stdio: 'inherit' }).status !== 0;
+  });
   fs.rmSync(work, { recursive: true, force: true });
-  if (qualification.status !== 0) {
+  if (failed.length > 0) {
     fail('the qualification of the installed command failed');
   }
 }
@@ -167,8 +175,8 @@ function main() {
   if (sshServers && !install) {
     fail('--ssh-servers needs --install-check');
   }
-  if (!fs.existsSync(BUNDLE)) {
-    fail('dist/cli.js is missing: run npx webpack --mode production --config webpack.cli.config.js');
+  if (!fs.existsSync(BUNDLE) || !fs.existsSync(LICENSES)) {
+    fail('dist/cli.js or dist/THIRD_PARTY_LICENSES is missing: run npx webpack --mode production --config webpack.cli.config.js');
   }
   const work = temporary('pigeon-cli-pack-');
   const stage = path.join(work, 'package');
@@ -176,6 +184,7 @@ function main() {
   fs.copyFileSync(MANIFEST, path.join(stage, 'package.json'));
   fs.copyFileSync(path.join(ROOT, 'cli', 'README.md'), path.join(stage, 'README.md'));
   fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(stage, 'LICENSE'));
+  fs.copyFileSync(LICENSES, path.join(stage, 'THIRD_PARTY_LICENSES'));
   fs.copyFileSync(BUNDLE, path.join(stage, 'dist', 'cli.js'));
   fs.chmodSync(path.join(stage, 'dist', 'cli.js'), 0o755);
 

@@ -8,6 +8,7 @@
 
 const path = require('path');
 const webpack = require('webpack');
+const ThirdPartyLicenses = require('./scripts/third-party-licenses');
 const { version } = require('./cli/package.json');
 
 /**@type {import('webpack').Configuration}*/
@@ -42,6 +43,8 @@ const config = {
     // code without them: the bundle has no native module.
     new webpack.IgnorePlugin({ resourceRegExp: /^cpu-features$|sshcrypto\.node$/ }),
     new webpack.BannerPlugin({ banner: '#!/usr/bin/env node', raw: true, entryOnly: true }),
+    // dist/THIRD_PARTY_LICENSES: the licenses of what the bundle holds.
+    new ThirdPartyLicenses(),
     new webpack.DefinePlugin({ PIGEON_CLI_VERSION: JSON.stringify(version) }),
   ],
 };

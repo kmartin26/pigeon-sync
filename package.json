@@ -764,6 +764,7 @@
     "webpack-cli": "^7.3.1"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "2.6.0",
     "async": "^3.2.6",
     "fs-extra": "^11.4.1",
     "ftp": "^0.3.10",
@@ -775,7 +776,8 @@
     "ssh-config": "^5.3.1",
     "ssh2": "^1.17.0",
     "tmp": "^0.2.1",
-    "upath": "^3.0.8"
+    "upath": "^3.0.8",
+    "zod": "4.6.7"
   },
   "jest": {
     "verbose": true,

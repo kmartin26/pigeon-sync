@@ -8,7 +8,8 @@
 // once the destination policy allows the destination.
 import * as path from 'path';
 import { ConnectedCommandSpec, ConnectedContext, FinalResult, FinalStep, runConnected } from './connected';
-import { CliError, EXIT_INTERNAL, EXIT_NETWORK, EXIT_PLAN, EXIT_USAGE, ProblemsError } from './errors';
+import { CliError, EXIT_CANCELLED, EXIT_INTERNAL, EXIT_NETWORK, EXIT_PLAN, EXIT_USAGE, ProblemsError } from './errors';
+import { identityOfFolder, openLocalDoor } from './localDoor';
 import { Output } from './output';
 import { baseDirOf } from './targets';
 import { printable } from './text';
@@ -17,6 +18,9 @@ import type { PlanDocument, PlanOperation } from '../core/sync/planDocument';
 export interface PlanRequest {
   // The paths given with --path, normalized; undefined for the whole root.
   select?: string[];
+  // The identity that the local root had when the caller checked it; the root
+  // must still have it. Undefined: the identity that the plan finds first.
+  localRootId?: string;
 }
 
 type Cause = 'timedOut' | 'lost';
@@ -90,7 +94,6 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   const localFs: typeof import('../core/localFs').default = require('../core/localFs').default;
   const { createRemoteView }: typeof import('./remoteView') = require('./remoteView');
   const { realpath }: typeof import('../core/configFile') = require('../core/configFile');
-  const { FileType }: typeof import('../core/fs') = require('../core/fs');
 
   const { config, target, destination } = step;
   const remoteFs: any = step.remoteFs;
@@ -148,34 +151,28 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
 
   let plan;
   let rootId: string | undefined;
-  let sourceFs: any = localFs;
   try {
-    // The context still leads to that folder; otherwise nothing is read.
-    // Its identity is the one that the planner must find at the root.
-    const current = await realpath(baseDir).catch(() => null);
-    const checked = current === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
-    if (!checked || checked.type !== FileType.Directory || !checked.id) {
-      throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
+    const changed = (folder: string) => problemsError([{ code: 'LOCAL_CHANGED', path: path.relative(localRoot, folder) || '.' }]);
+    // A caller that gives the identity of the root has checked the context;
+    // otherwise the context still leads to the root.
+    const leads = request.localRootId !== undefined || (await realpath(baseDir).catch(() => null)) === localRoot;
+    rootId = leads ? identityOfFolder(localRoot) : undefined;
+    if (rootId === undefined || (request.localRootId !== undefined && rootId !== request.localRootId)) {
+      throw changed(localRoot);
     }
-    rootId = checked.id;
-    const expectedId = rootId;
-    // The root is listed only while it is still that folder: the planner
-    // takes the identity of its root just before, and compares nothing with a
-    // folder put in its place.
-    const localView = Object.create(localFs);
-    localView.list = async (dir: string, ...rest: unknown[]) => {
-      if (dir === localRoot) {
-        const real = await realpath(localRoot).catch(() => null);
-        const stats = real === localRoot ? await localFs.lstat(localRoot).catch(() => null) : null;
-        if (!stats || stats.type !== FileType.Directory || stats.id !== expectedId) {
-          throw problemsError([{ code: 'LOCAL_CHANGED', path: '.' }]);
+    const door = openLocalDoor({
+      localFs,
+      root: localRoot,
+      rootId,
+      checkWanted: () => {
+        if (closing || step.interrupted()) {
+          throw new CliError('CANCELLED', 'The plan has ended.', EXIT_CANCELLED);
         }
-      }
-      return (localFs.list as any)(dir, ...rest);
-    };
-    sourceFs = localView;
+      },
+      changed,
+    });
     plan = await planSync({
-      source: { fs: sourceFs, root: localRoot, side: 'local' },
+      source: { fs: door.fs, root: localRoot, side: 'local', realpath: door.realpath },
       // Without its final separators: a server follows a link named with a
       // final "/".
       target: { fs: view.fs, root: config.remotePath.replace(/\/+$/, '') || '/', side: 'remote' },

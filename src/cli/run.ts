@@ -30,6 +30,12 @@ export interface RunEnvironment {
   interrupts?: Interrupts;
 }
 
+// The output of a command, or a server to start: nothing is then written, and
+// the process belongs to the server.
+export interface RunResult extends Output {
+  start?(): void;
+}
+
 export function isSupportedNode(version: string): boolean {
   const major = Number(/^v?(\d+)\./.exec(version)?.[1]);
   return major >= MINIMUM_NODE_MAJOR;
@@ -43,7 +49,7 @@ export function internalErrorOutput(json: boolean): Output {
 
 // `named` receives the command once the command line is read, for the error
 // documents.
-async function execute(run: RunEnvironment, json: boolean, named: (command: string) => void): Promise<Output> {
+async function execute(run: RunEnvironment, json: boolean, named: (command: string) => void): Promise<RunResult> {
   if (!isSupportedNode(run.nodeVersion)) {
     throw new CliError(
       'NODE_UNSUPPORTED',
@@ -61,6 +67,13 @@ async function execute(run: RunEnvironment, json: boolean, named: (command: stri
   }
   const command = line.command!;
   named(command);
+  if (command === 'mcp') {
+    // The only command that loads the MCP library.
+    const mcp: typeof import('./mcp') = require('./mcp');
+    const environment = { platform: run.platform || 'linux', env: run.env, home: run.home };
+    const roots = mcp.prepareServer(line.roots!, environment);
+    return { stdout: '', stderr: '', exitCode: EXIT_OK, start: () => mcp.startServer(roots, environment, VERSION) };
+  }
   // Only `trust`, `doctor` and `plan` load their module (and `trust` ssh2
   // with it; `doctor` and `plan` load ssh2 once the destination policy allows
   // the destination): the offline commands never load them.
@@ -123,7 +136,7 @@ async function execute(run: RunEnvironment, json: boolean, named: (command: stri
 
 // Runs a command line. Never rejects: an unexpected error gives the internal
 // error output.
-export async function run(environment: RunEnvironment): Promise<Output> {
+export async function run(environment: RunEnvironment): Promise<RunResult> {
   const json = wantsJson(environment.argv);
   let command: string | null = null;
   try {
