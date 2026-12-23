@@ -683,6 +683,31 @@ describe('pigeon plan', () => {
       expect(reads).toEqual([]);
     });
 
+    test('the checks of many local folders at once leave turns to the answers of the server', async () => {
+      const { identityOfFolder, openLocalDoor } = require('../../src/cli/localDoor');
+      const localFs = require('../../src/core/localFs').default;
+      const door = openLocalDoor({ localFs, root: site, rootId: identityOfFolder(site), checkWanted: () => undefined, changed: folder => new Error(folder) });
+      const lstatSync = fs.lstatSync;
+      jest.spyOn(fs, 'lstatSync').mockImplementation((file, ...rest) => {
+        // A slow disk: 2 ms for each check of the root.
+        const until = Date.now() + (String(file) === site ? 2 : 0);
+        while (Date.now() < until);
+        return lstatSync.call(fs, file, ...rest);
+      });
+      let turns = 0;
+      let done = false;
+      const count = () => {
+        turns += 1;
+        if (!done) {
+          setImmediate(count);
+        }
+      };
+      setImmediate(count);
+      await Promise.all(Array.from({ length: 50 }, () => door.fs.lstat(site)));
+      done = true;
+      expect(turns).toBeGreaterThanOrEqual(5);
+    });
+
     test('interrupted while a local folder is listed: its entries are not looked at', async () => {
       const configuration = config();
       await allow(configuration);

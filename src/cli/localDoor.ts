@@ -9,6 +9,11 @@ import * as path from 'path';
 import type LocalFileSystem from '../core/fs/localFileSystem';
 import { firstNotFolder, firstNotRealFolder } from '../core/fs/realFolders';
 
+// How long the checks may run before the events of the process, the answers of
+// the server for instance, get their turn: the planner starts the reads of all
+// the folders of a level at once.
+const STEP = 10;
+
 export interface LocalDoorOptions {
   localFs: LocalFileSystem;
   // The root of the plan, by its real path, and its identity.
@@ -51,39 +56,55 @@ export function openLocalDoor({ localFs, root, rootId, checkWanted, changed }: L
       throw changed(other);
     }
   };
+  let end = 0;
+  let nextStep: Promise<void> | null = null;
+  // The next step to wait for when this one has no time left, or null.
+  const busy = () => {
+    if (!nextStep) {
+      end = Date.now() + STEP;
+      nextStep = new Promise(resolve =>
+        setImmediate(() => {
+          nextStep = null;
+          resolve();
+        })
+      );
+    }
+    return Date.now() < end ? null : nextStep;
+  };
+  // Nothing is awaited between the last call of `busy`, the check and the
+  // start of the access.
+  const enter = async <T>(folder: string, access: () => T | Promise<T>): Promise<T> => {
+    for (let wait = busy(); wait; wait = busy()) {
+      await wait;
+    }
+    check(folder);
+    return access();
+  };
   const holding = (fsPath: string) => (fsPath === root ? root : path.dirname(fsPath));
 
   // The planner receives what it may call, and nothing else reaches the disk
-  // for it. No `await` stands between a check and its access.
+  // for it.
   const door = Object.create(localFs);
-  door.lstat = async (fsPath: string) => {
-    check(holding(fsPath));
-    return localFs.toFileStat(fs.lstatSync(fsPath));
-  };
-  door.readlink = async (fsPath: string) => {
-    check(holding(fsPath));
-    return fs.readlinkSync(fsPath);
-  };
+  door.lstat = (fsPath: string) => enter(holding(fsPath), () => localFs.toFileStat(fs.lstatSync(fsPath)));
+  door.readlink = (fsPath: string) => enter(holding(fsPath), () => fs.readlinkSync(fsPath));
   door.list = async (dir: string) => {
-    check(dir);
-    const names = await new Promise<string[]>((resolve, reject) =>
-      fs.readdir(dir, (error, files) => (error ? reject(error) : resolve(files)))
+    const names = await enter(
+      dir,
+      () => new Promise<string[]>((resolve, reject) => fs.readdir(dir, (error, files) => (error ? reject(error) : resolve(files))))
     );
-    // The entries are looked at in a new step.
-    check(dir);
-    return Promise.all(
-      names.map(async name => {
-        const fsPath = path.join(dir, name);
-        return localFs.toFileEntry(fsPath, await localFs.lstat(fsPath));
-      })
+    // The entries are looked at in another step.
+    return enter(dir, () =>
+      Promise.all(
+        names.map(async name => {
+          const fsPath = path.join(dir, name);
+          return localFs.toFileEntry(fsPath, await localFs.lstat(fsPath));
+        })
+      )
     );
   };
   return {
     fs: door,
     // The root goes through no link: it is its own real path.
-    realpath: async fsPath => {
-      check(fsPath);
-      return fsPath;
-    },
+    realpath: fsPath => enter(fsPath, () => fsPath),
   };
 }
