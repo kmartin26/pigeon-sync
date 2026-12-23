@@ -7,6 +7,8 @@ export const MAX_SELECTED = 1000;
 
 const MAX_NAME = 1024;
 export const MAX_PATH = 4096;
+// The largest result, in bytes.
+export const MAX_RESULT_SIZE = 256 * 1024;
 
 // Text without a null character, which no path and no name can hold.
 const text = (max: number) =>
@@ -16,13 +18,17 @@ const text = (max: number) =>
     .max(max)
     .regex(/^[^\u0000]*$/, 'has a null character');
 
+// A name that list_targets gave, whatever it holds: it is only compared with
+// those of the targets, and is never longer than a result.
+const given = z.string().max(MAX_RESULT_SIZE);
+
 const workspace = text(MAX_NAME).describe('The identifier of a workspace, as list_targets gives it. Never a path.');
 const target = {
   workspace,
-  context: text(MAX_PATH)
+  context: given
     .optional()
     .describe('The context of the target, exactly as list_targets gives it. Needed when the workspace has several targets.'),
-  profile: text(MAX_NAME)
+  profile: given
     .optional()
     .describe('The profile of the target, exactly as list_targets gives it. Needed when the target has several profiles.'),
 };

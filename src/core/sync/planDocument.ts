@@ -6,7 +6,7 @@ import LocalFileSystem from '../fs/localFileSystem';
 import RemoteFileSystem from '../fs/remoteFileSystem';
 import FTPFileSystem from '../fs/ftpFileSystem';
 import { OnEnd } from '../endEvent';
-import { realpath } from '../configFile';
+import { firstNotRealFolder } from '../fs/realFolders';
 import { SyncPlan, UnmatchedReason } from './syncPlan';
 
 /*
@@ -206,21 +206,25 @@ function sameState(before: fs.Stats, after: fs.Stats): boolean {
 // The folders between the root and a local entry are still the folders that
 // the comparison listed, and not links put in their place: a path through
 // them leads to the listed entry.
-type Ancestry = (fsPath: string) => Promise<PlanProblemCode | null>;
+// It is synchronous: the access that follows it is made in the same step.
+type Ancestry = (fsPath: string) => PlanProblemCode | null;
+
+const realpathSync = process.platform === 'win32' ? fs.realpathSync : fs.realpathSync.native;
 
 // The root still leads to the folder that the comparison listed.
-async function rootProblem(plan: SyncPlan): Promise<PlanProblemCode | null> {
+function rootProblem(plan: SyncPlan): PlanProblemCode | null {
   const listed = plan.sourceRoot;
   if (!listed) {
     return 'LOCAL_UNSUPPORTED';
   }
   try {
-    // The identity first: a link put in place of the folder is not resolved.
-    const stats = await fs.promises.lstat(listed.realpath);
-    if (!stats.isDirectory() || identityOf(stats) !== listed.id) {
+    // No link is followed to find the folder, nor put in its place.
+    if (firstNotRealFolder(listed.realpath) !== null || identityOf(fs.lstatSync(listed.realpath)) !== listed.id) {
       return 'LOCAL_CHANGED';
     }
-    return (await realpath(plan.config.source.root)) === listed.realpath ? null : 'LOCAL_CHANGED';
+    // A root that is its own real path leads nowhere else.
+    const { root } = plan.config.source;
+    return root === listed.realpath || realpathSync(root) === listed.realpath ? null : 'LOCAL_CHANGED';
   } catch (error) {
     return CHANGED_CODES.includes(error.code) ? 'LOCAL_CHANGED' : 'LOCAL_UNREADABLE';
   }
@@ -229,8 +233,8 @@ async function rootProblem(plan: SyncPlan): Promise<PlanProblemCode | null> {
 function ancestryOf(plan: SyncPlan): Ancestry {
   const { root, fs: localSide } = plan.config.source;
   const resolver = localSide.pathResolver;
-  return async fsPath => {
-    const changedRoot = await rootProblem(plan);
+  return fsPath => {
+    const changedRoot = rootProblem(plan);
     if (changedRoot) {
       return changedRoot;
     }
@@ -244,7 +248,7 @@ function ancestryOf(plan: SyncPlan): Ancestry {
       }
       let stats: fs.Stats;
       try {
-        stats = await fs.promises.lstat(current);
+        stats = fs.lstatSync(current);
       } catch (error) {
         return CHANGED_CODES.includes(error.code) ? 'LOCAL_CHANGED' : 'LOCAL_UNREADABLE';
       }
@@ -269,8 +273,7 @@ async function digestFile(
     return { problem: 'LOCAL_UNSUPPORTED' };
   }
   cancellation.check();
-  const before = await ancestry(fsPath);
-  cancellation.check();
+  const before = ancestry(fsPath);
   if (before) {
     return { problem: before };
   }
@@ -312,11 +315,11 @@ async function digestFile(
     }
     cancellation.check();
     const last = await handle.stat();
+    cancellation.check();
     if (total !== first.size || !sameState(first, last)) {
       return { problem: 'LOCAL_CHANGED' };
     }
-    const after = await ancestry(fsPath);
-    cancellation.check();
+    const after = ancestry(fsPath);
     if (after) {
       return { problem: after };
     }
@@ -333,7 +336,8 @@ async function digestFile(
 // The target must stay in the root without going through a link: only `..`
 // at its start, which climb real folders (the comparison only goes down real
 // folders), and no link on its way nor at its end. A target that does not
-// exist in the root is accepted.
+// exist in the root is accepted. The accesses are made in one step: nothing
+// comes between a check and the access that relies on it.
 async function linkTargetOf(
   fsPath: string,
   relPath: string,
@@ -345,35 +349,34 @@ async function linkTargetOf(
   if (!listed.id) {
     return { problem: 'LOCAL_UNSUPPORTED' };
   }
-  const before = await ancestry(fsPath);
+  // Lets an end of the plan come between two links.
+  await new Promise(resolve => setImmediate(resolve));
   cancellation.check();
+  const before = ancestry(fsPath);
   if (before) {
     return { problem: before };
   }
-  const sameLink = async () => {
-    const stats = await fs.promises.lstat(fsPath);
+  const sameLink = () => {
+    const stats = fs.lstatSync(fsPath);
     return stats.isSymbolicLink() && identityOf(stats) === listed.id;
   };
 
   let target: string;
   try {
-    cancellation.check();
-    if (!(await sameLink())) {
+    if (!sameLink()) {
       return { problem: 'LOCAL_CHANGED' };
     }
-    target = await fs.promises.readlink(fsPath);
-    if (!(await sameLink())) {
+    target = fs.readlinkSync(fsPath);
+    if (!sameLink()) {
       return { problem: 'LOCAL_CHANGED' };
     }
-    const after = await ancestry(fsPath);
+    const after = ancestry(fsPath);
     if (after) {
       return { problem: after };
     }
   } catch (error) {
-    cancellation.check();
     return { problem: CHANGED_CODES.includes(error.code) || error.code === 'EINVAL' ? 'LOCAL_CHANGED' : 'LOCAL_UNREADABLE' };
   }
-  cancellation.check();
 
   if (target === '' || target.startsWith('/') || /[\\\0]/.test(target)) {
     return { problem: 'LINK_OUTSIDE_ROOT' };
@@ -398,15 +401,13 @@ async function linkTargetOf(
     current = path.join(current, rest[index]);
     let stats: fs.Stats;
     try {
-      stats = await fs.promises.lstat(current);
+      stats = fs.lstatSync(current);
     } catch (error) {
-      cancellation.check();
       if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
         break;
       }
       return { problem: 'LOCAL_UNREADABLE' };
     }
-    cancellation.check();
     const isLast = index === rest.length - 1;
     if (stats.isSymbolicLink() || ((!isLast || wantsFolder) && !stats.isDirectory())) {
       return { problem: 'LINK_OUTSIDE_ROOT' };
@@ -490,8 +491,7 @@ export async function describeUploadPlan(
       throw new Error('An upload plan knows the identity of its local root');
     }
     const localRoot = plan.sourceRoot.realpath;
-    const rootBefore = await rootProblem(plan);
-    cancellation.check();
+    const rootBefore = rootProblem(plan);
     if (rootBefore) {
       problems.push({ code: rootBefore, path: '.' });
     }
@@ -544,14 +544,13 @@ export async function describeUploadPlan(
       operations.push(operation);
     }
 
-    // The root, checked again after the last read, also for a plan without
-    // any transfer.
-    const rootAfter = rootBefore ? null : await rootProblem(plan);
+    // An end during the last close comes before any result. The root is checked
+    // again after the last read, also for a plan without any transfer.
+    cancellation.check();
+    const rootAfter = rootBefore ? null : rootProblem(plan);
     if (rootAfter) {
       problems.push({ code: rootAfter, path: '.' });
     }
-    // An end during the last close comes before any result.
-    cancellation.check();
     if (problems.length > 0) {
       problems.sort((a, b) => byPath(a, b) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
       throw new PlanProblemsError(problems);

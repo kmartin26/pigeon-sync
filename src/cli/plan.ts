@@ -9,6 +9,7 @@
 import * as path from 'path';
 import { ConnectedCommandSpec, ConnectedContext, FinalResult, FinalStep, runConnected } from './connected';
 import { CliError, EXIT_CANCELLED, EXIT_INTERNAL, EXIT_NETWORK, EXIT_PLAN, EXIT_USAGE, ProblemsError } from './errors';
+import { identityOfFolder, openLocalDoor } from './localDoor';
 import { Output } from './output';
 import { baseDirOf } from './targets';
 import { printable } from './text';
@@ -93,7 +94,6 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
   const localFs: typeof import('../core/localFs').default = require('../core/localFs').default;
   const { createRemoteView }: typeof import('./remoteView') = require('./remoteView');
   const { realpath }: typeof import('../core/configFile') = require('../core/configFile');
-  const { FileType }: typeof import('../core/fs') = require('../core/fs');
 
   const { config, target, destination } = step;
   const remoteFs: any = step.remoteFs;
@@ -151,62 +151,28 @@ async function planStep(step: FinalStep, request: PlanRequest): Promise<FinalRes
 
   let plan;
   let rootId: string | undefined;
-  let sourceFs: any = localFs;
   try {
-    // The identity of the root is the one that the planner must find there. It
-    // is checked before any path is resolved: a link put in its place is not
-    // followed, even to find where it leads. A caller that gives the identity
-    // has checked the context; otherwise the context still leads to the root.
-    const isRoot = async (id: string | undefined) => {
-      const stats = await localFs.lstat(localRoot).catch(() => null);
-      if (!stats || stats.type !== FileType.Directory || !stats.id || (id !== undefined && stats.id !== id)) {
-        return undefined;
-      }
-      return (await realpath(localRoot).catch(() => null)) === localRoot ? stats.id : undefined;
-    };
     const changed = (folder: string) => problemsError([{ code: 'LOCAL_CHANGED', path: path.relative(localRoot, folder) || '.' }]);
+    // A caller that gives the identity of the root has checked the context;
+    // otherwise the context still leads to the root.
     const leads = request.localRootId !== undefined || (await realpath(baseDir).catch(() => null)) === localRoot;
-    rootId = leads ? await isRoot(request.localRootId) : undefined;
-    if (rootId === undefined) {
+    rootId = leads ? identityOfFolder(localRoot) : undefined;
+    if (rootId === undefined || (request.localRootId !== undefined && rootId !== request.localRootId)) {
       throw changed(localRoot);
     }
-    const expectedId = rootId;
-    // The server is awaited while the planner goes down the local folders. So
-    // each of its reads is made only while the root is still that folder, and
-    // while no folder from the root to the read is a link: nothing is read
-    // under a folder put in place of the root, nor through a link put in place
-    // of a folder below it. No read starts once the plan has ended.
-    const checkWanted = () => {
-      if (closing || step.interrupted()) {
-        throw new CliError('CANCELLED', 'The plan has ended.', EXIT_CANCELLED);
-      }
-    };
-    const inRoot = (read: any, folderOf: (fsPath: string) => string) => async (fsPath: string, ...rest: unknown[]) => {
-      const same = await isRoot(expectedId);
-      checkWanted();
-      if (same === undefined) {
-        throw changed(localRoot);
-      }
-      let folder = localRoot;
-      for (const name of path.relative(localRoot, folderOf(fsPath)).split(path.sep).filter(part => part !== '' && part !== '..')) {
-        folder = path.join(folder, name);
-        // A folder that is gone, or that cannot be read, stops the plan with
-        // the error of its read.
-        const stats = await localFs.lstat(folder);
-        checkWanted();
-        if (stats.type !== FileType.Directory) {
-          throw changed(folder);
+    const door = openLocalDoor({
+      localFs,
+      root: localRoot,
+      rootId,
+      checkWanted: () => {
+        if (closing || step.interrupted()) {
+          throw new CliError('CANCELLED', 'The plan has ended.', EXIT_CANCELLED);
         }
-      }
-      return read.call(localFs, fsPath, ...rest);
-    };
-    const localView = Object.create(localFs);
-    localView.list = inRoot(localFs.list, dir => dir);
-    localView.lstat = inRoot(localFs.lstat, path.dirname);
-    localView.readlink = inRoot(localFs.readlink, path.dirname);
-    sourceFs = localView;
+      },
+      changed,
+    });
     plan = await planSync({
-      source: { fs: sourceFs, root: localRoot, side: 'local' },
+      source: { fs: door.fs, root: localRoot, side: 'local', realpath: door.realpath },
       // Without its final separators: a server follows a link named with a
       // final "/".
       target: { fs: view.fs, root: config.remotePath.replace(/\/+$/, '') || '/', side: 'remote' },

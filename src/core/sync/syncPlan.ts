@@ -50,6 +50,8 @@ export interface SyncEndpoint {
   fs: FileSystem;
   root: string;
   side: IgnoreSide;
+  // How the real path of a local root is found: by the system when undefined.
+  realpath?: (fsPath: string) => Promise<string>;
 }
 
 type TransferSettings = Omit<TransferOption, 'mtime' | 'atime'>;
@@ -352,7 +354,7 @@ class Planner {
       throw new SyncPlanError([`${source.root} is not a folder`]);
     }
     if (sourceType === FileType.SymbolicLink && source.side === 'local') {
-      this.plan.sourceRootRealpath = await this.read(() => realpath(source.root));
+      this.plan.sourceRootRealpath = await this.read(() => (source.realpath || realpath)(source.root));
     }
 
     // A folder that the ignore setting excludes is not synced at all.
@@ -730,7 +732,7 @@ class Planner {
     if (!option.reportExtraneous || source.side !== 'local') {
       return null;
     }
-    const real = await this.read(() => realpath(source.root));
+    const real = await this.read(() => (source.realpath || realpath)(source.root));
     const stats = await this.read(() => source.fs.lstat(real), source.fs);
     if (stats.type !== FileType.Directory || !stats.id) {
       throw new SyncPlanError([`${source.root} is not a folder that can be checked`]);

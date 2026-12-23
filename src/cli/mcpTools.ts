@@ -2,13 +2,14 @@
 // the commands of the command line interface, called directly, and results
 // that hold no secret, no path of the files of the user, and a bounded number
 // of entries. This module does not load the MCP library nor ssh2.
-import * as fs from 'fs';
 import type * as z from 'zod/v4';
 import type { ConnectedCommandSpec, ConnectedResult, Interrupt, Interrupts } from './connected';
 import { connectedResult } from './connected';
 import { CliError, EXIT_CANCELLED, EXIT_INTERNAL, EXIT_OK, EXIT_USAGE } from './errors';
 import { conflictMessage, mcpMessage } from './mcpMessages';
 import { OperationQueue } from './mcpQueue';
+import { identityOfFolder } from './localDoor';
+import { MAX_RESULT_SIZE } from './mcpSchemas';
 import { checkUnchanged, Root, RootsEnvironment } from './mcpRoots';
 import { jsonTarget, reportExitCode, SCHEMA_VERSION } from './output';
 import { CliPorts, createCliPorts } from './policy';
@@ -17,7 +18,6 @@ import { toJson } from './text';
 import { findWorkspace, readConfigFile, Workspace } from './workspace';
 import { normalizeSelection, SelectionError } from '../core/sync/selection';
 
-const MAX_RESULT_SIZE = 256 * 1024;
 const MAX_TARGETS = 100;
 const MAX_PLAN = { operations: 300, extraneous: 100, skipped: 100 };
 const MAX_PROBLEMS = 100;
@@ -208,6 +208,7 @@ export class Tools {
     const cliPorts = createCliPorts({
       workspace: root.folder,
       workspaceAlias: root.alias,
+      workspaceAliasPaths: root.aliasPaths,
       home: this.environment.home,
       env: this.environment.env,
     });
@@ -232,8 +233,8 @@ export class Tools {
       const targets = selected(evaluation.targets, args);
       // The identity of the local folder while the root is still the one of
       // the user: the plan reads this folder, and no other one put in its
-      // place later.
-      const localRootId = targets.length === 1 ? identityOf(targets[0].localPath) : undefined;
+      // place later. A folder that is gone has an identity that no other one has.
+      const localRootId = targets.length === 1 ? identityOfFolder(targets[0].localPath) || 'missing' : undefined;
       checkUnchanged(root);
       const result = await connectedResult(
         {
@@ -259,17 +260,6 @@ export class Tools {
     } finally {
       slot.release();
     }
-  }
-}
-
-// As the local file system of the core names it. A folder that is gone has an
-// identity that no other one has.
-function identityOf(folder: string): string {
-  try {
-    const { dev, ino } = fs.lstatSync(folder);
-    return `${dev}:${ino}`;
-  } catch (error) {
-    return 'missing';
   }
 }
 

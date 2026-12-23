@@ -321,16 +321,12 @@
         "context": {
           "description": "The context of the target, exactly as list_targets gives it. Needed when the workspace has several targets.",
           "type": "string",
-          "minLength": 1,
-          "maxLength": 4096,
-          "pattern": "^[^\\u0000]*$"
+          "maxLength": 262144
         },
         "profile": {
           "description": "The profile of the target, exactly as list_targets gives it. Needed when the target has several profiles.",
           "type": "string",
-          "minLength": 1,
-          "maxLength": 1024,
-          "pattern": "^[^\\u0000]*$"
+          "maxLength": 262144
         }
       },
       "required": [
@@ -541,16 +537,12 @@
         "context": {
           "description": "The context of the target, exactly as list_targets gives it. Needed when the workspace has several targets.",
           "type": "string",
-          "minLength": 1,
-          "maxLength": 4096,
-          "pattern": "^[^\\u0000]*$"
+          "maxLength": 262144
         },
         "profile": {
           "description": "The profile of the target, exactly as list_targets gives it. Needed when the target has several profiles.",
           "type": "string",
-          "minLength": 1,
-          "maxLength": 1024,
-          "pattern": "^[^\\u0000]*$"
+          "maxLength": 262144
         },
         "direction": {
           "type": "string",

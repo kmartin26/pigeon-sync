@@ -576,16 +576,117 @@ describe('pigeon plan', () => {
       expect(listed).toEqual([]);
     });
 
-    test('interrupted while a local folder is checked: the folder is not listed once the plan has ended', async () => {
+    // What reads a path on the disk, apart from lstatSync, which the checks use.
+    const READS = ['lstat', 'stat', 'readdir', 'readlink', 'realpath', 'access', 'open', 'opendir'];
+    // Calls `seen(name, path)` before each read of the disk.
+    const watchReads = seen => {
+      const watch = (object, name) => {
+        const original = object[name];
+        const spy = jest.spyOn(object, name).mockImplementation((file, ...rest) => {
+          seen(name, String(file));
+          return original.call(object, file, ...rest);
+        });
+        return Object.assign(spy, { native: original.native });
+      };
+      READS.forEach(name => {
+        watch(fs, name);
+        watch(fs.promises, name);
+      });
+      READS.filter(name => name !== 'lstat').forEach(name => watch(fs, `${name}Sync`));
+      const { native } = fs.realpath;
+      fs.realpath.native = (file, ...rest) => {
+        seen('realpath', String(file));
+        return native(file, ...rest);
+      };
+    };
+
+    test('each local read of the comparison comes just after a check of every folder from the root of the disk', async () => {
+      const configuration = config({ context: 'site/nested' });
+      await allow(configuration);
+      build(site, { nested: { 'a.txt': 'a', dir: { deep: { 'b.txt': 'b' } } } });
+      fs.symlinkSync('a.txt', path.join(site, 'nested', 'link'));
+      build(remote, { dir: {} });
+      fs.symlinkSync('a.txt', path.join(remote, 'link'));
+      const planner = require('../../src/core/sync/syncPlan');
+      let planning = false;
+      let checked = new Set();
+      const { planSync } = planner;
+      jest.spyOn(planner, 'planSync').mockImplementation(async options => {
+        planning = true;
+        try {
+          return await planSync(options);
+        } finally {
+          planning = false;
+        }
+      });
+      const lstatSync = fs.lstatSync;
+      jest.spyOn(fs, 'lstatSync').mockImplementation((file, ...rest) => {
+        if (checked.size === 0) {
+          // Nothing that waited is still in the same step.
+          queueMicrotask(() => {
+            checked = new Set();
+          });
+        }
+        checked.add(String(file));
+        return lstatSync.call(fs, file, ...rest);
+      });
+      const reads = [];
+      const unchecked = [];
+      watchReads((name, file) => {
+        if (!planning || !file.startsWith(workspace)) {
+          return;
+        }
+        reads.push(`${name} ${path.relative(site, file)}`);
+        const last = name === 'readdir' ? file : path.dirname(file);
+        for (let folder = last; folder !== path.dirname(folder); folder = path.dirname(folder)) {
+          if (!checked.has(folder)) {
+            unchecked.push(`${name} ${path.relative(site, file)}: ${folder}`);
+          }
+        }
+      });
+      connectWith();
+      const { exitCode, doc } = await plan(configuration);
+      expect([exitCode, doc.error]).toEqual([0, undefined]);
+      expect(reads).toEqual(expect.arrayContaining(['readdir nested', 'readdir nested/dir', 'readdir nested/dir/deep', 'readlinkSync nested/link', 'lstat nested/dir/deep/b.txt']));
+      expect(reads.filter(read => /^(realpath|stat|open|access)/.test(read))).toEqual([]);
+      expect(unchecked).toEqual([]);
+    });
+
+    test('a parent of the local root replaced by a link while the server answers its first read: nothing is read through it', async () => {
+      const configuration = config({ context: 'site/nested' });
+      await allow(configuration);
+      build(site, { nested: { 'a.txt': 'a' } });
+      fs.mkdirSync(path.join(base, 'elsewhere'));
+      build(path.join(base, 'elsewhere'), { nested: { 'b.txt': 'b' } });
+      const lstat = side.lstat;
+      let replaced = false;
+      const reads = [];
+      watchReads((name, file) => replaced && file.startsWith(site) && reads.push(`${name} ${file}`));
+      Object.defineProperty(side, 'lstat', {
+        // The local root is inspected at the same time, before this answer.
+        async value(...args) {
+          const stats = await lstat.apply(this, args);
+          await new Promise(resolve => setTimeout(resolve, 50)); // DevSkim: ignore DS172411
+          if (!replaced) {
+            fs.renameSync(site, path.join(workspace, 'moved'));
+            fs.symlinkSync(path.join(base, 'elsewhere'), site);
+            replaced = true;
+          }
+          return stats;
+        },
+      });
+      connectWith();
+      const { exitCode, doc } = await plan(configuration);
+      expect(replaced).toBe(true);
+      expect(exitCode).toBe(4);
+      expect(doc.error.problems).toEqual([{ code: 'LOCAL_CHANGED', path: '.' }]);
+      expect(reads).toEqual([]);
+    });
+
+    test('interrupted while a local folder is listed: its entries are not looked at', async () => {
       const configuration = config();
       await allow(configuration);
-      build(site, { dir: { 'b.txt': 'b' } });
-      const listed = [];
-      const readdir = fs.readdir;
-      jest.spyOn(fs, 'readdir').mockImplementation((dir, ...rest) => {
-        listed.push(path.relative(site, String(dir)));
-        return readdir.call(fs, dir, ...rest);
-      });
+      build(site, { dir: { 'b.txt': 'b', deep: {} } });
       let interrupt;
       const interrupts = {
         subscribe(handler) {
@@ -593,26 +694,30 @@ describe('pigeon plan', () => {
           return () => undefined;
         },
       };
-      // The first lstat of the folder is the one of its listing; the second
-      // one checks it before it is listed. That one answers after the plan.
-      const lstat = fs.lstat;
-      let seen = 0;
+      const readdir = fs.readdir;
+      const reads = [];
       let answer;
-      jest.spyOn(fs, 'lstat').mockImplementation((file, ...rest) => {
-        if (String(file) === path.join(site, 'dir') && (seen += 1) === 2) {
-          answer = () => lstat.call(fs, file, ...rest);
+      watchReads((name, file) => answer && file.startsWith(site) && reads.push(`${name} ${file}`));
+      const watched = fs.readdir;
+      fs.readdir = (dir, callback) => {
+        if (String(dir) === path.join(site, 'dir')) {
+          answer = () => new Promise(resolve => readdir.call(fs, dir, (...result) => resolve(callback(...result))));
           interrupt('signal');
           return undefined;
         }
-        return lstat.call(fs, file, ...rest);
-      });
+        return watched(dir, callback);
+      };
       connectWith();
-      const { exitCode, doc } = await plan(configuration, [], { interrupts });
-      expect(exitCode).toBe(130);
-      expect(doc.error.code).toBe('CANCELLED');
-      answer();
-      await new Promise(resolve => setTimeout(resolve, 50));
-      expect(listed.filter(dir => !dir.startsWith('..'))).toEqual(['']);
+      try {
+        const { exitCode, doc } = await plan(configuration, [], { interrupts });
+        expect(exitCode).toBe(130);
+        expect(doc.error.code).toBe('CANCELLED');
+        await answer();
+        await new Promise(resolve => setTimeout(resolve, 50)); // DevSkim: ignore DS172411
+        expect(reads).toEqual([]);
+      } finally {
+        fs.readdir = watched;
+      }
     });
 
     test('a local root that the configuration files exclude: PATH_EXCLUDED (4), not LOCAL_CHANGED', async () => {

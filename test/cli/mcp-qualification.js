@@ -172,7 +172,7 @@ class Client {
     starts += 1;
     this.log = path.join(BASE, `watch-${starts}.log`);
     this.trace = path.join(BASE, `strace-${starts}.log`);
-    this.roots = roots;
+    this.roots = roots.map(root => fs.realpathSync.native(root));
     this.nextId = 1;
     this.pending = new Map();
     this.answers = [];
@@ -631,6 +631,70 @@ check('Q4 a folder replaced by a link while the server is awaited is not followe
     fs.unlinkSync(link);
     fs.renameSync(path.join(folder, 'moved'), link);
   }
+});
+
+check('Q4 a parent of the local folder replaced by a link at each answer of the server is not followed', async () => {
+  const folder = ready('app', entry({ context: 'part/site' }), { 'part/site/index.html': 'new\n' });
+  const elsewhere = path.join(OUTSIDE, 'part');
+  write(path.join(elsewhere, 'site', 'outside.txt'), 'other\n');
+  const link = path.join(folder, 'part');
+  const plan = async onStat => {
+    const client = await serve([folder]);
+    peers.ssh.onStat = () => onStat(client);
+    const result = await client.call('plan_sync', { workspace: 'app', direction: 'upload' });
+    peers.ssh.onStat = null;
+    return { client, result };
+  };
+  let stats = 0;
+  const { client, result } = await plan(() => { stats += 1; });
+  assert.strictEqual(result.ok, true, JSON.stringify(result));
+  await client.stop();
+  assert.ok(stats >= 2, `${stats} answers`);
+  for (let when = 1; when <= stats; when += 1) {
+    let answers = 0;
+    let before = null;
+    const { client: current, result: refused } = await plan(server => {
+      answers += 1;
+      if (answers === when) {
+        fs.renameSync(link, path.join(folder, 'moved'));
+        fs.symlinkSync(elsewhere, link);
+        before = server.watched().length;
+      }
+    });
+    assert.strictEqual(codeOf(refused), 'PLAN_PROBLEMS', `answer ${when}: ${JSON.stringify(refused)}`);
+    // After the last answer, the files are refused one by one too.
+    assert.strictEqual(refused.error.problems[0].path, '.');
+    assert.ok(refused.error.problems.every(problem => problem.code === 'LOCAL_CHANGED'), JSON.stringify(refused));
+    // From the replacement on, the link itself is looked at, and nothing
+    // through it.
+    const watched = current.watched();
+    const after = watched.slice(before).filter(record => record.path && record.path.startsWith(link));
+    assert.ok(after.length > 0, 'the link was not looked at');
+    assert.deepStrictEqual(after.filter(record => record.path !== link || record.name !== 'fs.lstatSync'), [], 'the link was followed');
+    assert.ok(!watched.some(record => record.path && record.path.includes('outside')), 'the other folder was read');
+    await current.stop();
+    fs.unlinkSync(link);
+    fs.renameSync(path.join(folder, 'moved'), link);
+  }
+});
+
+check('Q4 a link of the path of a root, changed in another root, is not followed', async () => {
+  const other = workspace('other', entry());
+  const folder = ready('app', entry({ context: '.' }));
+  const link = path.join(other, 'link');
+  fs.symlinkSync(path.dirname(folder), link);
+  const client = await serve([path.join(link, 'app'), other]);
+  assert.strictEqual((await client.call('check_connection', { workspace: 'app' })).ok, true);
+  const elsewhere = path.join(OUTSIDE, 'alias');
+  fs.mkdirSync(path.join(elsewhere, 'app'), { recursive: true });
+  fs.unlinkSync(link);
+  fs.symlinkSync(elsewhere, link);
+  const before = client.watched().length;
+  const { workspaces } = await client.call('list_targets', {});
+  assert.deepStrictEqual(workspaces.map(item => item.ok), [true, true]);
+  assert.strictEqual((await client.call('plan_sync', { workspace: 'app', direction: 'upload' })).ok, true);
+  assert.ok(!client.watched().slice(before).some(record => record.path && record.path.startsWith(OUTSIDE)), 'the new link was followed');
+  await client.stop();
 });
 
 check('Q1 the revision of the protocol without an initialization: same results, same cancellation', async () => {

@@ -147,6 +147,32 @@ describe('folders of the server', () => {
     expect(refusal([other], { ...environment(), env: { XDG_CONFIG_HOME: path.join(other, 'config') } })).toMatchObject({ code: 'ROOT_REFUSED' });
   });
 
+  test('refuses a folder that holds a link of the way to a file of the user', () => {
+    const app = folder('app');
+    const real = path.join(base, 'real-ssh');
+    fs.rmdirSync(path.join(home, '.ssh'));
+    fs.mkdirSync(real);
+    fs.symlinkSync(real, path.join(app, 'ssh'));
+    fs.symlinkSync(path.join(app, 'ssh'), path.join(home, '.ssh'));
+    expect(refusal([app])).toMatchObject({ code: 'ROOT_REFUSED' });
+    fs.unlinkSync(path.join(home, '.ssh'));
+    fs.symlinkSync(real, path.join(home, '.ssh'));
+    expect(checkRoots([app], environment())).toHaveLength(1);
+    fs.writeFileSync(path.join(app, 'config'), '');
+    fs.symlinkSync(path.join(app, 'config'), path.join(real, 'config'));
+    expect(refusal([app])).toMatchObject({ code: 'ROOT_REFUSED' });
+  });
+
+  test('sees a parent of the folder replaced by a link, and looks at nothing through it', () => {
+    const [root] = checkRoots([folder('parent/app')], environment());
+    fs.renameSync(path.join(base, 'parent'), path.join(base, 'moved'));
+    fs.symlinkSync(path.join(base, 'moved'), path.join(base, 'parent'));
+    const lstat = jest.spyOn(fs, 'lstatSync');
+    expect(errorOf(() => checkUnchanged(root))).toMatchObject({ code: 'WORKSPACE_CHANGED' });
+    expect(lstat).not.toHaveBeenCalledWith(root.folder, expect.anything());
+    expect(lstat).not.toHaveBeenCalledWith(root.folder);
+  });
+
   test('sees a folder replaced by another one or by a link', () => {
     const [root] = checkRoots([folder('app')], environment());
     expect(() => checkUnchanged(root)).not.toThrow();
@@ -426,6 +452,33 @@ describe('tools', () => {
     await tool.checkConnection({ workspace: 'app', context: '.', profile: 'b' }, new Call());
     const [context] = mockConnectedResult.mock.calls[0];
     expect(context.evaluation.targets.map(target => target.profile)).toEqual(['b']);
+  });
+
+  test('a profile is accepted exactly as it is listed, whatever its name', async () => {
+    const names = ['n'.repeat(5000), 'null \u0000 character'];
+    const tool = tools(folder('app', entry({ profiles: Object.fromEntries(names.map(name => [name, {}])) })));
+    const { targets } = tool.listTargets({}).workspaces[0];
+    expect(targets.map(target => target.profile)).toEqual(names);
+    mockConnectedResult.mockResolvedValue(plan([]));
+    for (const { context, profile } of targets) {
+      const { ok } = await tool.checkConnection(parsed(schemas.checkConnectionInput, { workspace: 'app', context, profile }), new Call());
+      expect(ok).toBe(true);
+    }
+  });
+
+  test('a link of the given path that another workspace changes is not followed', () => {
+    folder('app', entry());
+    const other = folder('other', entry());
+    const outside = folder('outside/app');
+    const link = path.join(other, 'link');
+    fs.symlinkSync(base, link);
+    const tool = new Tools(checkRoots([path.join(link, 'app'), other], environment()), environment());
+    expect(tool.listTargets({}).workspaces.map(({ ok }) => ok)).toEqual([true, true]);
+    fs.unlinkSync(link);
+    fs.symlinkSync(path.dirname(outside), link);
+    const lstat = jest.spyOn(fs, 'lstatSync');
+    tool.listTargets({});
+    expect(lstat.mock.calls.filter(([file]) => String(file).startsWith(path.dirname(outside)))).toEqual([]);
   });
 
   test('a call connects as a persistent one, away from the policy of every workspace', async () => {

@@ -489,7 +489,12 @@ pigeon mcp --root /work/site --root /work/shop
   are compared with the targets, and never used as a path.
 - The server does not start (`ROOT_REFUSED`, exit code 2) when a folder does
   not exist, is given twice, holds your home folder, `~/.ssh` or the folder of
-  the destination policy, or is inside one of the last two.
+  the destination policy, or is inside one of the last two. A folder that holds
+  a link or a file on the way to `~/.ssh`, `~/.ssh/config`, the policy or the
+  trust store is refused too.
+- A link in a path given with `--root` is followed when the server starts. If it
+  changes later, a path of the configuration that goes through it is refused
+  until the server starts again.
 - The identity of the folder is checked at each call, and again once connected:
   a folder that was replaced gives `WORKSPACE_CHANGED` until the server starts again.
 - The configuration and the policy are read again at each call. The policy must
@@ -727,9 +732,10 @@ There is no user setting for it in this version.
   sync of the extension does: a file changed without a change of either is
   not uploaded.
 - Node.js cannot open a folder relative to another one that is already open,
-  nor list a folder that it holds open. `pigeon plan` checks the identity of
-  the local root just before it lists it, of each local folder before and
-  after it lists it, and of each file and link when it reads them, but a
+  nor list a folder that it holds open. Just before each local read, `pigeon
+  plan` checks that no folder from the root of the disk to the one it reads is
+  a link and that the local root is the same folder, and it checks the identity
+  of each folder, file and link that it listed when it reads them. But a
   folder replaced by another one exactly during its listing can go unnoticed:
   the plan then describes the other folder, or misses files. A command that
   runs a plan must check each file again when it uploads it.

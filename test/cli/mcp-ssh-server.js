@@ -32,8 +32,10 @@ async function sshServer(accounts) {
     requests: [],
     // Called instead of the answer to a listing, when set.
     onList: null,
-    // Called before the answer to an authentication, and to a listing.
+    // Called before the answer to an authentication, to a request for the state
+    // of a path, and to a listing.
     onAuthentication: null,
+    onStat: null,
     onListed: null,
   };
   const clients = new Set();
@@ -88,6 +90,9 @@ function serveFiles(sftp, account, state, client) {
     return match && account().files.includes(match[1]) ? FILE : null;
   };
   const stat = (id, path) => {
+    if (state.onStat) {
+      state.onStat();
+    }
     const stats = statsOf(path);
     return stats ? sftp.attrs(id, stats) : sftp.status(id, STATUS_CODE.NO_SUCH_FILE);
   };

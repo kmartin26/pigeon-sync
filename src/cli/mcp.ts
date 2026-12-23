@@ -13,6 +13,7 @@ import {
   listTargetsOutput,
   planSyncInput,
   MAX_PATH,
+  MAX_RESULT_SIZE,
   MAX_SELECTED,
   planSyncOutput,
   published,
@@ -203,8 +204,8 @@ export function withoutEcho<T>(message: T): T {
 }
 
 // The largest message that is read: the most `paths` of the longest size, each
-// character escaped as \uXXXX, and the rest of the call.
-const MAX_MESSAGE_SIZE = MAX_SELECTED * (MAX_PATH * 6 + 3) + 1024 * 1024;
+// character escaped as \uXXXX, a context and a profile, and the rest of the call.
+const MAX_MESSAGE_SIZE = MAX_SELECTED * (MAX_PATH * 6 + 3) + 2 * MAX_RESULT_SIZE * 6 + 1024 * 1024;
 
 // The end of the connection with the client, however it comes: the end of
 // stdin, a write that fails, or a message that is too large.
