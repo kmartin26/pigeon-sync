@@ -72,7 +72,7 @@ jobs:
         run: node test/cli/mcp-qualification.js --ssh-servers "$RUNNER_TEMP/ssh-servers.json"
 
       - name: Qualify the MCP server with a name server that does not answer
-        run: docker run --rm --dns 127.0.0.1 -v "$PWD":/repo:ro -w /repo node:22 node test/cli/mcp-dns.js
+        run: docker run --rm --dns 127.0.0.1 -v "$PWD":/repo:ro -w /repo node:22 node test/cli/mcp-dns.js # DevSkim: ignore DS162092
 
       - name: Install strace
         run: sudo apt-get update && sudo apt-get install -y strace

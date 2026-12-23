@@ -111,7 +111,7 @@ export class OperationQueue {
     }
     const held = this.waiting.length > 0 && this.running < MAX_RUNNING;
     if (held && this.timer === undefined) {
-      this.timer = setTimeout(() => {
+      this.timer = setTimeout(() => { // DevSkim: ignore DS172411
         this.timer = undefined;
         this.update();
       }, RECHECK_DELAY);

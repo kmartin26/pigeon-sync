@@ -4,7 +4,7 @@
 //
 // Runs in a disposable Linux container whose name server is this process:
 //
-//   docker run --rm --dns 127.0.0.1 -v "$PWD":/repo:ro -w /repo node:22 \
+//   docker run --rm --dns 127.0.0.1 -v "$PWD":/repo:ro -w /repo node:22 \ // DevSkim: ignore DS162092
 //     node test/cli/mcp-dns.js [--bin <file>]
 //
 // Exits with 1 when a check fails.
