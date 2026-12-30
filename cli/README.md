@@ -7,10 +7,11 @@ works without VS Code.
 It checks a configuration, lists its destinations, keeps the host keys of the
 SSH servers that you trust, checks that a target can connect, and plans an
 upload without running it. Only `pigeon trust` (for the key exchange only,
-when you give no key), `pigeon doctor` and `pigeon plan` (for the
-destinations that your destination policy allows) open a connection.
-`pigeon mcp` gives the same read-only checks and plans to an AI agent, through
-the Model Context Protocol. No command asks for anything, writes on a server or transfers files.
+when you give no key), `pigeon doctor` and `pigeon plan` open a connection, and
+two of the tools of `pigeon mcp`; all but `trust` connect only to the
+destinations that your destination policy allows. `pigeon mcp` gives the same
+read-only checks and plans to an AI agent, through the Model Context Protocol.
+No command asks for anything, writes on a server or transfers files.
 
 ## Requirements
 
@@ -497,8 +498,9 @@ pigeon mcp --root /work/site --root /work/shop
   until the server starts again.
 - The identity of the folder is checked at each call, and again once connected:
   a folder that was replaced gives `WORKSPACE_CHANGED` until the server starts again.
-- The configuration and the policy are read again at each call. The policy must
-  be outside every workspace of the server (`POLICY_INSIDE_WORKSPACE`).
+- The configuration is read again at each call, and the policy at each call of
+  `check_connection` and `plan_sync`, before any connection. The policy must be
+  outside every workspace of the server (`POLICY_INSIDE_WORKSPACE`).
 
 ### Declaring the server
 
@@ -506,6 +508,11 @@ pigeon mcp --root /work/site --root /work/shop
 a repository.** Whoever writes its command line chooses its folders, and its
 environment chooses the policy that it reads: an agent that can write this
 declaration could give itself another workspace.
+
+**Install `pigeon` in a folder of its own, outside every folder that an agent
+can write**, not in a project. The client starts this program with your rights:
+an agent that can replace it, the target of its link in `node_modules/.bin`, or
+the `node` that runs it, is not held by any rule of this page.
 
 First allow the destinations and trust the servers, from your terminal, and
 check that `pigeon doctor` passes. The examples below use the folder of
@@ -525,8 +532,8 @@ Codex, in `~/.codex/config.toml`:
 command = "/path/to/pigeon-cli/node_modules/.bin/pigeon"
 args = ["mcp", "--root", "/work/site", "--root", "/work/shop"]
 # Codex gives a server few variables of your environment. Name those that your
-# targets or your policy need, for example:
-# env_vars = ["SSH_AUTH_SOCK", "XDG_CONFIG_HOME"]
+# targets need, for example for an SSH agent:
+# env_vars = ["SSH_AUTH_SOCK"]
 # The limit of a call, in seconds. The default, 60, can be short for a plan.
 tool_timeout_sec = 600
 ```
@@ -548,8 +555,9 @@ example for T3 Code follows its format, but was not tried.
   give the absolute path of `node` as the command, and that of `pigeon` as its
   first argument.
 - A target that uses an SSH agent needs `SSH_AUTH_SOCK` in the environment of
-  the server. If `XDG_CONFIG_HOME` is set in your terminal, the server needs it
-  too, to find the same policy and trust store.
+  the server. On Linux, if your terminal sets `XDG_CONFIG_HOME` to an absolute
+  path, the server needs it too, to find the same policy and trust store. macOS
+  does not use it.
 - A client can limit what it shows of a result to its agent. Claude Code saves
   a long one (a plan of 300 files, for example) in a file, which the agent must
   then read. A selection of `paths` gives a shorter plan.
