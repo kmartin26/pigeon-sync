@@ -522,7 +522,7 @@ Claude Code, for your user (`~/.claude.json`):
 
 ```sh
 claude mcp add --scope user pigeon -- \
-  /path/to/pigeon-cli/node_modules/.bin/pigeon mcp --root /work/site --root /work/shop
+  "/path/to/pigeon-cli/node_modules/.bin/pigeon" mcp --root "/work/site" --root "/work/shop"
 ```
 
 Codex, in `~/.codex/config.toml`:
