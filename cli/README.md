@@ -22,7 +22,7 @@ The package is not published yet. Install it from its archive, in a project or
 in a folder of your choice:
 
 ```sh
-npm install --prefix ~/pigeon-cli ./kmartin26-pigeon-sync-cli-0.2.0.tgz
+npm install --prefix ~/pigeon-cli ./kmartin26-pigeon-sync-cli-0.3.0.tgz
 ~/pigeon-cli/node_modules/.bin/pigeon --version
 ```
 
@@ -500,10 +500,61 @@ pigeon mcp --root /work/site --root /work/shop
 - The configuration and the policy are read again at each call. The policy must
   be outside every workspace of the server (`POLICY_INSIDE_WORKSPACE`).
 
+### Declaring the server
+
 **Declare the server in your own configuration of the client, not in a file of
 a repository.** Whoever writes its command line chooses its folders, and its
 environment chooses the policy that it reads: an agent that can write this
 declaration could give itself another workspace.
+
+First allow the destinations and trust the servers, from your terminal, and
+check that `pigeon doctor` passes. The examples below use the folder of
+[Install](#install) and two workspaces; replace each path by yours, absolute.
+
+Claude Code, for your user (`~/.claude.json`):
+
+```sh
+claude mcp add --scope user pigeon -- \
+  /path/to/pigeon-cli/node_modules/.bin/pigeon mcp --root /work/site --root /work/shop
+```
+
+Codex, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.pigeon]
+command = "/path/to/pigeon-cli/node_modules/.bin/pigeon"
+args = ["mcp", "--root", "/work/site", "--root", "/work/shop"]
+# Codex gives a server few variables of your environment. Name those that your
+# targets or your policy need, for example:
+# env_vars = ["SSH_AUTH_SOCK", "XDG_CONFIG_HOME"]
+# The limit of a call, in seconds. The default, 60, can be short for a plan.
+tool_timeout_sec = 600
+```
+
+T3 Code takes a server with this shape in its MCP settings:
+
+```json
+{
+  "command": "/path/to/pigeon-cli/node_modules/.bin/pigeon",
+  "args": ["mcp", "--root", "/work/site", "--root", "/work/shop"]
+}
+```
+
+The server was tried with Claude Code 2.1.358 and Codex 0.180.0 on macOS. The
+example for T3 Code follows its format, but was not tried.
+
+- `pigeon` starts the `node` of the `PATH` that the client gives. When the
+  client does not find it, as an application started from the desktop may not,
+  give the absolute path of `node` as the command, and that of `pigeon` as its
+  first argument.
+- A target that uses an SSH agent needs `SSH_AUTH_SOCK` in the environment of
+  the server. If `XDG_CONFIG_HOME` is set in your terminal, the server needs it
+  too, to find the same policy and trust store.
+- A client can limit what it shows of a result to its agent. Claude Code saves
+  a long one (a plan of 300 files, for example) in a file, which the agent must
+  then read. A selection of `paths` gives a shorter plan.
+- The folders are fixed when the server starts: after a change of the
+  declaration, start the client again.
 
 ### Results
 
