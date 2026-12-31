@@ -1,8 +1,8 @@
 {
   "name": "@kmartin26/pigeon-sync-cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Command line interface of Pigeon Sync: checks the .vscode/sftp.json of a workspace and lists its destinations, offline.",
+  "description": "Command line interface of Pigeon Sync: checks the .vscode/sftp.json of a workspace, plans an upload without running it, and serves these read-only checks to an AI agent (MCP).",
   "license": "MIT",
   "author": "Kévin Martin <hello@kmartin.io> (https://github.com/kmartin26)",
   "homepage": "https://github.com/kmartin26/pigeon-sync/tree/main/cli#readme",
@@ -19,7 +19,8 @@
     "ftp",
     "sync",
     "pigeon",
-    "cli"
+    "cli",
+    "mcp"
   ],
   "bin": {
     "pigeon": "dist/cli.js"
